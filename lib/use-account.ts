@@ -1,11 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useRef, useState } from "react";
-import { desktop, errorCode, errorMessage, type Account, type Credentials } from "./desktop";
+import { desktop, errorCode, errorMessage, type Account, type AuthPhase, type Credentials } from "./desktop";
 import { isMac } from "./platform";
 import type { Notify } from "@/components/toast";
 
-export type ValidationOrigin = "settings" | "setup" | "notice";
-export type SignInMethod = "token" | "email";
+type ValidationOrigin = "settings" | "setup" | "notice";
+type SignInMethod = "token" | "email";
 export type Prompt =
   | { kind: "add" | "setup" }
   | {
@@ -13,11 +13,22 @@ export type Prompt =
     title: string;
     description: string;
     label: string;
+    cancelLabel?: string;
+    destructive?: boolean;
     action: () => Promise<void>;
     decline?: () => Promise<void>;
     restore?: Prompt | null;
     accountValidation?: boolean;
   };
+
+const authPhaseMessages: Record<AuthPhase, string> = {
+  discovering_bundle: "Discovering Qobuz player credentials…",
+  preparing_oauth: "Preparing Qobuz sign-in session…",
+  waiting_for_browser: "Complete sign-in in the Qobuz window. Select Back if Qobuz prompts you.",
+  exchanging_code: "Completing secure token exchange…",
+  verifying_identity: "Verifying Qobuz account…",
+  probing_stream: "Checking lossless streaming entitlement…",
+};
 
 export function useAccount({
   notify,
@@ -25,15 +36,18 @@ export function useAccount({
   dismiss,
   onAccountSwitch,
   openAccountSettings,
+  suppressSetup = false,
 }: {
   notify: Notify;
   setPrompt: React.Dispatch<React.SetStateAction<Prompt | null>>;
   dismiss: () => void;
   onAccountSwitch: () => void;
   openAccountSettings: () => void;
+  suppressSetup?: boolean;
 }) {
   const [account, setAccount] = useState<Account>();
   const [validation, setValidation] = useState<{ origin: ValidationOrigin; method: SignInMethod; processing: boolean } | null>(null);
+  const [authPhase, setAuthPhase] = useState<AuthPhase | null>(null);
   const [accountMessage, setAccountMessage] = useState("");
   const [accountErrorCode, setAccountErrorCode] = useState<string>();
   const [accountCommitRevision, setAccountCommitRevision] = useState(0);
@@ -43,6 +57,8 @@ export function useAccount({
   const lastAccountEvent = useRef<Account>(null);
   const manualValidation = useRef<string | null>(null);
   const cancellingValidation = useRef(false);
+  const suppressSetupRef = useRef(suppressSetup);
+  suppressSetupRef.current = suppressSetup;
 
   const clearAccountMessage = useCallback(() => {
     setAccountMessage("");
@@ -59,7 +75,7 @@ export function useAccount({
         setAccountErrorCode(undefined);
       }
       const needsStartupSetup = payload.state === "missing" && payload.epoch === 0 && !startupSetupShown.current;
-      if ((payload.state === "rejected" || needsStartupSetup) && !manualValidation.current) {
+      if (!suppressSetupRef.current && (payload.state === "rejected" || needsStartupSetup) && !manualValidation.current) {
         if (needsStartupSetup) startupSetupShown.current = true;
         setPrompt(current => current ?? { kind: "setup" });
       }
@@ -70,10 +86,10 @@ export function useAccount({
     };
   }, [setPrompt]);
 
-  const applyBootstrapAccount = useCallback((initialAccount: Account) => {
+  const applyBootstrapAccount = useCallback((initialAccount: Account, suppressed = false) => {
     const resolved = lastAccountEvent.current ?? initialAccount;
     setAccount(resolved);
-    if ((resolved.state === "missing" || resolved.state === "rejected") && !manualValidation.current) {
+    if (!suppressed && !suppressSetupRef.current && (resolved.state === "missing" || resolved.state === "rejected") && !manualValidation.current) {
       startupSetupShown.current = true;
       setPrompt(current => current ?? { kind: "setup" });
     }
@@ -85,6 +101,7 @@ export function useAccount({
     manualValidation.current = null;
     cancellingValidation.current = true;
     setValidation(null);
+    setAuthPhase(null);
     setAccountErrorCode(undefined);
     setAccountMessage("Sign-in cancelled.");
     try {
@@ -108,9 +125,17 @@ export function useAccount({
     ).join("");
     manualValidation.current = attempt;
     setValidation({ origin, method, processing: true });
+    setAuthPhase(null);
     setAccountErrorCode(undefined);
-    setAccountMessage(method === "email" ? "Opening Qobuz sign-in…" : "Validating credentials…");
+    setAccountMessage(method === "email" ? authPhaseMessages.preparing_oauth : "Validating credentials…");
     let awaitingConfirmation = false;
+
+    function onPhase(phase: AuthPhase) {
+      if (manualValidation.current !== attempt || awaitingConfirmation) return;
+      setAuthPhase(phase);
+      setValidation({ origin, method, processing: phase !== "waiting_for_browser" });
+      setAccountMessage(authPhaseMessages[phase]);
+    }
 
     function finish(nextAccount: Account) {
       setAccount(nextAccount);
@@ -123,19 +148,14 @@ export function useAccount({
       if (manualValidation.current === attempt) {
         manualValidation.current = null;
         setValidation(null);
+        setAuthPhase(null);
       }
     }
 
     try {
       const result = method === "email"
-        ? await desktop.startEmailSignIn(attempt, phase => {
-          if (manualValidation.current !== attempt || awaitingConfirmation) return;
-          setValidation({ origin, method, processing: phase === "validating" });
-          setAccountMessage(phase === "waiting"
-            ? "Complete sign-in in the Qobuz window. Select Back if Qobuz prompts you."
-            : "Validating credentials…");
-        })
-        : await desktop.validateCredentials(attempt, input);
+        ? await desktop.startEmailSignIn(attempt, onPhase)
+        : await desktop.validateCredentials(attempt, input, onPhase);
       if (manualValidation.current !== attempt) return false;
       if (result.account) {
         finish(result.account);
@@ -146,6 +166,7 @@ export function useAccount({
       const switching = result.confirmation === "switch";
       const restore = origin === "setup" ? { kind: "setup" } as const : null;
       awaitingConfirmation = true;
+      setAuthPhase(null);
       setValidation({ origin, method, processing: false });
       setAccountMessage("Waiting for confirmation.");
       setPrompt({
@@ -187,6 +208,14 @@ export function useAccount({
     }
   }, [account?.state, cancelValidation, dismiss, notify, onAccountSwitch, setPrompt]);
 
+  const focusSignInWindow = useCallback(async () => {
+    try {
+      await desktop.focusEmailSignIn();
+    } catch (error) {
+      notify(errorMessage(error), "error");
+    }
+  }, [notify]);
+
   const retryKeyringAccess = useCallback(async () => {
     if (keyringRetrying.current) return;
     keyringRetrying.current = true;
@@ -205,21 +234,24 @@ export function useAccount({
   const removeCredentials = useCallback(() => {
     setPrompt({
       kind: "confirm",
-      title: "Remove saved credentials?",
-      description: "Active attempts will stop. Settings, bookmarks, and finalized files will be kept.",
-      label: "Remove credentials",
+      title: "Sign out of Qobuz?",
+      description: "Your saved sign-in details will be removed from this computer. Your settings, bookmarks, and downloaded files will be kept.",
+      label: "Sign out",
+      destructive: true,
       action: async () => {
         setAccount(await desktop.removeCredentials());
         setAccountMessage("");
+        notify("Signed out of Qobuz.", "success");
         if (isMac) setAccountErrorCode(undefined);
         openAccountSettings();
       },
     });
-  }, [openAccountSettings, setPrompt]);
+  }, [notify, openAccountSettings, setPrompt]);
 
   return {
     account,
     validation,
+    authPhase,
     accountMessage,
     accountErrorCode,
     accountCommitRevision,
@@ -228,6 +260,7 @@ export function useAccount({
     applyBootstrapAccount,
     cancelValidation,
     validate,
+    focusSignInWindow,
     retryKeyringAccess,
     removeCredentials,
   };

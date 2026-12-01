@@ -10,7 +10,7 @@
     "icon": ["icons/suonelo-32.png", "icons/suonelo-128.png", "icons/suonelo-256.png"],
     "linux": {
       "deb": {
-        "depends": ["libc6 (>= 2.34)", "libdbus-1-3"],
+        "depends": ["libc6 (>= 2.34)", "libdbus-1-3", "libasound2"],
         "recommends": ["gnome-keyring"],
         "section": "sound",
         "changelog": "../docs/CHANGELOG.md",

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ReleaseScope, sort_job_files, update_release_subtitle};
 use crate::queue::{
-    Batch, Extra, FileKind, Job, JobMode, Phase, Queue, Status,
+    Batch, Extra, FileKind, Job, JobMode, Phase, Queue, Status, TrackLyricsDto,
     planning::{apply_album_plan, item, next_file},
 };
 
@@ -221,6 +221,8 @@ fn append_tracks_to_job(job: &mut Job, new_tracks: Vec<crate::qobuz::ResolvedTra
                     Some(track.disc),
                 );
                 file.generation = job.generation;
+                file.lyrics = (job.settings.output.lyrics_mode != media::LyricsMode::Off)
+                    .then(|| TrackLyricsDto::pending(None));
                 job.audio_file_ids.insert(index, file_id);
                 job.dto.files.push(file);
                 if let Some(ReleaseScope::Tracks(ids)) = &mut job.release_scope {

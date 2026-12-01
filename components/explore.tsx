@@ -1,0 +1,194 @@
+import { ArrowRight, Disc3, Download, RotateCw } from "lucide-react";
+import { useEffect, useRef, type RefObject } from "react";
+import type { Account, ExploreCategory, ExploreItem, ExploreItemKind } from "@/lib/desktop";
+import { exploreCategories, exploreKey, useExplore } from "@/lib/use-explore";
+import { ExploreTracks } from "./explore-detail";
+import type { Notify } from "./toast";
+import { GenreFilter } from "./ui/genre-filter";
+import { MovingChoices } from "./ui/moving-choices";
+import { Button } from "./ui/primitives";
+
+export function CoverArt({
+  item, artwork, loadArtwork,
+}: {
+  item: ExploreItem;
+  artwork?: string | null;
+  loadArtwork: (kind: ExploreItemKind, id: string) => void;
+}) {
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (artwork !== undefined) return;
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      loadArtwork(item.kind, item.id);
+    }, { rootMargin: "80px" });
+    if (ref.current) observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [artwork, item.id, item.kind, loadArtwork]);
+
+  return (
+    <span ref={ref} className="explore-cover-art" aria-hidden>
+      {artwork ? <img src={artwork} alt="" loading="lazy" /> : <Disc3 />}
+      {item.kind === "playlist" && (
+        <>
+          <span className="playlist-source"><Disc3 className="icon" /></span>
+          <span className="playlist-cover-title">
+            {item.title.split(/\s+/).filter(Boolean).map((word, index) => <span key={index}>{word}</span>)}
+          </span>
+        </>
+      )}
+    </span>
+  );
+}
+
+function CoverDownload({
+  item, artwork, loadArtwork, disabled, download,
+}: {
+  item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string) => void;
+  disabled: boolean; download: () => void;
+}) {
+  return (
+    <Button className={`explore-cover ${item.kind === "playlist" ? "playlist-art" : "search-art"}`}
+      aria-label={`Download ${item.title}`} disabled={disabled} onClick={download}>
+      <CoverArt item={item} artwork={artwork} loadArtwork={loadArtwork} />
+      <span className="explore-cover-action" aria-hidden><Download className="icon" /></span>
+    </Button>
+  );
+}
+
+function ExploreCard({
+  item, artwork, loadArtwork, open, download, award, submitting,
+}: {
+  item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string) => void;
+  open: () => void; download: () => void; award: boolean; submitting: boolean;
+}) {
+  const count = item.trackCount == null ? "" : `${item.trackCount} ${item.trackCount === 1 ? "track" : "tracks"}`;
+  if (item.kind === "playlist") {
+    const minutes = item.duration == null ? null : Math.round(item.duration / 60);
+    const meta = [count, minutes == null ? "" : `${minutes} minutes`].filter(Boolean).join(" · ");
+    return (
+      <article className="playlist-card panel">
+        <CoverDownload item={item} artwork={artwork} loadArtwork={loadArtwork} disabled={submitting} download={download} />
+        <Button className="playlist-open" onClick={open} data-feature-id={item.id}>
+          <span className="playlist-name">
+            <strong>{item.title}</strong>
+            {meta && <small className="dim">{meta}</small>}
+          </span>
+          <span className="playlist-bottom">
+            {item.genre && <span className="preview-badge">{item.genre}</span>}
+            <ArrowRight className="icon" aria-hidden />
+          </span>
+        </Button>
+      </article>
+    );
+  }
+  const byline = [item.byline, item.date?.slice(0, 4)].filter(Boolean).join(" · ");
+  return (
+    <article className="search-row panel preview-release">
+      <CoverDownload item={item} artwork={artwork} loadArtwork={loadArtwork} disabled={submitting} download={download} />
+      <Button className="search-result-main" aria-label={`Open ${item.title}`} onClick={open} data-feature-id={item.id}>
+        <span className="search-copy">
+          <strong>{item.title}</strong>
+          {byline && <small>{byline}</small>}
+          {count && <small className="search-meta">{count}</small>}
+          {(item.edition || (award && item.award)) && (
+            <span className="explore-release-tags">
+              {item.edition && <span className="preview-badge">{item.edition}</span>}
+              {award && item.award && <span className="preview-badge">{item.award}</span>}
+            </span>
+          )}
+        </span>
+      </Button>
+    </article>
+  );
+}
+
+export function Explore({
+  account, notify, scrollPane, portal, beforeQueue, onSetupAccount, initialCategory = "new_releases",
+}: {
+  account?: Account;
+  notify: Notify;
+  scrollPane: RefObject<HTMLElement | null>;
+  portal?: RefObject<HTMLElement | null>;
+  beforeQueue?: () => Promise<void>;
+  onSetupAccount?: () => void;
+  initialCategory?: ExploreCategory;
+}) {
+  const explore = useExplore({ account, scrollPane, notify, beforeQueue, initialCategory });
+
+  if (!explore.accountReady) {
+    return (
+      <section className="panel empty">
+        <h2>Sign in to explore Qobuz</h2>
+        <p>Connect your account to browse featured releases and playlists.</p>
+        <Button className="primary" onClick={onSetupAccount}>Set up account</Button>
+      </section>
+    );
+  }
+
+  if (explore.openingItem) {
+    const item = explore.detail?.item ?? explore.openingItem;
+    return (
+      <ExploreTracks key={exploreKey(item.kind, item.id)} item={item} detail={explore.detail}
+        loading={explore.detailLoading} error={explore.detailError} retry={explore.retryDetail}
+        back={explore.back} titleRef={explore.titleRef} artworkUrl={explore.artwork[exploreKey(item.kind, item.id)]}
+        loadArtwork={explore.loadArtwork} genreLabels={explore.genreLabels}
+        previewEligible={explore.previewEligible} previewOnly={account?.accessMode === "preview"}
+        submitting={explore.submitting} selectedTracks={explore.selectedTracks} wholeItem={explore.wholeItem}
+        onToggleWhole={() => { explore.setWholeItem(prev => !prev); explore.setSelectedTracks([]); }}
+        onToggleTrack={(trackId, on) => explore.setSelectedTracks(prev => on ? (prev.includes(trackId) ? prev : [...prev, trackId]) : prev.filter(id => id !== trackId))}
+        onToggleAllTracks={(trackIds, on) => explore.setSelectedTracks(on ? trackIds : [])}
+        onSubmit={destination => void explore.submit(item, destination, explore.wholeItem ? undefined : explore.selectedTracks, explore.wholeItem)} />
+    );
+  }
+
+  const items = explore.feed?.items ?? [];
+  const activeLabel = exploreCategories.find(entry => entry.id === explore.category)?.label ?? "Items";
+
+  return (
+    <section className="preview-explore" aria-label="Featured catalog" ref={explore.shelf}>
+      <div className="toolbar preview-split explore-toolbar">
+        <MovingChoices className="mode-picker preview-categories" value={explore.category} role="group" aria-label="Explore categories">
+          {exploreCategories.map(({ id, label }) => (
+            <Button key={id} data-choice={id} aria-pressed={explore.category === id} onClick={() => explore.selectCategory(id)}>
+              {label}
+            </Button>
+          ))}
+        </MovingChoices>
+        <div className="actions">
+          <GenreFilter genres={explore.genres} labels={explore.genreLabels} selected={explore.selectedGenres}
+            change={explore.changeGenres} open={explore.genresOpen} setOpen={explore.setGenresOpen}
+            disabled={!explore.genres.length} portal={portal} />
+          <Button className="ghost preview-icon" aria-label="Refresh featured music"
+            disabled={explore.refreshing || explore.loading} onClick={explore.refresh}>
+            <RotateCw className="icon" aria-hidden />
+          </Button>
+        </div>
+      </div>
+      {explore.error ? (
+        <div className="empty panel" role="alert">
+          <p>{explore.error}</p>
+          <Button onClick={explore.refresh}>Retry</Button>
+        </div>
+      ) : explore.refreshing || (explore.loading && !explore.feed) ? (
+        <p className="empty" role="status">{explore.refreshing ? "Refreshing featured music…" : "Loading featured music…"}</p>
+      ) : items.length ? (
+        <div key={explore.category} data-motion-surface
+          className={explore.category === "playlists" ? "playlist-shelf" : "search-results cards preview-release-shelf"}>
+          {items.map(item => (
+            <ExploreCard key={exploreKey(item.kind, item.id)} item={item}
+              artwork={explore.artwork[exploreKey(item.kind, item.id)]} loadArtwork={explore.loadArtwork}
+              open={() => explore.openItem(item)} award={explore.category === "awards"} submitting={explore.submitting}
+              download={() => void explore.submit(item, "downloads", undefined, true)} />
+          ))}
+        </div>
+      ) : (
+        <div className="empty panel">
+          <p>{explore.selectedGenres.length ? `No ${activeLabel.toLowerCase()} match the selected genres.` : `No ${activeLabel.toLowerCase()} available right now.`}</p>
+          {explore.selectedGenres.length > 0 && <Button onClick={() => explore.changeGenres([])}>Show all genres</Button>}
+        </div>
+      )}
+    </section>
+  );
+}

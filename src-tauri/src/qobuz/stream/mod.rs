@@ -19,6 +19,7 @@ pub struct StreamOffer {
     pub format_id: u32,
     pub bit_depth: Option<u32>,
     pub sample_rate: Option<f64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub restrictions: Vec<String>,
     #[cfg(target_os = "macos")]
     pub is_preview: bool,

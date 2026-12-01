@@ -10,16 +10,16 @@ function Options({ children, open }: { children: ReactNode; open: boolean }) {
 }
 
 export function AnimatedSelect<T extends string | number>({
-  label, items, value, change, disabled, portal, wide, compact,
+  label, items, value, change, disabled, portal, wide, compact, modal,
 }: {
   label: string; items: readonly { value: T; label: string }[]; value: T;
   change: (value: T) => void; disabled?: boolean;
-  portal?: RefObject<HTMLElement | null>; wide?: boolean; compact?: boolean;
+  portal?: RefObject<HTMLElement | null>; wide?: boolean; compact?: boolean; modal?: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   return <div ref={host} className={compact ? "search-sort" : "field"}>
-    <Primitive.Root items={items} value={value} disabled={disabled}
+    <Primitive.Root items={items} value={value} disabled={disabled} modal={modal}
       open={open} onOpenChange={setOpen}
       onValueChange={next => { if (next !== null) change(next); }}>
       {!compact && <Primitive.Label>{label}</Primitive.Label>}

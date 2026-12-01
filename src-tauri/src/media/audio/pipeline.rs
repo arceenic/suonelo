@@ -456,6 +456,7 @@ impl Media {
                     request.transfer,
                     cancel,
                     request.artwork_cache,
+                    quality.format,
                 )
                 .await
             {
@@ -477,21 +478,21 @@ impl Media {
                 .map_err(|_| MediaError::cancelled())
         })
         .await?;
-        let repaired = self.repair_flac(source, directory, cancel).await?;
-        let base = repaired.as_ref().map_or(source.file.path(), Stage::path);
+        let encoded = self.encode_flac(source, directory, cancel).await?;
+        let base = encoded.as_ref().map_or(source.file.path(), Stage::path);
         let result = self
             .tag_and_publish(
                 request,
                 &path,
                 base,
                 quality.clone(),
-                repaired.is_some(),
+                encoded.is_some(),
                 &mut enrichment,
                 cancel,
             )
             .await;
-        if let Some(repaired) = repaired {
-            self.store.discard(repaired).await;
+        if let Some(encoded) = encoded {
+            self.store.discard(encoded).await;
         }
         drop(processing);
         drop(guard);
@@ -507,7 +508,7 @@ impl Media {
         ))
     }
 
-    pub(super) async fn repair_flac(
+    pub(super) async fn encode_flac(
         &self,
         source: &StagedAudio,
         directory: &Path,
@@ -516,20 +517,17 @@ impl Media {
         let AudioProperties::Flac(original) = source.properties else {
             return Ok(None);
         };
-        if original.known_checksum() {
-            return Ok(None);
-        }
-        let repaired = self.store.stage(directory, ".flac").await?;
+        let encoded = self.store.stage(directory, ".flac").await?;
         let prepared = async {
-            codec::repair(source.file.path(), repaired.path(), cancel).await?;
-            let AudioProperties::Flac(new) = inspect(repaired.path(), AudioFormat::Flac).await?
+            codec::encode(source.file.path(), encoded.path(), cancel).await?;
+            let AudioProperties::Flac(new) = inspect(encoded.path(), AudioFormat::Flac).await?
             else {
                 return Err(bad_audio());
             };
             if !original.matches_pcm(new) {
                 return Err(MediaError::new(
                     "flac_verification",
-                    "FLAC repair changed the PCM properties or did not provide a checksum.",
+                    "FLAC encoding changed the PCM properties or did not provide a checksum.",
                     true,
                 ));
             }
@@ -537,9 +535,9 @@ impl Media {
         }
         .await;
         match prepared {
-            Ok(()) => Ok(Some(repaired)),
+            Ok(()) => Ok(Some(encoded)),
             Err(error) => {
-                self.store.discard(repaired).await;
+                self.store.discard(encoded).await;
                 Err(error)
             }
         }
@@ -551,7 +549,7 @@ impl Media {
         path: &Path,
         base: &Path,
         quality: DeliveredQuality,
-        repaired: bool,
+        verify_flac: bool,
         enrichment: &mut Enrichment,
         cancel: &CancellationToken,
     ) -> Result<bool, MediaError> {
@@ -590,7 +588,7 @@ impl Media {
                 if !expected.matches_pcm(final_info) {
                     return Err(MediaError::new("flac_verification", "The finalized FLAC did not retain its PCM checksum and properties after tagging.", true));
                 }
-                if repaired {
+                if verify_flac {
                     codec::verify(edited.path(), cancel).await?;
                 }
             }
@@ -653,20 +651,32 @@ impl Media {
         cancel: &CancellationToken,
     ) -> Result<LyricsOutput, MediaError> {
         let lyrics = lookup_lyrics(request, cancel).await?;
+        self.save_external_lyrics(&request.track.id, audio_path, lyrics, request.transfer, cancel)
+            .await
+    }
+
+    pub(crate) async fn save_external_lyrics(
+        &self,
+        track_id: &str,
+        audio_path: &Path,
+        lyrics: Lyrics,
+        transfer: &crate::recovery::TransferContext,
+        cancel: &CancellationToken,
+    ) -> Result<LyricsOutput, MediaError> {
         let suffix = if lyrics.timed { ".lrc" } else { ".txt" };
         let directory = audio_path.parent().ok_or_else(bad_audio)?;
         let target = audio_path.with_extension(&suffix[1..]);
         let _path_lock = self.lock_path(&target, cancel).await?;
         let receipt = Receipt {
             kind: "lyrics",
-            identity: request.track.id.clone(),
+            identity: track_id.to_owned(),
             variant: format!("{:?}:{suffix}", lyrics.source),
         };
         let result = async {
             if self.store.verify(&target, &receipt, cancel).await? {
                 return Ok(());
             }
-            self.wait_for_drive(&target, request.transfer, cancel)?;
+            self.wait_for_drive(&target, transfer, cancel)?;
             let stage = self.store.stage(directory, suffix).await?;
             if let Err(error) = tokio::fs::write(stage.path(), &lyrics.text).await {
                 self.store.discard(stage).await;
@@ -678,7 +688,7 @@ impl Media {
         .await;
         if let Err(error) = result {
             if error.code == "disk_full" {
-                request.transfer.disk_full(&target);
+                transfer.disk_full(&target);
             }
             let code = if error.code == "output_conflict" {
                 error.code

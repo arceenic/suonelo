@@ -15,6 +15,7 @@ fn candidate(id: &str, token: &str) -> ValidatedAccount {
             access_mode: crate::qobuz::AccessMode::Unknown,
         },
         id: id.into(),
+        summary: SessionSummary::default(),
     }
 }
 
@@ -58,6 +59,7 @@ async fn account_commit_keeps_state_on_decline_or_vault_failure_and_clears_only_
         id: "first".into(),
         cancel: cancellation.clone(),
         expires: Instant::now() + Duration::from_secs(1),
+        sign_in_window: None,
         pending: Some((candidate("202", "new-token"), AccountConfirmation::Switch)),
     });
     assert!(take_attempt(&mut state, "wrong").is_err());
@@ -103,4 +105,29 @@ async fn account_commit_keeps_state_on_decline_or_vault_failure_and_clears_only_
     assert!(state.queue.snapshot().confirmations.is_empty());
     assert_eq!(crate::vault::Vault::new(vault).account_id(), Some("202"));
     assert_eq!(app.storage.search_scores().unwrap().0["9"].0, 2);
+}
+
+#[tokio::test]
+async fn cancelling_attempt_clears_sign_in_window_and_drops_child_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = App::initialize_root(directory.path().to_owned()).unwrap();
+    let cancel = {
+        let mut state = app.state();
+        let cancel = begin_attempt(&mut state, "email-1", Duration::from_secs(60)).unwrap();
+        let attempt = state.account_attempt.as_mut().unwrap();
+        assert_eq!(attempt.sign_in_window, None);
+        attempt.sign_in_window = Some("qobuz-sign-in-nonce".into());
+        cancel
+    };
+    assert_eq!(active_sign_in_window_label(&app).unwrap(), "qobuz-sign-in-nonce");
+    assert!(!cancel.is_cancelled());
+    assert!(!app.state().account_cancel.is_cancelled());
+
+    cancel_attempt(&mut app.state(), "email-1");
+    assert!(cancel.is_cancelled());
+    assert!(!app.state().account_cancel.is_cancelled());
+    assert!(app.state().account_attempt.is_none());
+
+    let err = active_sign_in_window_label(&app).unwrap_err();
+    assert_eq!(err.code, "invalid_input");
 }

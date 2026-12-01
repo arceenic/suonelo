@@ -2,36 +2,51 @@
 
 import { preloadStage } from "@/lib/preload-diagnostic";
 import { listen } from "@tauri-apps/api/event";
-import { CirclePause, Play, Search } from "lucide-react";
+import { CirclePause, Compass, Play, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AudioPlayerBar } from "@/components/audio-player-bar";
 import { AccountSetupDialog, AddLinks, Confirmation } from "@/components/dialogs";
 import { CatalogSearch } from "@/components/catalog-search";
 import { SpeedControl } from "@/components/connection-controls";
+import { DataFolderDialog } from "@/components/data-folder-dialog";
+import { Explore } from "@/components/explore";
+import { GeneralSettings } from "@/components/general-settings";
 import { AddLinkButton, Bookmarks, Downloads, filters, matches, type Filter } from "@/components/library";
+import { LyricsModal, type LyricsModalTarget } from "@/components/lyrics-modal";
 import { accountLabels, SettingsPage, type Section } from "@/components/settings";
+import { SetupWizard } from "@/components/setup-wizard";
 import { Button, ValidationButton } from "@/components/ui/primitives";
 import { Toast, type ToastMessage, type ToastType } from "@/components/toast";
 import { SuoneloLogo } from "@/components/SuoneloLogo";
 import { ShellIcon } from "@/components/ui/shell-icon";
 import {
-  desktop, errorMessage, type BookmarkScope, type Destination, type FileItem, type LargePlan, type MetadataField,
-  type SubmissionReport,
+  desktop, errorMessage, type BookmarkScope, type Bootstrap, type DataFolderInfo, type Destination,
+  type FileItem, type LargePlan, type MetadataField, type SubmissionReport,
 } from "@/lib/desktop";
 import { canRetryKeyring, isMac } from "@/lib/platform";
 import { useAccount, type Prompt } from "@/lib/use-account";
+import { useAudioPlayer } from "@/lib/use-audio-player";
 import { useQueue } from "@/lib/use-queue";
 import { useSettings } from "@/lib/use-settings";
 
-type View = "Downloads" | "Bookmarks" | "Settings";
+type View = "Explore" | "Downloads" | "Bookmarks" | "Settings";
 
 const previewNotice = "Qobuz offers MP3 previews for this account. Audio downloads will save previews where available.";
+
+function isInteractiveTarget(target: EventTarget | null) {
+  return target instanceof Element && Boolean(target.closest("input, textarea, select, button, a, [contenteditable], [role='slider']"));
+}
 
 export default function App() {
   const [view, setView] = useState<View>("Downloads");
   const [filter, setFilter] = useState<Filter>("Show all");
-  const [section, setSection] = useState<Section>("Account");
+  const [section, setSection] = useState<Section>("General");
   const [pauseBusy, setPauseBusy] = useState(false);
   const [metadata, setMetadata] = useState<MetadataField[]>([]);
+  const [dataFolder, setDataFolder] = useState<DataFolderInfo | null>(null);
+  const [folderFlow, setFolderFlow] = useState<"offline" | "move" | "blocked" | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [lyricsTarget, setLyricsTarget] = useState<LyricsModalTarget | null>(null);
   const [systemMode, setSystemMode] = useState<"light" | "dark">("light");
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -40,10 +55,12 @@ export default function App() {
   const [startupError, setStartupError] = useState("");
 
   const appRoot = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
   const searchLauncher = useRef<HTMLButtonElement>(null);
   const addLinkLauncher = useRef<HTMLButtonElement>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const closeBusy = useRef(false);
+  const defaultHomeApplied = useRef(false);
 
   const notify = useCallback((message: string, type: ToastType = "info") => {
     clearTimeout(toastTimer.current);
@@ -62,6 +79,7 @@ export default function App() {
     queue, acceptQueue, bookmarks, applyBookmarks, selected, toggleSelected, deselectBookmarks,
     expanded, toggleExpanded, clearExpanded, subscribeSpeed, getSpeed, subscribeChannels,
   } = useQueue(notify);
+  const player = useAudioPlayer(notify);
 
   const handleAccountSwitch = useCallback(() => {
     clearExpanded();
@@ -69,16 +87,39 @@ export default function App() {
     setFilter("Show all");
   }, [clearExpanded]);
 
+  const folderBlocked = wizardOpen || Boolean(folderFlow)
+    || dataFolder?.status === "needs_setup" || dataFolder?.status === "offline";
+
   const {
-    account, validation, accountMessage, accountErrorCode, accountCommitRevision, clearAccountMessage,
-    listenAccountChanges, applyBootstrapAccount, cancelValidation, validate, retryKeyringAccess, removeCredentials,
+    account, validation, authPhase, accountMessage, accountErrorCode, accountCommitRevision, clearAccountMessage,
+    listenAccountChanges, applyBootstrapAccount, cancelValidation, validate, focusSignInWindow, retryKeyringAccess, removeCredentials,
   } = useAccount({
     notify,
     setPrompt,
     dismiss,
     onAccountSwitch: handleAccountSwitch,
     openAccountSettings: accountSettings,
+    suppressSetup: folderBlocked,
   });
+
+  const applyBootstrap = useCallback((boot: Bootstrap, systemDark: boolean, isInitial = false) => {
+    initialize(boot.settings, systemDark);
+    if (boot.settings.theme == null) void flush().catch(() => undefined);
+    acceptQueue(boot.queue);
+    applyBookmarks(boot.bookmarks);
+    setDataFolder(boot.dataFolder);
+    const needsWizard = boot.dataFolder.status === "needs_setup";
+    const isOffline = boot.dataFolder.status === "offline";
+    if (isInitial) {
+      if (needsWizard) setWizardOpen(true);
+      else if (isOffline) setFolderFlow("offline");
+    }
+    applyBootstrapAccount(boot.account, !isInitial || needsWizard || isOffline);
+    if (!defaultHomeApplied.current && boot.dataFolder.status === "ready") {
+      defaultHomeApplied.current = true;
+      setView(boot.settings.defaultHome === "explore" ? "Explore" : "Downloads");
+    }
+  }, [acceptQueue, applyBookmarks, applyBootstrapAccount, flush, initialize]);
 
   useEffect(() => {
     let active = true;
@@ -92,11 +133,7 @@ export default function App() {
 
     void accountListener.ready.then(() => desktop.bootstrap()).then(initial => {
       if (!active) return;
-      initialize(initial.settings, preference.matches);
-      if (initial.settings.theme == null) void flush().catch(() => undefined);
-      acceptQueue(initial.queue);
-      applyBookmarks(initial.bookmarks);
-      applyBootstrapAccount(initial.account);
+      applyBootstrap(initial, preference.matches, true);
       void desktop.metadataCatalog().then(catalog => {
         if (active) setMetadata(catalog);
       }).catch(error => { if (active) notify(errorMessage(error), "error"); });
@@ -112,7 +149,7 @@ export default function App() {
       stopChannels?.();
       clearTimeout(toastTimer.current);
     };
-  }, [acceptQueue, applyBookmarks, applyBootstrapAccount, flush, initialize, listenAccountChanges, notify, subscribeChannels]);
+  }, [applyBootstrap, listenAccountChanges, notify, subscribeChannels]);
 
   const run = useCallback(async (action: () => Promise<unknown>, success?: string) => {
     try { await action(); if (success) notify(success, "success"); }
@@ -133,13 +170,23 @@ export default function App() {
       await flush();
       const decision = await desktop.requestClose();
       if (decision.requiresConfirmation) {
+        const active = decision.activeJobs;
+        const queued = decision.queuedJobs;
+        const title = active > 0
+          ? `Exit while ${active} ${active === 1 ? "download is" : "downloads are"} active?`
+          : queued > 0
+            ? `Exit with ${queued} queued ${queued === 1 ? "download" : "downloads"} remaining?`
+            : "Exit with unfinished downloads?";
+        const description = `${active && queued ? `${queued} more ${queued === 1 ? "download is" : "downloads are"} waiting. ` : ""}Closing stops active downloads and clears the queue. Completed files stay on your computer.`;
         setPrompt(previous => ({
           kind: "confirm",
-          title: "Close this session?",
-          description: "Active and queued work will stop. Session rows and staging files will be cleared. Finalized files will be kept.",
-          label: "Close session",
+          title,
+          description,
+          label: "Stop & Exit",
+          cancelLabel: "Keep downloading",
+          destructive: true,
           action: async () => { await flush(); await desktop.shutdownSession(); },
-          restore: previous?.kind === "confirm" && previous.title === "Close this session?" ? previous.restore : previous,
+          restore: previous?.kind === "confirm" && previous.label === "Stop & Exit" ? previous.restore : previous,
         }));
       } else {
         await desktop.shutdownSession();
@@ -158,14 +205,23 @@ export default function App() {
   }, [requestClose]);
 
   const plan = queue.confirmations.find(item => !deciding.includes(`${item.id}:${item.planRevision}`));
-  const modalOpen = Boolean(prompt || plan || searchOpen);
+  const exitConfirmation = prompt?.kind === "confirm" && prompt.label === "Stop & Exit";
+  const modalOpen = Boolean(prompt || plan || searchOpen || wizardOpen || folderFlow || lyricsTarget);
   const hasSettings = settings != null;
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
+      if (!hasSettings || modalOpen || event.repeat || event.defaultPrevented) return;
+      if (event.code === "Space" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        if (!player.open || isInteractiveTarget(event.target)) return;
+        event.preventDefault();
+        void player.togglePause();
+        return;
+      }
       const primaryModifier = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-      if (!hasSettings || modalOpen || event.repeat || event.defaultPrevented || !primaryModifier || event.altKey || event.shiftKey) return;
+      if (!primaryModifier || event.altKey || event.shiftKey) return;
       switch (event.key.toLowerCase()) {
         case "n":
+          if (view === "Explore") return;
           event.preventDefault();
           addLinkLauncher.current?.focus();
           setPrompt({ kind: "add" });
@@ -179,7 +235,7 @@ export default function App() {
     }
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [hasSettings, modalOpen]);
+  }, [hasSettings, modalOpen, player.open, player.togglePause, view]);
 
   useEffect(() => {
     if ((validation?.origin === "settings" && (view !== "Settings" || section !== "Account")) ||
@@ -261,6 +317,17 @@ export default function App() {
 
   const closeSearch = useCallback(() => setSearchOpen(false), []);
 
+  const previewLyrics = useCallback((jobId: number, fileId: number) => {
+    const job = queue.jobs.find(item => item.id === jobId);
+    const file = job?.files.find(item => item.id === fileId);
+    setLyricsTarget({ jobId, fileId, title: file?.title, artist: job?.subtitle || undefined });
+  }, [queue.jobs]);
+
+  const openFolderMove = useCallback(() => {
+    const hasActive = queue.protectedCount > 0 || queue.jobs.some(job => job.status === "queued" || job.status === "downloading" || job.status === "retrying");
+    setFolderFlow(hasActive ? "blocked" : "move");
+  }, [queue.jobs, queue.protectedCount]);
+
   const { pending, transfers, filterCounts } = useMemo(() => {
     const queuedIds: number[] = [];
     let activeTransfers = 0;
@@ -293,8 +360,10 @@ export default function App() {
   }, [queue.jobs]);
 
   const effectiveMode = settings?.appearance === "system" ? systemMode : (settings?.appearance ?? systemMode);
-  const ready = Boolean(settings && account);
-  const subtitle = view === "Downloads" ? (filter === "Show all" ? "Your current download session" : filter)
+  const ready = Boolean(settings && account && dataFolder);
+  const activeTrack = player.snapshot.queue[player.snapshot.index] ?? null;
+  const subtitle = view === "Explore" ? "Browse featured releases and playlists from Qobuz."
+    : view === "Downloads" ? (filter === "Show all" ? "Your current download session" : filter)
     : view === "Bookmarks" ? "Saved releases and links" : saveStatus;
 
   return (
@@ -311,6 +380,9 @@ export default function App() {
       </header>
       <aside aria-label="Application navigation">
         <div className="section-label">Library</div>
+        <Button aria-current={view === "Explore"} onClick={() => setView("Explore")}>
+          <Compass className="icon" aria-hidden /> Explore
+        </Button>
         <Button aria-current={view === "Downloads"} onClick={() => setView("Downloads")}>
           <ShellIcon name="downloads" /> Downloads <span className="count">{queue.jobs.length}</span>
         </Button>
@@ -332,112 +404,142 @@ export default function App() {
           <Button aria-current={view === "Settings"} onClick={() => setView("Settings")}><ShellIcon name="settings" /> Settings</Button>
         </div>
       </aside>
-      <main>
-        <header className="pagehead">
-          <div><h1>{view}</h1><p className="subtitle" role={view === "Settings" ? "status" : undefined}>{subtitle}</p></div>
-          {ready && <div className="actions">
-            {view === "Settings" ? <Button className="danger" data-action="reset-settings" onClick={resetSettings}>Reset settings</Button>
-              : <>
-                {view === "Downloads" && queue.jobs.length > 0 && (
-                  <Button className="danger with-icon" disabled={!queue.canClear} onClick={clearDownloads}>Clear all</Button>
-                )}
-                {view === "Downloads" && queue.canPause && <Button className="with-icon" disabled={pauseBusy} onClick={() => {
-                  setPauseBusy(true);
-                  void run(async () => acceptQueue(await desktop.setQueuePaused(!queue.paused)))
-                    .finally(() => setPauseBusy(false));
-                }}>
-                  {queue.paused ? <Play className="icon" aria-hidden /> : <CirclePause className="icon" aria-hidden />}
-                  {queue.paused ? "Resume" : "Pause"}
-                </Button>}
-                <AddLinkButton ref={addLinkLauncher} onClick={() => setPrompt({ kind: "add" })} />
-              </>}
-          </div>}
-        </header>
-        {startupError && (
-          <section className="panel config" role="alert">
-            <h2>Desktop connection unavailable</h2>
-            <p>{startupError}</p>
-            <Button onClick={() => window.location.reload()}>Retry</Button>
-          </section>
-        )}
-        {!ready && !startupError && <div className="panel empty" role="status">Loading the desktop session…</div>}
-        {ready && account && settings && (
-          <>
-            {view !== "Settings" && account.state !== "ready" && (
-              <div className="session-notice notice">
-                <span>{accountMessage || account.reason || `${accountLabels[account.state]}. Login to your account to get started.`}</span>
-                {account.state === "unvalidated" ? (
-                  <ValidationButton label="Retry validation" validating={validation?.origin === "notice" && validation.processing}
-                    disabled={!!validation} onClick={() => void validate(undefined, "notice")} />
-                ) : account.state !== "validating" && (
-                  <Button onClick={() => setPrompt({ kind: "setup" })}>
-                    {account.state === "rejected" ? "Replace token" : "Set up account"}
-                  </Button>
-                )}
-              </div>
-            )}
-            {view === "Downloads" && account.state === "ready" && account.accessMode === "preview" && (
-              <div className="session-notice notice" role="status">
-                {isMac ? <span>{previewNotice}</span> : previewNotice}
-              </div>
-            )}
-            {view !== "Settings" && settings.outputMissing && (
-              <div className="session-notice notice">
-                <span>The download destination is unavailable.</span>
-                <Button onClick={() => { setSection("Output"); setView("Settings"); }}>Choose a destination</Button>
-              </div>
-            )}
-            {view === "Downloads" && (
-              <>
-                {queue.recovery?.retryConnection ? (
-                  <div className="session-notice notice">
-                    <span role="status">Qobuz requests are waiting for a connection check.</span>
-                    <Button onClick={() => void run(() => desktop.retryConnection())}>Retry connection</Button>
-                  </div>
-                ) : queue.recovery?.cooldownSeconds ? (
-                  <p className="session-notice notice" role="status">
-                    Qobuz rate limit. New API requests resume in {queue.recovery.cooldownSeconds} s.
-                  </p>
-                ) : queue.recovery?.workerCap ? (
-                  <p className="session-notice notice" role="status">
-                    Connection recovery limits the app to {queue.recovery.workerCap} active {queue.recovery.workerCap === 1 ? "operation" : "operations"}.
-                  </p>
-                ) : null}
-                <Downloads jobs={queue.jobs} paused={queue.paused} filter={filter} expanded={expanded} toggle={toggleExpanded}
-                  tooltipContainer={appRoot} actions={downloadsActions} />
-              </>
-            )}
-            {view === "Bookmarks" && (
-              <Bookmarks
-                bookmarks={bookmarks} selected={selected} toggle={toggleSelected} deselect={deselectBookmarks}
-                download={bookmarkDownload}
-                remove={ids => void run(() => desktop.removeBookmarks(ids), "Selected bookmarks removed.")}
-                retry={id => void run(() => desktop.retryBookmark(id))}
-                clear={() => setPrompt({
-                  kind: "confirm", title: "Clear bookmarks?", description: "This removes every saved bookmark.",
-                  label: "Clear all", action: () => desktop.clearBookmarks(),
-                })}
-              />
-            )}
-            {view === "Settings" && (
-              <SettingsPage key={resetVersion} section={section} select={setSection} settings={settings} patch={patch} theme={effectiveTheme}
-                modePending={queue.requestedMode !== queue.effectiveMode}
-                retryTheme={settings.theme == null && saveStatus === "Settings could not be saved." ? () => void flush().catch(() => undefined) : undefined}
-                metadata={metadata} account={account} notify={notify}
-                pending={Boolean(pending.length)} apply={() => void run(async () => {
-                  await flush();
-                  await desktop.applySettingsToPending(pending);
-                }, "Applied current settings to queued jobs.")}
-                accountActions={{
-                  validate, signIn: () => void validate(undefined, "settings", "email"),
-                  retryKeyring: canRetryKeyring(account.reasonCode) ? retryKeyringAccess : undefined,
-                  remove: removeCredentials, cancel: () => void cancelValidation(), clearMessage: clearAccountMessage,
-                  busy: !!validation, validating: validation?.origin === "settings" && validation.processing, message: accountMessage, errorCode: accountErrorCode ?? account.reasonCode, commitRevision: accountCommitRevision,
-                }} />
-            )}
-          </>
-        )}
-      </main>
+      <div className="preview-content">
+        <main ref={mainRef}>
+          <header className="pagehead" data-motion-surface>
+            <div><h1>{view}</h1><p className="subtitle" role={view === "Settings" ? "status" : undefined}>{subtitle}</p></div>
+            {ready && <div className="actions">
+              {view === "Settings" ? <Button className="danger" data-action="reset-settings" onClick={resetSettings}>Reset settings</Button>
+                : <>
+                  {view === "Downloads" && queue.jobs.length > 0 && (
+                    <Button className="danger with-icon" disabled={!queue.canClear} onClick={clearDownloads}>Clear all</Button>
+                  )}
+                  {view === "Downloads" && queue.canPause && <Button className="with-icon" disabled={pauseBusy} onClick={() => {
+                    setPauseBusy(true);
+                    void run(async () => acceptQueue(await desktop.setQueuePaused(!queue.paused)))
+                      .finally(() => setPauseBusy(false));
+                  }}>
+                    {queue.paused ? <Play className="icon" aria-hidden /> : <CirclePause className="icon" aria-hidden />}
+                    {queue.paused ? "Resume" : "Pause"}
+                  </Button>}
+                  {view !== "Explore" && <AddLinkButton ref={addLinkLauncher} onClick={() => setPrompt({ kind: "add" })} />}
+                </>}
+            </div>}
+          </header>
+          {startupError && (
+            <section className="panel config" role="alert">
+              <h2>Desktop connection unavailable</h2>
+              <p>{startupError}</p>
+              <Button onClick={() => window.location.reload()}>Retry</Button>
+            </section>
+          )}
+          {!ready && !startupError && <div className="panel empty" role="status">Loading the desktop session…</div>}
+          {ready && account && settings && dataFolder && (
+            <>
+              {view !== "Settings" && account.state !== "ready" && (
+                <div className="session-notice notice">
+                  <span>{accountMessage || account.reason || `${accountLabels[account.state]}. Login to your account to get started.`}</span>
+                  {account.state === "unvalidated" ? (
+                    <ValidationButton label="Retry validation" validating={validation?.origin === "notice" && validation.processing}
+                      disabled={!!validation} onClick={() => void validate(undefined, "notice")} />
+                  ) : account.state !== "validating" && (
+                    <Button onClick={() => setPrompt({ kind: "setup" })}>
+                      {account.state === "rejected" ? "Replace token" : "Set up account"}
+                    </Button>
+                  )}
+                </div>
+              )}
+              {view === "Downloads" && account.state === "ready" && account.accessMode === "preview" && (
+                <div className="session-notice notice" role="status">
+                  {isMac ? <span>{previewNotice}</span> : previewNotice}
+                </div>
+              )}
+              {view !== "Settings" && settings.outputMissing && (
+                <div className="session-notice notice">
+                  <span>The download destination is unavailable.</span>
+                  <Button onClick={() => { setSection("Output"); setView("Settings"); }}>Choose a destination</Button>
+                </div>
+              )}
+              {view === "Explore" && (
+                <Explore account={account} notify={notify} scrollPane={mainRef} portal={appRoot}
+                  beforeQueue={flush} onSetupAccount={() => setPrompt({ kind: "setup" })} />
+              )}
+              {view === "Downloads" && (
+                <>
+                  {queue.recovery?.retryConnection ? (
+                    <div className="session-notice notice">
+                      <span role="status">Qobuz requests are waiting for a connection check.</span>
+                      <Button onClick={() => void run(() => desktop.retryConnection())}>Retry connection</Button>
+                    </div>
+                  ) : queue.recovery?.cooldownSeconds ? (
+                    <p className="session-notice notice" role="status">
+                      Qobuz rate limit. New API requests resume in {queue.recovery.cooldownSeconds} s.
+                    </p>
+                  ) : queue.recovery?.workerCap ? (
+                    <p className="session-notice notice" role="status">
+                      Connection recovery limits the app to {queue.recovery.workerCap} active {queue.recovery.workerCap === 1 ? "operation" : "operations"}.
+                    </p>
+                  ) : null}
+                  <Downloads jobs={queue.jobs} paused={queue.paused} filter={filter} expanded={expanded} toggle={toggleExpanded}
+                    tooltipContainer={appRoot} actions={downloadsActions}
+                    onPlayTrack={(jobId, fileId, trigger) => void player.playReleaseTrack(jobId, fileId, trigger)}
+                    onPreviewLyrics={previewLyrics}
+                    onRetryLyrics={(jobId, fileId) => run(() => desktop.retryTrackLyrics(jobId, fileId))} />
+                </>
+              )}
+              {view === "Bookmarks" && (
+                <Bookmarks
+                  bookmarks={bookmarks} selected={selected} toggle={toggleSelected} deselect={deselectBookmarks}
+                  download={bookmarkDownload}
+                  remove={ids => void run(() => desktop.removeBookmarks(ids), "Selected bookmarks removed.")}
+                  retry={id => void run(() => desktop.retryBookmark(id))}
+                  clear={() => setPrompt({
+                    kind: "confirm", title: "Clear bookmarks?", description: "This removes every saved bookmark.",
+                    label: "Clear all", action: () => desktop.clearBookmarks(),
+                  })}
+                />
+              )}
+              {view === "Settings" && (
+                <SettingsPage key={resetVersion} section={section} select={setSection} settings={settings} patch={patch} theme={effectiveTheme}
+                  modePending={queue.requestedMode !== queue.effectiveMode}
+                  retryTheme={settings.theme == null && saveStatus === "Settings could not be saved." ? () => void flush().catch(() => undefined) : undefined}
+                  metadata={metadata} account={account} notify={notify}
+                  general={<GeneralSettings settings={settings} patch={patch} folder={dataFolder} changeFolder={openFolderMove} />}
+                  pending={Boolean(pending.length)} apply={() => void run(async () => {
+                    await flush();
+                    await desktop.applySettingsToPending(pending);
+                  }, "Applied current settings to queued jobs.")}
+                  accountActions={{
+                    validate, signIn: () => void validate(undefined, "settings", "email"),
+                    retryKeyring: canRetryKeyring(account.reasonCode) ? retryKeyringAccess : undefined,
+                    focusHosted: () => void focusSignInWindow(),
+                    remove: removeCredentials, cancel: () => void cancelValidation(), clearMessage: clearAccountMessage,
+                    busy: !!validation, validating: validation?.origin === "settings" && validation.processing,
+                    signingIn: validation?.origin === "settings" && validation.method === "email",
+                    authPhase: validation?.origin === "settings" ? authPhase : null,
+                    message: accountMessage, errorCode: accountErrorCode ?? account.reasonCode, commitRevision: accountCommitRevision,
+                  }} />
+              )}
+            </>
+          )}
+        </main>
+        <AudioPlayerBar
+          snapshot={player.snapshot}
+          open={player.open}
+          launchFocus={player.launchFocus}
+          devices={player.devices}
+          refreshDevices={() => void player.refreshDevices()}
+          onTogglePause={() => void player.togglePause()}
+          onSeek={ms => void player.seek(ms)}
+          onNext={() => void player.next()}
+          onPrevious={() => void player.previous()}
+          onStop={() => void player.stop()}
+          onSetVolume={vol => void player.setVolume(vol)}
+          onToggleMute={() => void player.toggleMute()}
+          onSetOutput={(device, bitPerfect) => void player.setOutput(device, bitPerfect)}
+          onBackToDownloads={() => setView("Downloads")}
+        />
+      </div>
       <footer className="foot">
         <span>{account?.state === "ready" && account.accessMode === "preview" ? "MP3 previews only" : account ? accountLabels[account.state] : "Starting"} · {transfers} active {transfers === 1 ? "transfer" : "transfers"}</span>
         <SpeedControl queue={queue} saved={settings?.maxConnections ?? 1} disabled={!ready || modalOpen}
@@ -453,28 +555,69 @@ export default function App() {
           }} />
       </footer>
       <Toast toast={toast} dismiss={() => { clearTimeout(toastTimer.current); setToast(null); }} />
-      {ready && <CatalogSearch key={account?.epoch ?? 0} open={searchOpen && !prompt} close={closeSearch}
+      {ready && <CatalogSearch key={account?.epoch ?? 0} open={searchOpen && (!prompt || exitConfirmation)} close={closeSearch}
         account={account} beforeQueue={flush} onSubmit={handleSearchSubmit} />}
       {prompt?.kind === "add" && settings && <AddLinks close={dismiss} onSuccess={submission} beforeQueue={flush}
         initialQuality={settings.quality} allowFallback={settings.allowFallback} previewOnly={account?.accessMode === "preview"} tokenForm={isMac && account?.accessMode === "unknown"} mode={`${effectiveMode}:${effectiveTheme}`} />}
-      {(prompt?.kind === "setup" || (isMac && prompt?.kind === "confirm" && prompt.restore?.kind === "setup")) && <AccountSetupDialog finish={input => void validate(input, "setup")}
+      {wizardOpen && dataFolder && (
+        <SetupWizard
+          folder={dataFolder}
+          save={boot => applyBootstrap(boot, effectiveMode === "dark")}
+          close={() => setWizardOpen(false)}
+          accountState={account?.state}
+          account={{
+            finish: input => void validate(input, "setup"),
+            signIn: () => void validate(undefined, "setup", "email"),
+            cancel: () => void cancelValidation(),
+            busy: validation?.origin === "setup",
+            validating: validation?.origin === "setup" && validation.processing,
+            signingIn: validation?.origin === "setup" && validation.method === "email",
+            authPhase: validation?.origin === "setup" ? authPhase : null,
+            reason: account?.reason,
+            message: accountMessage,
+            errorCode: accountErrorCode ?? account?.reasonCode,
+            hasSavedToken: account?.hasToken,
+            retryKeyring: canRetryKeyring(account?.reasonCode) ? retryKeyringAccess : undefined,
+            focusHosted: () => void focusSignInWindow(),
+          }}
+        />
+      )}
+      {folderFlow && dataFolder && (
+        <DataFolderDialog
+          flow={folderFlow}
+          folder={dataFolder}
+          save={boot => { applyBootstrap(boot, effectiveMode === "dark"); setFolderFlow(null); }}
+          close={() => { if (folderFlow !== "offline") setFolderFlow(null); }}
+        />
+      )}
+      {!wizardOpen && !folderFlow && (prompt?.kind === "setup" || (isMac && prompt?.kind === "confirm" && prompt.restore?.kind === "setup")) && <AccountSetupDialog finish={input => void validate(input, "setup")}
         signIn={() => void validate(undefined, "setup", "email")} cancel={() => void cancelValidation()}
         close={() => { void cancelValidation(); dismiss(); }}
         busy={validation?.origin === "setup"} validating={validation?.origin === "setup" && validation.processing}
         signingIn={validation?.origin === "setup" && validation.method === "email"}
+        authPhase={validation?.origin === "setup" ? authPhase : null}
         reason={account?.reason} message={accountMessage} errorCode={accountErrorCode ?? account?.reasonCode} hasSavedToken={account?.hasToken}
-        retryKeyring={canRetryKeyring(account?.reasonCode) ? retryKeyringAccess : undefined} />}
+        retryKeyring={canRetryKeyring(account?.reasonCode) ? retryKeyringAccess : undefined}
+        focusHosted={() => void focusSignInWindow()} />}
       {prompt?.kind === "confirm" && (
         <Confirmation key={prompt.title} title={prompt.title} description={prompt.description} label={prompt.label}
+          cancelLabel={prompt.cancelLabel} destructive={prompt.destructive}
           validateAccount={prompt.accountValidation}
           confirm={async () => { await prompt.action(); if (!prompt.accountValidation) dismiss(); }}
           close={async () => { await prompt.decline?.(); setPrompt(prompt.restore ?? null); }} />
       )}
-      {!prompt && !searchOpen && plan && (
+      {!prompt && !searchOpen && !wizardOpen && !folderFlow && !lyricsTarget && plan && (
         <Confirmation key={`${plan.id}:${plan.planRevision}`} title={`Download ${plan.trackCount} ${plan.unit === "pdfs" ? "booklets" : "tracks"}?`}
           description="Transfers will wait for your confirmation."
           label="Start downloads" confirm={() => decide(plan, true)} close={() => decide(plan, false)} />
       )}
+      <LyricsModal
+        target={lyricsTarget}
+        onClose={() => setLyricsTarget(null)}
+        activeTrack={activeTrack}
+        durationMs={player.snapshot.durationMs}
+        onSeek={ms => void player.seek(ms)}
+      />
     </div>
   );
 }

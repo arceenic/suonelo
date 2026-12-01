@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential libwebkit2gtk-4.1-dev \
-            libxdo-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev desktop-file-utils gnome-keyring dbus
+            libxdo-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev libasound2-dev desktop-file-utils gnome-keyring dbus
           rust=$(sed -nE 's/^rust-version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' src-tauri/Cargo.toml)
           test -n "$rust"
           rustup toolchain install "$rust" --profile minimal --target "$RUST_TARGET" --component rustfmt --component clippy

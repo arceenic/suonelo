@@ -11,10 +11,10 @@ use std::{future::Future, path::{Path, PathBuf}, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Extra, FileDto, FileKind, FilePhase, Job, JobMode, Phase, Status, drive_full_reason,
-    mark_file_unavailable,
+    Extra, FileDto, FileKind, FilePhase, Job, JobMode, Phase, Status, TrackLyricsDto,
+    TrackLyricsState, drive_full_reason, mark_file_unavailable,
     actions::cancel,
-    dto::{aggregate, lyrics_label, quality_label},
+    dto::{aggregate, quality_label},
     planning::{fallback_sequence, lyric_file, plan_assets_for, refresh_cover_warnings, release_groups},
     playlists::write_playlist,
     scheduler::RunTask,
@@ -332,20 +332,42 @@ async fn download_audio(
                 };
                 let lyrics_id = lyric_file(job, index);
                 let warning = output.warning;
-                let lyrics_quality = output
-                    .lyrics_source
-                    .map(|source| lyrics_label(source, output.lyrics_timed.unwrap_or(false)));
+                let embedded_lyrics = match task.settings.output.lyrics_mode {
+                    LyricsMode::Off => None,
+                    LyricsMode::External => Some(TrackLyricsDto::pending(lyrics_id)),
+                    LyricsMode::Embed => Some(match output.lyrics_source {
+                        Some(source) => TrackLyricsDto {
+                            state: TrackLyricsState::Ready,
+                            file_id: None,
+                            path: None,
+                            source: Some(source),
+                            timed: output.lyrics_timed,
+                            reason: None,
+                        },
+                        None => match warning.as_ref() {
+                            Some(warn) if warn.code != "lyrics_unavailable" => TrackLyricsDto {
+                                state: TrackLyricsState::Failed,
+                                file_id: None,
+                                path: None,
+                                source: None,
+                                timed: None,
+                                reason: Some(warn.message.clone()),
+                            },
+                            _ => TrackLyricsDto {
+                                state: TrackLyricsState::Unavailable,
+                                file_id: None,
+                                path: None,
+                                source: None,
+                                timed: None,
+                                reason: Some("Lyrics unavailable".into()),
+                            },
+                        },
+                    }),
+                };
                 update_file(job, id, |file| {
                     complete(file, output.path.clone(), Some(quality), audio_size);
                     file.reused = output.reused;
-                    if lyrics_id.is_none() {
-                        file.reason = warning.as_ref().map(|warning| warning.message.clone());
-                        if task.settings.output.lyrics_mode == LyricsMode::Embed
-                            && let Some(provider) = &lyrics_quality
-                        {
-                            append_reason(file, &format!("Lyrics · {provider}"));
-                        }
-                    }
+                    file.lyrics = embedded_lyrics;
                     if let Some(warning) = &output.cover_warning {
                         append_reason(file, &warning.message);
                     }
@@ -384,18 +406,23 @@ async fn download_audio(
                 }
             }
             Err(error) if !task.cancel.is_cancelled() => {
-                if error.code == "preview_unavailable" {
-                    update_file(job, id, |file| mark_file_unavailable(file, error.message));
-                } else {
-                    update_file(job, id, |file| file_error(file, error));
-                }
-                if let Some(lyrics) = lyric_file(job, index) {
-                    update_file(job, lyrics, |file| {
-                        fail(
-                            file,
-                            "Lyrics could not be saved because the audio is unfinished.".into(),
-                        )
-                    });
+                update_file(job, id, |file| {
+                    if error.code == "preview_unavailable" {
+                        mark_file_unavailable(file, error.message);
+                    } else {
+                        file_error(file, error);
+                    }
+                    if file
+                        .lyrics
+                        .as_ref()
+                        .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
+                    {
+                        file.lyrics = None;
+                    }
+                });
+                if let Some(lyrics_id) = lyric_file(job, index) {
+                    job.dto.files.retain(|file| file.id != lyrics_id);
+                    job.extras.remove(&lyrics_id);
                 }
             }
             Err(_) => (),
@@ -773,10 +800,66 @@ async fn download_lyrics(
         app.media
             .download_external_lyrics(request, audio, &task.cancel)
             .await
-            .map(|output| (output.path, Some(lyrics_label(output.source, output.timed)), false))
     })
     .await;
-    finish_extra_stage(app, task, id, result, None).await;
+    finish_lyrics_stage(app, task, id, track, result).await;
+}
+
+async fn finish_lyrics_stage(
+    app: &Arc<App>,
+    task: &RunTask,
+    id: u64,
+    track: usize,
+    result: std::result::Result<media::LyricsOutput, media::MediaError>,
+) {
+    let size = match &result {
+        Ok(output) => final_size(&output.path).await,
+        Err(_) => None,
+    };
+    let audio_id = task.file_id(track);
+    update_job(app, task, |job| match result {
+        Ok(output) => {
+            update_file(job, id, |file| {
+                complete(file, output.path.clone(), None, size);
+            });
+            update_file(job, audio_id, |file| {
+                file.lyrics = Some(TrackLyricsDto {
+                    state: TrackLyricsState::Ready,
+                    file_id: Some(id),
+                    path: Some(output.path.to_string_lossy().into_owned()),
+                    source: Some(output.source),
+                    timed: Some(output.timed),
+                    reason: None,
+                });
+            });
+        }
+        Err(error) if !task.cancel.is_cancelled() => {
+            let lyrics_dto = if error.code == "lyrics_unavailable" {
+                TrackLyricsDto {
+                    state: TrackLyricsState::Unavailable,
+                    file_id: Some(id),
+                    path: None,
+                    source: None,
+                    timed: None,
+                    reason: Some("Lyrics unavailable".into()),
+                }
+            } else {
+                TrackLyricsDto {
+                    state: TrackLyricsState::Failed,
+                    file_id: Some(id),
+                    path: None,
+                    source: None,
+                    timed: None,
+                    reason: Some(error.message.clone()),
+                }
+            };
+            update_file(job, id, |file| lyric_failure(file, Some(error)));
+            update_file(job, audio_id, |file| {
+                file.lyrics = Some(lyrics_dto);
+            });
+        }
+        Err(_) => (),
+    });
 }
 
 async fn start_extra_stage(
@@ -817,9 +900,6 @@ async fn finish_extra_stage(
             Ok((path, quality, reused)) => {
                 complete(file, path, quality, size);
                 file.reused = reused;
-            }
-            Err(error) if !task.cancel.is_cancelled() && file.kind == FileKind::Lyrics => {
-                lyric_failure(file, Some(error))
             }
             Err(error) if !task.cancel.is_cancelled() => file_error(file, error),
             Err(_) => (),

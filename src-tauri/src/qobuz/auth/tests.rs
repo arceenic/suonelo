@@ -25,10 +25,11 @@ async fn rejected_discovered_app_id_can_use_the_remembered_pair() {
         secret: "manual-fixture-key".into(),
     };
     let calls = RefCell::new(Vec::new());
-    let (credentials, id) = validate_token(
+    let (credentials, id, _) = validate_token(
         input,
         false,
         Some(&remembered),
+        |_| {},
         || async {
             Ok(Candidates {
                 app_id: "123456789".into(),
@@ -43,7 +44,7 @@ async fn rejected_discovered_app_id_can_use_the_remembered_pair() {
             }
             calls.borrow_mut().push(app_id);
             std::future::ready(if accepted {
-                Ok("42".into())
+                Ok(("42".into(), SessionSummary::default()))
             } else {
                 Err(QobuzError::new("account_rejected", "Qobuz rejected the token or App ID without identifying which.", false))
             })
@@ -87,6 +88,7 @@ async fn remembered_pair_is_not_tried_after_an_unrelated_error_or_repeated_app_i
             input,
             !first_id.is_empty(),
             Some(&remembered),
+            |_| {},
             || async { Ok(Candidates {
                 app_id: "123456789".into(),
                 secrets: vec!["discovered-fixture-key".into()],
@@ -304,6 +306,7 @@ async fn token_setup_only_verifies_identity_and_rediscovers_at_most_once() {
             retry,
             #[cfg(target_os = "macos")]
             None,
+            |_| {},
             || async {
                 discovered.set(discovered.get() + 1);
                 Ok(Candidates {
@@ -316,9 +319,11 @@ async fn token_setup_only_verifies_identity_and_rediscovers_at_most_once() {
                 let result = match rejection {
                     Some("invalid_app_id") if retry && credential.app_id == "987654321" => {
                         verified_account_id(&json!({"user":{"id":"00042"}}))
+                            .map(|id| (id, SessionSummary::default()))
                     }
                     Some(code) => Err(QobuzError::new(code, "fixture", false)),
-                    None => verified_account_id(&json!({"id":42})),
+                    None => verified_account_id(&json!({"id":42}))
+                        .map(|id| (id, SessionSummary::default())),
                 };
                 std::future::ready(result)
             },
@@ -327,7 +332,7 @@ async fn token_setup_only_verifies_identity_and_rediscovers_at_most_once() {
         assert_eq!(discovered.get(), discoveries);
         assert_eq!(observed.into_inner(), expected);
         assert_eq!(result.is_ok(), success);
-        if let Ok((credentials, id)) = result {
+        if let Ok((credentials, id, _)) = result {
             assert_eq!(id, "42");
             assert_eq!(credentials.access_mode, AccessMode::Unknown);
         }
@@ -340,6 +345,7 @@ async fn token_setup_only_verifies_identity_and_rediscovers_at_most_once() {
         false,
         #[cfg(target_os = "macos")]
         None,
+        |_| {},
         || async { panic!("partial pair cannot discover") },
         |_| async { panic!("partial pair cannot verify identity") },
     )
@@ -650,6 +656,7 @@ async fn rediscovery_shares_the_original_forty_five_second_deadline() {
         input,
         true,
         None,
+        |_| {},
         || async {
             discovery_calls.set(discovery_calls.get() + 1);
             tokio::time::sleep(Duration::from_secs(20)).await;
@@ -688,5 +695,223 @@ async fn a_definite_rejection_or_throttle_does_not_probe_other_tracks() {
             assert_eq!(result.unwrap_err().code, failure_code);
         }
         assert_eq!(probes.remaining, SIGNING_PROBE_LIMIT - 1);
+    }
+}
+
+#[test]
+fn token_extract_parses_all_supported_formats_and_zeroizes() {
+    let bare = extract_token_input("fixture-token_123").unwrap();
+    assert_eq!(&*bare.token, "fixture-token_123");
+    assert_eq!(bare.app_id, None);
+    assert!(!bare.extracted);
+
+    let padded = extract_token_input("  \n\tfixture-token_123\r\n ").unwrap();
+    assert_eq!(&*padded.token, "fixture-token_123");
+    assert!(!padded.extracted);
+
+    let header = extract_token_input("X-User-Auth-Token: hdr-tok-1\r\nX-App-Id: 123456789").unwrap();
+    assert_eq!(&*header.token, "hdr-tok-1");
+    assert_eq!(header.app_id.as_deref(), Some("123456789"));
+    assert!(header.extracted);
+
+    let query = extract_token_input("?user_auth_token=qry%2Btok%3D&app_id=123456789").unwrap();
+    assert_eq!(&*query.token, "qry+tok=");
+    assert_eq!(query.app_id.as_deref(), Some("123456789"));
+    assert!(query.extracted);
+
+    let json_primary = extract_token_input(r#"{"token":"fallback","user_auth_token":"json\/tok","app_id":"987654321"}"#).unwrap();
+    assert_eq!(&*json_primary.token, "json/tok");
+    assert_eq!(json_primary.app_id.as_deref(), Some("987654321"));
+    assert!(json_primary.extracted);
+
+    let json_fallback = extract_token_input(r#"{"token":"tok-only"}"#).unwrap();
+    assert_eq!(&*json_fallback.token, "tok-only");
+    assert_eq!(json_fallback.app_id, None);
+    assert!(json_fallback.extracted);
+
+    let curl = extract_token_input("curl 'https://www.qobuz.com/api.json/0.2/user/get?app_id=123456789' \\\n  -H 'x-user-auth-token: curl-tok'").unwrap();
+    assert_eq!(&*curl.token, "curl-tok");
+    assert_eq!(curl.app_id.as_deref(), Some("123456789"));
+    assert!(curl.extracted);
+
+    let mut wiped = curl.token;
+    assert_eq!(&*wiped, "curl-tok");
+    wiped.zeroize();
+    assert!(wiped.is_empty());
+}
+
+#[test]
+fn token_extract_rejects_malformed_and_control_inputs() {
+    let oversized = "t".repeat(4097);
+    for invalid in [
+        "",
+        "   \r\n\t ",
+        "bad token",
+        "bad\x00token",
+        "bad\x07token",
+        "bad\ntoken",
+        r#"{"user_auth_token":"bad\u0000tok"}"#,
+        r#"{"user_auth_token":""}"#,
+        r#"{"other":"value"}"#,
+        "?user_auth_token=bad%00tok",
+        "?user_auth_token=bad%ZZtok",
+        "?user_auth_token=",
+        "https://www.qobuz.com/api.json/0.2/user/get?app_id=123456789",
+        "X-User-Auth-Token: ",
+        "curl -H 'Authorization: Bearer nope' https://example.test",
+        oversized.as_str(),
+    ] {
+        assert_eq!(
+            extract_token_input(invalid).unwrap_err().code,
+            "invalid_token",
+            "expected invalid_token for {invalid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_phase_serializes_snake_case_and_validate_token_emits_expected_sequences() {
+    use serde_json::json;
+
+    assert_eq!(
+        [
+            serde_json::to_value(AuthPhase::DiscoveringBundle).unwrap(),
+            serde_json::to_value(AuthPhase::PreparingOauth).unwrap(),
+            serde_json::to_value(AuthPhase::WaitingForBrowser).unwrap(),
+            serde_json::to_value(AuthPhase::ExchangingCode).unwrap(),
+            serde_json::to_value(AuthPhase::VerifyingIdentity).unwrap(),
+            serde_json::to_value(AuthPhase::ProbingStream).unwrap(),
+        ],
+        [
+            json!("discovering_bundle"),
+            json!("preparing_oauth"),
+            json!("waiting_for_browser"),
+            json!("exchanging_code"),
+            json!("verifying_identity"),
+            json!("probing_stream"),
+        ]
+    );
+
+    let phases = std::sync::Mutex::new(Vec::new());
+    let mut input = Credentials::default();
+    input.token = "fixture-token".into();
+    let _ = validate_token(
+        input,
+        false,
+        #[cfg(target_os = "macos")]
+        None,
+        |phase| phases.lock().unwrap().push(phase),
+        || async {
+            Ok(Candidates {
+                app_id: "123456789".into(),
+                secrets: vec!["fixture-key".into()],
+            })
+        },
+        |_| async { Ok(("42".into(), SessionSummary::default())) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        phases.into_inner().unwrap(),
+        [AuthPhase::DiscoveringBundle, AuthPhase::VerifyingIdentity]
+    );
+
+    let rediscovery_phases = std::sync::Mutex::new(Vec::new());
+    let mut saved = Credentials::default();
+    saved.token = "fixture-token".into();
+    saved.app_id = "111111111".into();
+    saved.app_secret = "old-key".into();
+    let _ = validate_token(
+        saved,
+        true,
+        #[cfg(target_os = "macos")]
+        None,
+        |phase| rediscovery_phases.lock().unwrap().push(phase),
+        || async {
+            Ok(Candidates {
+                app_id: "987654321".into(),
+                secrets: vec!["new-key".into()],
+            })
+        },
+        |candidate| {
+            let ok = candidate.app_id == "987654321";
+            std::future::ready(if ok {
+                Ok(("42".into(), SessionSummary::default()))
+            } else {
+                Err(QobuzError::new("invalid_app_id", "fixture", false))
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rediscovery_phases.into_inner().unwrap(),
+        [
+            AuthPhase::VerifyingIdentity,
+            AuthPhase::DiscoveringBundle,
+            AuthPhase::VerifyingIdentity,
+        ]
+    );
+}
+
+#[test]
+fn session_summary_parses_tiers_and_masks_hints_when_optional_fields_missing_or_null() {
+    use serde_json::json;
+
+    let studio = parse_session_summary(
+        &json!({
+            "user": {
+                "id": 42,
+                "email": "listener@example.com",
+                "subscription": { "offer": "studio-premier" }
+            }
+        }),
+        TokenTransport::Query,
+        AccessMode::Unknown,
+    );
+    assert_eq!(studio.tier_label.as_deref(), Some("Studio"));
+    assert_eq!(studio.masked_hint.as_deref(), Some("l•••@example.com"));
+    assert_eq!(studio.auth_method, Some("token"));
+
+    let sublime = parse_session_summary(
+        &json!({
+            "user": {
+                "id": 42,
+                "login": "subuser",
+                "credential": { "parameters": { "short_label": "Sublime+" } }
+            }
+        }),
+        TokenTransport::HeaderOnly,
+        AccessMode::Full,
+    );
+    assert_eq!(sublime.tier_label.as_deref(), Some("Sublime"));
+    assert_eq!(sublime.masked_hint.as_deref(), Some("s•••"));
+    assert_eq!(sublime.auth_method, Some("email"));
+
+    let preview = parse_session_summary(
+        &json!({
+            "user": {
+                "id": 42,
+                "email": "a@b.test",
+                "credential": { "parameters": { "hires_streaming": false, "lossless_streaming": false } }
+            }
+        }),
+        TokenTransport::HeaderOnly,
+        AccessMode::Preview,
+    );
+    assert_eq!(preview.tier_label.as_deref(), Some("MP3 previews"));
+    assert_eq!(preview.masked_hint.as_deref(), Some("a•••@b.test"));
+    assert_eq!(preview.auth_method, Some("email"));
+
+    for body in [
+        json!({"user": {"id": 42}}),
+        json!({"user": {"id": 42, "email": null, "login": null, "subscription": null, "credential": null}}),
+        json!({"id": 42, "email": 123, "subscription": [], "credential": "bad"}),
+        json!({"user": {"id": 42, "email": "bad\x00@example.com"}}),
+    ] {
+        let summary = parse_session_summary(&body, TokenTransport::Query, AccessMode::Unknown);
+        assert_eq!(summary.tier_label, None);
+        assert_eq!(summary.masked_hint, None);
+        assert_eq!(summary.auth_method, Some("token"));
     }
 }

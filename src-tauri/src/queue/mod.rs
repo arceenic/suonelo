@@ -9,9 +9,10 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 
+pub use actions::retry_track_lyrics;
 pub use dto::{
-    ClearReport, Confirmation, FileDto, FileKind, FilePhase, JobDto, JobMode, QueueEvent,
-    QueueSnapshot, Status,
+    ClearReport, CloseSummary, Confirmation, FileDto, FileKind, FilePhase, JobDto, JobMode,
+    QueueEvent, QueueSnapshot, Status, TrackLyricsDto, TrackLyricsSource, TrackLyricsState,
 };
 pub use releases::QueueEntryRequest;
 pub use scheduler::scheduler;
@@ -165,16 +166,132 @@ impl Job {
         self.dto.files.iter().any(retryable_file)
     }
 
+    pub(super) fn has_failed_lyrics(&self) -> bool {
+        self.dto.files.iter().any(|file| {
+            file.lyrics
+                .as_ref()
+                .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Failed)
+        })
+    }
+
     pub(super) fn snapshot(&self) -> JobDto {
         let mut dto = self.dto.clone();
+        project_lyrics_rows(self, &mut dto.files);
         dto.generation = self.generation;
         dto.progress = release_progress(self);
         dto.clearable = self.phase != Phase::Active;
         dto.can_retry = self.can_retry_drive()
-            || (!self.running && self.phase == Phase::Finished
-                && (self.dto.status != Status::Completed || self.has_unfinished_files()));
+            || (!self.running
+                && self.phase == Phase::Finished
+                && (self.dto.status != Status::Completed
+                    || self.has_unfinished_files()
+                    || self.has_failed_lyrics()));
         dto
     }
+}
+
+fn project_lyrics_rows(job: &Job, files: &mut Vec<FileDto>) {
+    let projected: Vec<_> = files
+        .iter()
+        .filter(|file| file.kind == FileKind::Lyrics)
+        .filter_map(|lrc| {
+            let Extra::Lyrics { track, .. } = job.extras.get(&lrc.id)? else {
+                return None;
+            };
+            Some((
+                job.audio_file_id(*track),
+                lrc.id,
+                lrc.status,
+                lrc.path.clone(),
+                lrc.reason.clone(),
+            ))
+        })
+        .collect();
+    for (audio_id, lrc_id, status, path, reason) in projected {
+        let Some(audio) = files
+            .iter_mut()
+            .find(|file| file.id == audio_id && file.kind == FileKind::Audio)
+        else {
+            continue;
+        };
+        match status {
+            Status::Queued | Status::Downloading | Status::Retrying => {
+                if matches!(
+                    audio.status,
+                    Status::Failed | Status::Cancelled | Status::Unavailable
+                ) {
+                    audio.lyrics = None;
+                } else if audio
+                    .lyrics
+                    .as_ref()
+                    .is_none_or(|lyrics| lyrics.state == TrackLyricsState::Pending)
+                {
+                    audio.lyrics = Some(TrackLyricsDto::pending(Some(lrc_id)));
+                }
+            }
+            Status::Completed => {
+                if audio
+                    .lyrics
+                    .as_ref()
+                    .is_none_or(|lyrics| lyrics.state != TrackLyricsState::Ready)
+                {
+                    audio.lyrics = Some(TrackLyricsDto {
+                        state: TrackLyricsState::Ready,
+                        file_id: Some(lrc_id),
+                        path: path.map(|p| p.to_string_lossy().into_owned()),
+                        source: None,
+                        timed: None,
+                        reason: None,
+                    });
+                }
+            }
+            Status::Unavailable => {
+                audio.lyrics = Some(TrackLyricsDto {
+                    state: TrackLyricsState::Unavailable,
+                    file_id: Some(lrc_id),
+                    path: None,
+                    source: None,
+                    timed: None,
+                    reason,
+                });
+            }
+            Status::Failed => {
+                audio.lyrics = Some(TrackLyricsDto {
+                    state: TrackLyricsState::Failed,
+                    file_id: Some(lrc_id),
+                    path: None,
+                    source: None,
+                    timed: None,
+                    reason,
+                });
+            }
+            Status::Cancelled => {
+                if audio
+                    .lyrics
+                    .as_ref()
+                    .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
+                {
+                    audio.lyrics = None;
+                }
+            }
+            Status::Incomplete => {}
+        }
+    }
+    for file in files.iter_mut() {
+        if file.kind == FileKind::Audio
+            && matches!(
+                file.status,
+                Status::Failed | Status::Cancelled | Status::Unavailable
+            )
+            && file
+                .lyrics
+                .as_ref()
+                .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
+        {
+            file.lyrics = None;
+        }
+    }
+    files.retain(|file| file.kind != FileKind::Lyrics);
 }
 
 pub(super) struct Batch {

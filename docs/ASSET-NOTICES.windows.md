@@ -7,6 +7,8 @@ The application's software license and the licenses of its bundled assets apply 
 - Lucide icons retain their ISC and Feather-derived MIT notices in LUCIDE-LICENSE.txt.
 - Space Grotesk retains its OFL-1.1 notice in SPACE-GROTESK-OFL.txt.
 - The Rust FLAC decoder `decibri-decode` and its dependency `decibri-resampler` retain the Decibri copyright and Apache License 2.0 in `DECIBRI-APACHE-2.0.txt`.
+- The pure-Rust JPEG encoder `jpegli-rs` is licensed under AGPL-3.0-or-later (`JPEGLI-RS-AGPL-3.0.txt`).
+- The pure-Rust audio decoder `symphonia` is licensed under MPL-2.0 (`SYMPHONIA-MPL-2.0.txt`).
 - The four quality-selector SVG exports were supplied through the project owner's Figma design, node 60:3. They are distributed unchanged and retain their original rights.
 - FRONTEND-LICENSES.txt in the portable package contains available notices for the installed direct frontend dependencies.
 

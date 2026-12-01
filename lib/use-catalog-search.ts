@@ -1,9 +1,9 @@
 import { isMac } from "@/lib/platform";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   desktop, errorMessage, type Account, type Destination, type SearchAction, type SearchDetail,
   type SearchGenre, type SearchId, type SearchKind, type SearchReview, type SearchSnapshot, type SearchSort,
-  type SearchSubmissionReport,
+  type SearchSubmissionReport, type SearchSuggestion,
 } from "./desktop";
 
 interface DetailFrame {
@@ -15,12 +15,20 @@ interface DetailFrame {
 const emptySet = new Set<string>();
 let cachedGenres: Promise<SearchGenre[]> | undefined;
 
-function loadSearchGenres() {
+export function loadSearchGenres() {
   cachedGenres ??= desktop.searchGenres().catch(error => {
     cachedGenres = undefined;
     throw error;
   });
   return cachedGenres;
+}
+
+export function isPreviewEligible(account?: Account): boolean {
+  return isMac ? account?.state === "ready" && account.accessMode !== "full" : account?.accessMode === "preview";
+}
+
+function normalizeRecent(query: string): string {
+  return Array.from(query.replace(/[\x00-\x1f\x7f]/g, "").trim().normalize("NFC")).slice(0, 512).join("").trim();
 }
 
 export const searchKey = ({ kind, id }: SearchId) => `${kind}:${id}`;
@@ -41,8 +49,14 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
   const [failure, setFailure] = useState("");
   const [review, setReview] = useState<{ result: SearchReview; destination: Destination }>();
   const [resetting, setResetting] = useState(false);
+  const [recent, setRecent] = useState<string[]>([]);
+  const [hints, setHints] = useState<SearchSuggestion[]>([]);
+  const [activeHint, setActiveHint] = useState(-1);
+  const [suppressed, setSuppressed] = useState(true);
   const sequence = useRef(0);
+  const suggestSeq = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const suggestTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const settled = useRef<{ query: string; generation: number; sort: SearchSort }>(undefined);
   const desiredSort = useRef<SearchSort>("relevance");
   const wasOpen = useRef(false);
@@ -51,7 +65,7 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
   const group = frame ? frame.value?.group : snapshot?.groups[kind];
   const scope = frame ? `detail:${searchKey(frame.key)}` : kind;
   const checked = selected[scope] ?? emptySet;
-  const previewEligible = isMac ? account?.state === "ready" && account.accessMode !== "full" : account?.accessMode === "preview";
+  const previewEligible = isPreviewEligible(account);
   const rows = group?.rows;
   const eligible = useMemo(
     () => (rows ?? []).filter(row => row.key.kind !== "artist" && (previewEligible || row.streamable === true)),
@@ -67,6 +81,27 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
   function next() {
     sequence.current = Math.max(Date.now() * 1000, sequence.current + 1);
     return sequence.current;
+  }
+
+  function nextSuggest() {
+    suggestSeq.current = Math.max(Date.now() * 1000, suggestSeq.current + 1);
+    return suggestSeq.current;
+  }
+
+  function hideSuggestions() {
+    clearTimeout(suggestTimer.current);
+    void desktop.cancelSearchSuggest(nextSuggest()).catch(() => undefined);
+    setHints([]);
+    setActiveHint(-1);
+    setSuppressed(true);
+  }
+
+  function recordRecent(text: string) {
+    const value = normalizeRecent(text);
+    if (!value) return;
+    const folded = value.toLowerCase();
+    setRecent(previous => [value, ...previous.filter(entry => entry.toLowerCase() !== folded)].slice(0, 20));
+    void desktop.recordRecentSearch(value).catch(() => undefined);
   }
 
   function interrupt() {
@@ -103,6 +138,10 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
 
   function queryChange(query: string, immediately = false) {
     interrupt();
+    if (immediately) {
+      hideSuggestions();
+      recordRecent(query);
+    }
     setDraft(query);
     setStack([]);
     setFailure("");
@@ -117,6 +156,60 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
       setPending(account?.state === "ready");
       timer.current = setTimeout(() => void run(query, filter, "start"), 250);
     }
+  }
+
+  function inputChange(query: string) {
+    setHints([]);
+    setActiveHint(-1);
+    setSuppressed(false);
+    queryChange(query, false);
+  }
+
+  function submitSearch() {
+    const target = activeHint >= 0 && hints[activeHint] ? hints[activeHint].value : draft;
+    queryChange(target, true);
+  }
+
+  function selectSuggestion(value: string) {
+    queryChange(value, true);
+  }
+
+  function fillSuggestion(value: string) {
+    hideSuggestions();
+    queryChange(value, false);
+  }
+
+  function selectRecent(entry: string) {
+    queryChange(entry, true);
+  }
+
+  function removeRecent(entry: string) {
+    setRecent(previous => previous.filter(value => value !== entry));
+    void desktop.removeRecentSearch(entry).catch(() => undefined);
+  }
+
+  function clearRecent() {
+    setRecent([]);
+    void desktop.clearRecentSearches().catch(() => undefined);
+  }
+
+  function suggestionKeyDown(event: KeyboardEvent<HTMLInputElement>): boolean {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return false;
+    if (hints.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const nextIndex = activeHint < 0 ? (step === 1 ? 0 : hints.length - 1) : (activeHint + step + hints.length) % hints.length;
+      setActiveHint(nextIndex);
+      document.getElementById(`preview-suggestion-${nextIndex}`)?.scrollIntoView({ block: "nearest" });
+    } else if (hints.length && event.key === "Escape") {
+      hideSuggestions();
+    } else if (event.key === "Tab" && activeHint >= 0 && hints[activeHint] && !event.shiftKey) {
+      fillSuggestion(hints[activeHint].value);
+    } else {
+      return false;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    return true;
   }
 
   function filterChange(ids: number[]) {
@@ -150,7 +243,11 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
     const request = next();
     setPending(true);
     setFailure("");
-    if (mode === "open") setStack(previous => [...previous, { key, whole: false }]);
+    if (mode === "open") {
+      hideSuggestions();
+      recordRecent(settled.current?.query || draft);
+      setStack(previous => [...previous, { key, whole: false }]);
+    }
     try {
       const value = await desktop.searchDetail({
         sequence: request, generation: snapshot.generation, key,
@@ -215,6 +312,7 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
       }
       const report = await desktop.commitSearch(token);
       if (sequence.current !== request) return;
+      recordRecent(settled.current?.query || draft);
       setReview(undefined);
       toggle(report.accepted, false);
       if (frame?.whole && report.accepted.length) toggleWhole();
@@ -245,10 +343,34 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
   }
 
   useEffect(() => {
+    clearTimeout(suggestTimer.current);
+    const normalized = normalizeRecent(draft);
+    if (!open || suppressed || normalized.length < 2) {
+      void desktop.cancelSearchSuggest(nextSuggest()).catch(() => undefined);
+      setHints([]);
+      setActiveHint(-1);
+      return;
+    }
+    const request = nextSuggest();
+    suggestTimer.current = setTimeout(() => {
+      void desktop.searchSuggest(request, normalized).then(result => {
+        if (suggestSeq.current === request) {
+          setHints(result);
+          setActiveHint(-1);
+        }
+      }).catch(() => {
+        if (suggestSeq.current === request) setHints([]);
+      });
+    }, 120);
+    return () => clearTimeout(suggestTimer.current);
+  }, [draft, open, suppressed]);
+
+  useEffect(() => {
     if (!open) {
       if (wasOpen.current) {
         wasOpen.current = false;
         interrupt();
+        hideSuggestions();
         setStack(previous => previous.filter(item => item.value));
       }
       return;
@@ -256,16 +378,18 @@ export function useCatalogSearch(open: boolean, account: Account | undefined, be
     wasOpen.current = true;
     let mounted = true;
     void loadSearchGenres().then(value => { if (mounted) setGenres(value); }).catch(() => undefined);
+    void desktop.listRecentSearches().then(items => { if (mounted) setRecent(items.map(item => item.query)); }).catch(() => undefined);
     if (account?.state === "ready") {
       void run(draft, filter, settled.current?.query === draft ? "sort" : "start");
     }
-    return () => { mounted = false; clearTimeout(timer.current); };
+    return () => { mounted = false; clearTimeout(timer.current); clearTimeout(suggestTimer.current); };
   }, [open, account?.state]);
 
   return {
     draft, kind, sort, layout, setLayout, genres, filter, snapshot, frame, group, pending, writing, failure, checked, previewEligible, eligible, chosen,
-    review, setReview, resetting, setResetting, clearHistory, submit, queryChange, filterChange, sortChange, tabChange, fetchDetail,
-    back, toggleWhole, toggle, interrupt,
+    recent, hints, activeHint, review, setReview, resetting, setResetting, clearHistory, submit, queryChange, inputChange, submitSearch,
+    selectSuggestion, hideSuggestions, selectRecent, removeRecent, clearRecent, suggestionKeyDown,
+    filterChange, sortChange, tabChange, fetchDetail, back, toggleWhole, toggle, interrupt,
     more: () => frame ? void fetchDetail(frame.key, "more") : void run(draft, filter, "more", kind, group?.cursor),
     retry: () => frame ? void fetchDetail(frame.key, "retry") : void run(draft, filter, settled.current ? "retry" : "start"),
   };

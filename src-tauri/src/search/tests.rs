@@ -346,6 +346,79 @@ async fn search_commit_groups_same_release_tracks_and_upgrades_in_place() {
 }
 
 #[tokio::test]
+async fn typing_search_does_not_record_recent_whereas_commit_detail_and_record_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::initialize_root(dir.path().to_path_buf()).unwrap();
+    app.storage
+        .with_db(|db| recent::migrate(db).map_err(AppError::database))
+        .unwrap();
+
+    let album_json = json!({
+        "id": "001", "title": "Petal", "tracks_count": 1, "streamable": true,
+        "artist": {"id": 10, "name": "Ariana Grande"}
+    });
+    let album = row(Kind::Album, &album_json, None).unwrap();
+    let mut catalog = Catalog::new(
+        1,
+        "typing only".into(),
+        rank::words("typing only"),
+        HashSet::new(),
+        Sort::Relevance,
+    );
+    catalog.groups.get_mut(&Kind::Album).unwrap().rows.insert("001".into(), album.clone());
+    {
+        let mut state = app.state();
+        state.account = Some(Credentials::default());
+        state.search.catalog = Some(catalog);
+    }
+
+    // Debounced typing / filter / sort query calls never insert into profile_recent_searches.
+    let mut filter_req = settings("typing only", 1, Kind::Album);
+    filter_req.action = Action::Sort;
+    filter_req.sort = Sort::NameAsc;
+    let _ = query(&app, filter_req).await.unwrap();
+    let _ = query(&app, settings("", 2, Kind::Album)).await.unwrap();
+    assert!(app.storage.list_recent_searches().unwrap().is_empty());
+
+    // Explicit record_recent_search records.
+    app.storage.record_recent_search("Manual Enter").unwrap();
+    assert_eq!(
+        app.storage.list_recent_searches().unwrap().iter().map(|r| r.query.as_str()).collect::<Vec<_>>(),
+        ["Manual Enter"]
+    );
+
+    // detail() records catalog.query.
+    let mut detail_pages = Candidates::default();
+    detail_pages.total = Some(0);
+    let mut detail_cat = Catalog::new(3, "Detail Drilldown".into(), rank::words("Detail Drilldown"), HashSet::new(), Sort::Relevance);
+    detail_cat.details.insert(
+        Id { kind: Kind::Album, id: "001".into() },
+        Detail { row: album.clone(), pages: detail_pages },
+    );
+    app.state().search.catalog = Some(detail_cat);
+    let _ = detail(&app, DetailRequest {
+        sequence: 3, generation: 3,
+        key: Id { kind: Kind::Album, id: "001".into() },
+        cursor: None, retry: false,
+    }).await.unwrap();
+    assert_eq!(app.storage.list_recent_searches().unwrap()[0].query, "Detail Drilldown");
+
+    // submit::commit() records catalog.query.
+    let mut commit_cat = Catalog::new(4, "Petal".into(), rank::words("Petal"), HashSet::new(), Sort::Relevance);
+    commit_cat.groups.get_mut(&Kind::Album).unwrap().rows.insert("001".into(), album);
+    app.state().search.catalog = Some(commit_cat);
+    let review = prepare(&app, serde_json::from_value(json!({
+        "generation": 4, "category": "album", "wholeRelease": false,
+        "selected": [{"kind": "album", "id": "001"}], "destination": "downloads"
+    })).unwrap()).unwrap();
+    let _ = commit(&app, review.token.unwrap()).unwrap();
+    assert_eq!(app.storage.list_recent_searches().unwrap()[0].query, "Petal");
+
+    app.state().queue.clear_downloads();
+    app.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "Requires live Qobuz access and explicitly selected protected credentials"]
 async fn live_search_acceptance() {
     let dir = tempfile::tempdir().unwrap();

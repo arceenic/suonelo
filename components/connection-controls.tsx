@@ -1,7 +1,8 @@
 import { Popover } from "@base-ui/react/popover";
-import { CircleGauge, Minus } from "lucide-react";
-import { memo, useId, useRef, useState, useSyncExternalStore } from "react";
+import { CircleGauge, Minus, TriangleAlert } from "lucide-react";
+import { useId, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import type { ConnectionLimit, QueueSnapshot } from "@/lib/desktop";
+import { ConnectionWave } from "./connection-wave";
 import { Button } from "./ui/primitives";
 
 const limits = ["auto", 1, 2, 4, 8, 16, 32, "unlimited"] as const satisfies readonly ConnectionLimit[];
@@ -30,19 +31,37 @@ export function ConnectionSlider({ label, value, change, disabled }: {
 }) {
   const id = useId();
   const index = limits.indexOf(value);
-  return <div className="field connection-slider">
-    <div className="limit-readout"><label htmlFor={id}>{label}</label><output htmlFor={id}>{limitLabel(value)}</output></div>
-    <div className="limit-scroll">
-      <div className="limit-scale">
-        <input id={id} type="range" min={0} max={limits.length - 1} step={1} value={index}
-          aria-valuetext={limitLabel(value)} disabled={disabled}
-          onChange={event => change(limits[event.currentTarget.valueAsNumber])} />
-        <div className="limit-steps" aria-hidden>
-          {limits.map(limit => <span key={limit} data-selected={limit === value}>{limitLabel(limit)}</span>)}
+  const progress = index / (limits.length - 1);
+  const risky = value === 32 || value === "unlimited";
+  const hue = risky ? (limits.length - 1 - index) * 8 : Math.round(140 * (1 - progress));
+  const warningId = `${id}-warning`;
+  return (
+    <div className="field connection-slider" style={{ "--connection-tone": `hsl(${hue} 54% 43%)` } as CSSProperties}>
+      <div className="limit-readout">
+        <label htmlFor={id}>{label}</label>
+        <output htmlFor={id}>{risky && <TriangleAlert className="icon" aria-hidden />}{limitLabel(value)}</output>
+        {risky && (
+          <div id={warningId} role="tooltip" className="connection-warning">
+            <TriangleAlert className="icon" aria-hidden />
+            <span>Using many connections may increase the risk of Qobuz suspending your account.</span>
+          </div>
+        )}
+      </div>
+      <div className="limit-scroll">
+        <div className="limit-scale">
+          <div className="limit-track">
+            <ConnectionWave progress={progress} hue={hue} />
+            <input id={id} type="range" min={0} max={limits.length - 1} step={1} value={index}
+              aria-valuetext={limitLabel(value)} aria-describedby={risky ? warningId : undefined} disabled={disabled}
+              onChange={event => change(limits[event.currentTarget.valueAsNumber])} />
+          </div>
+          <div className="limit-steps" aria-hidden>
+            {limits.map(limit => <span key={limit} data-selected={limit === value}>{limitLabel(limit)}</span>)}
+          </div>
         </div>
       </div>
     </div>
-  </div>;
+  );
 }
 
 export function SpeedControl({ queue, saved, save, disabled, subscribeSpeed, getSpeed }: {

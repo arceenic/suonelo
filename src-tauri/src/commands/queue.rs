@@ -10,13 +10,8 @@ use tauri::ipc::Channel;
 
 #[tauri::command]
 pub async fn bootstrap(app: Managed<'_>) -> Result<BootstrapDto> {
-    let state = app.state();
-    Ok(BootstrapDto {
-        settings: state.settings.dto(&app.root),
-        queue: state.queue.snapshot(),
-        bookmarks: state.bookmark_dtos(),
-        account: state.account_status(),
-    })
+    app.wait_initial_storage().await;
+    Ok(app.bootstrap_dto())
 }
 
 #[tauri::command]
@@ -89,6 +84,7 @@ pub async fn clear_downloads(app: Managed<'_>) -> Result<ClearReport> {
         (report, removed)
     };
     app.media.discard_retained_jobs(&removed).await;
+    app.lyrics_preview.clear();
     Ok(report)
 }
 
@@ -100,6 +96,14 @@ pub fn retry_job(app: Managed<'_>, job_id: u64) -> Result<()> {
 #[tauri::command]
 pub fn retry_file(app: Managed<'_>, job_id: u64, file_id: u64) -> Result<()> {
     retry(app.inner(), job_id, Some(file_id))
+}
+
+#[tauri::command]
+pub async fn retry_track_lyrics(app: Managed<'_>, job_id: u64, file_id: u64) -> Result<()> {
+    app.lyrics_preview.evict_file(job_id, file_id);
+    let result = crate::queue::retry_track_lyrics(app.inner(), job_id, file_id).await;
+    app.lyrics_preview.evict_file(job_id, file_id);
+    result
 }
 
 #[tauri::command]

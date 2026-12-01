@@ -1,5 +1,8 @@
 //! Portable-profile migration. Caller owns the unchanged data/session.lock throughout.
-use crate::error::{AppError, Result};
+use crate::{
+    error::{AppError, Result},
+    platform::fs_kind::FsKind,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -135,11 +138,64 @@ fn write_record(data: &Path, record: &Record) -> Result<()> {
         .map_err(io)?;
     fs::rename(temporary, data.join(JOURNAL)).map_err(io)
 }
+fn checkpoint_source(source: &Connection, fs_kind: FsKind) -> Result<()> {
+    let mode: String = source
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(AppError::database)?;
+    if fs_kind.is_remote() {
+        if mode.eq_ignore_ascii_case("wal") {
+            if source
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = FULL;")
+                .is_err()
+            {
+                source
+                    .execute_batch(
+                        "PRAGMA locking_mode = EXCLUSIVE; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = FULL; PRAGMA locking_mode = NORMAL;",
+                    )
+                    .map_err(AppError::database)?;
+            }
+        } else {
+            source
+                .execute_batch("PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = FULL;")
+                .map_err(AppError::database)?;
+        }
+        return Ok(());
+    }
+    if mode.eq_ignore_ascii_case("wal") {
+        source
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(AppError::database)?;
+    } else {
+        source
+            .execute_batch("PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = FULL;")
+            .map_err(AppError::database)?;
+    }
+    Ok(())
+}
+
+fn publish_migrated(temporary: &Path, current: &Path, fs_kind: FsKind) -> Result<()> {
+    match fs::hard_link(temporary, current) {
+        Ok(()) => fs::remove_file(temporary).map_err(io),
+        Err(error)
+            if !current.exists()
+                && (matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) || (fs_kind.is_remote()
+                    && error.kind() != std::io::ErrorKind::AlreadyExists)) =>
+        {
+            fs::rename(temporary, current).map_err(io)
+        }
+        Err(error) => Err(io(error)),
+    }
+}
+
 pub fn prepare(data: &Path) -> Result<PathBuf> {
     prepare_steps(data, |_| Ok(()))
 }
 
 fn prepare_steps(data: &Path, checkpoint: impl Fn(&str) -> Result<()>) -> Result<PathBuf> {
+    let fs_kind = FsKind::detect(data);
     let legacy = data.join(LEGACY);
     let current = data.join(CURRENT);
     let temporary = data.join(TEMP);
@@ -166,10 +222,8 @@ fn prepare_steps(data: &Path, checkpoint: impl Fn(&str) -> Result<()>) -> Result
             ));
         }
         let source = open(&legacy)?;
+        checkpoint_source(&source, fs_kind)?;
         checked(&source)?;
-        source
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(AppError::database)?;
         let signature = fingerprint(&source)?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -238,8 +292,7 @@ fn prepare_steps(data: &Path, checkpoint: impl Fn(&str) -> Result<()>) -> Result
         }
         checkpoint("temporary")?;
         // Same-directory hard-link publication is atomic and fails if the destination exists.
-        fs::hard_link(&temporary, &current).map_err(io)?;
-        fs::remove_file(&temporary).map_err(io)?;
+        publish_migrated(&temporary, &current, fs_kind)?;
         checkpoint("published")?;
     }
     if fingerprint(&open(&current)?)? != record.fingerprint {
@@ -310,6 +363,42 @@ mod crash_wal_tests {
                     .get::<_, String>(0))
                 .unwrap(),
             "uncheckpointed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remote_truncate_tests {
+    use super::*;
+
+    #[test]
+    fn remote_checkpoint_switches_to_truncate_and_migrates_without_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let legacy_path = data.join(LEGACY);
+        let db = Connection::open(&legacy_path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = TRUNCATE; PRAGMA user_version = 2;
+             CREATE TABLE settings(id INTEGER PRIMARY KEY, value TEXT);
+             INSERT INTO settings VALUES(1, 'remote-truncate');",
+        )
+        .unwrap();
+        checkpoint_source(&db, FsKind::RemoteOrNetwork).unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "truncate");
+        drop(db);
+
+        let current = prepare(&data).unwrap();
+        assert!(!data.join(format!("{CURRENT}-wal")).exists());
+        assert_eq!(
+            open(&current)
+                .unwrap()
+                .query_row("SELECT value FROM settings", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "remote-truncate"
         );
     }
 }

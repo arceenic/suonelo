@@ -1,9 +1,11 @@
 mod validate;
+mod vorbis_cover;
 #[cfg(test)]
 mod tests;
 
 pub use validate::validate_cover_filename;
 pub(in crate::media) use validate::{ImageInfo, image_data_info};
+pub(in crate::media) use vorbis_cover::{MAX_VORBIS_PICTURE_BLOCK, vorbis_picture_block_len};
 use validate::{COVER_EXTENSIONS, extra_directory, image_info, verify_pdf};
 
 use std::{
@@ -19,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{
-    Media, MediaError, TransferProgress, blocking, cancellable, copy_stage, existing_root,
+    AudioFormat, Media, MediaError, TransferProgress, blocking, cancellable, copy_stage,
+    existing_root,
     output_store::{CheckCancelled, Receipt, Stage},
     template::sanitize,
 };
@@ -76,6 +79,9 @@ pub struct ArtworkOutput {
 #[derive(Default)]
 pub struct ArtworkCache {
     staged: OnceCell<Result<StagedArtwork, MediaError>>,
+    vorbis_embed: OnceCell<Result<Stage, MediaError>>,
+    #[cfg(test)]
+    vorbis_encode_count: std::sync::atomic::AtomicUsize,
 }
 
 impl ArtworkCache {
@@ -86,6 +92,25 @@ impl ArtworkCache {
         self.staged
             .get_or_try_init(|| async {
                 match load().await {
+                    Err(error) if matches!(error.code, "disk_full" | "cancelled") => Err(error),
+                    settled => Ok(settled),
+                }
+            })
+            .await?
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    async fn prepare_vorbis_embed(
+        &self,
+        encode: impl AsyncFnOnce() -> Result<Stage, MediaError>,
+    ) -> Result<&Stage, MediaError> {
+        self.vorbis_embed
+            .get_or_try_init(|| async {
+                #[cfg(test)]
+                self.vorbis_encode_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match encode().await {
                     Err(error) if matches!(error.code, "disk_full" | "cancelled") => Err(error),
                     settled => Ok(settled),
                 }
@@ -337,43 +362,63 @@ impl Media {
         transfer: &TransferContext,
         cancel: &CancellationToken,
         cache: &ArtworkCache,
+        target_format: AudioFormat,
     ) -> Result<PathBuf, MediaError> {
         cancel.check()?;
         validate_cover_filename(basename)?;
         let basename = cover_basename(basename);
-        match tokio::fs::symlink_metadata(directory).await {
+        let existing = match tokio::fs::symlink_metadata(directory).await {
             Err(error)
-                if directory.is_absolute() && error.kind() == std::io::ErrorKind::NotFound => {}
+                if directory.is_absolute() && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
             _ => {
                 let directory = extra_directory(directory).await?;
                 let _guard = self.lock_path(&directory.join(basename), cancel).await?;
-                if let Some(cover) = self
-                    .verified_artwork(track, &directory, resolution, basename, cancel)
+                self.verified_artwork(track, &directory, resolution, basename, cancel)
                     .await?
-                {
-                    return Ok(cover.path);
-                }
+                    .map(|cover| cover.path)
             }
+        };
+        let source_path = if let Some(cover) = existing {
+            cover
+        } else {
+            let quiet = |_| {};
+            cache
+                .prepare(async || {
+                    self.stage_artwork(track, staging_dir, resolution, transfer, cancel, &quiet)
+                        .await
+                })
+                .await
+                .map_err(|error| map_disk_full(error, transfer, staging_dir))?
+                .file
+                .path()
+                .to_owned()
+        };
+        if target_format != AudioFormat::Flac {
+            return Ok(source_path);
         }
-        let quiet = |_| {};
-        let prepared = cache
-            .prepare(async || {
-                self.stage_artwork(track, staging_dir, resolution, transfer, cancel, &quiet)
+        let check_path = source_path.clone();
+        if !blocking(move || vorbis_cover::needs_vorbis_compression(&check_path)).await? {
+            return Ok(source_path);
+        }
+        let embedded = cache
+            .prepare_vorbis_embed(async || {
+                vorbis_cover::compress_for_vorbis_embed(self, &source_path, staging_dir, cancel)
                     .await
             })
             .await
-            .map_err(|error| {
-                if error.code == "disk_full" {
-                    transfer.disk_full(error.path.as_deref().unwrap_or(staging_dir));
-                }
-                error
-            })?;
-        Ok(prepared.file.path().to_owned())
+            .map_err(|error| map_disk_full(error, transfer, staging_dir))?;
+        Ok(embedded.path().to_owned())
     }
 
     pub async fn discard_artwork(&self, cache: ArtworkCache) {
         if let Some(Ok(staged)) = cache.staged.into_inner() {
             self.store.discard(staged.file).await;
+        }
+        if let Some(Ok(embedded)) = cache.vorbis_embed.into_inner() {
+            self.store.discard(embedded).await;
         }
     }
 
@@ -670,6 +715,13 @@ impl Media {
             }
         }
     }
+}
+
+fn map_disk_full(error: MediaError, transfer: &TransferContext, staging_dir: &Path) -> MediaError {
+    if error.code == "disk_full" {
+        transfer.disk_full(error.path.as_deref().unwrap_or(staging_dir));
+    }
+    error
 }
 
 fn cover_basename(input: &str) -> &str {

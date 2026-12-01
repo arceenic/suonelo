@@ -1,7 +1,26 @@
 export type Mode = "system" | "light" | "dark";
 export type DownloadMode = "sequential" | "concurrent";
+export type DefaultHome = "downloads" | "explore";
+export type DataFolderMode = "appdata" | "custom" | "legacy_portable";
+export type DataFolderStatus = "ready" | "needs_setup" | "offline";
 export type ConnectionLimit = "auto" | "unlimited" | 1 | 2 | 4 | 8 | 16 | 32;
 export type Theme = "Suonelo" | "Vercel" | "Spotify" | "Material Design" | "Claymorphism" | "Violet";
+
+export interface DataFolderInfo {
+  status: DataFolderStatus;
+  mode: DataFolderMode | null;
+  path: string;
+  defaultAppDataPath: string;
+  isRemote: boolean;
+  reason?: string;
+}
+
+export interface CloseDecision {
+  requiresConfirmation: boolean;
+  activeJobs: number;
+  queuedJobs: number;
+  activeTransfers: number;
+}
 
 export interface Settings {
   revision: number;
@@ -29,17 +48,48 @@ export interface Settings {
   lightTheme?: Theme | null;
   darkTheme?: Theme | null;
   outputMissing: boolean;
+  defaultHome: DefaultHome;
+  confirmExitOnPending: boolean;
+  audioOutputDevice: string | null;
+  bitPerfectMode: boolean;
+  playerVolume: number;
 }
 
 export type SettingsPatch = Partial<Omit<Settings, "revision" | "outputMissing" | "lightTheme" | "darkTheme" | "theme">> & { theme?: Theme };
 export type FileStatus = "queued" | "downloading" | "retrying" | "completed" | "failed" | "cancelled" | "unavailable";
 export type FilePhase = "queued" | "connecting" | "transferring" | "processing" | "retrying" | "completed" | "failed" | "cancelled" | "unavailable";
 
+export type TrackLyricsState = "pending" | "ready" | "failed" | "unavailable";
+export type LyricsSource = "qobuz" | "lrclib";
+
+export interface TrackLyrics {
+  state: TrackLyricsState;
+  fileId?: number | null;
+  path?: string | null;
+  source?: LyricsSource | null;
+  timed?: boolean | null;
+  reason?: string | null;
+}
+
+export interface LyricsLine {
+  startMs: number | null;
+  text: string;
+}
+
+export interface LyricsPreview {
+  trackId: string;
+  title: string;
+  artist: string;
+  timed: boolean;
+  lines: LyricsLine[];
+}
+
 export interface FileItem {
   id: number;
   kind: "audio" | "artwork" | "booklet" | "lyrics" | "playlist";
   title: string;
   album?: string | null;
+  edition?: string | null;
   disc?: number | null;
   status: FileStatus;
   generation: number;
@@ -56,6 +106,7 @@ export interface FileItem {
   replacementToken?: string | null;
   reused?: boolean;
   independentRetry?: boolean;
+  lyrics?: TrackLyrics | null;
 }
 
 export interface Job {
@@ -149,6 +200,9 @@ export interface Account {
   accessMode?: "unknown" | "full" | "preview";
   reasonCode?: string | null;
   reason?: string | null;
+  tierLabel?: string | null;
+  maskedHint?: string | null;
+  authMethod?: "token" | "email" | null;
 }
 
 export interface Credentials {
@@ -175,6 +229,7 @@ export interface Bootstrap {
   queue: QueueSnapshot;
   bookmarks: Bookmark[];
   account: Account;
+  dataFolder: DataFolderInfo;
 }
 
 export type Destination = "downloads" | "bookmarks";
@@ -291,4 +346,140 @@ export interface LinkFileInspection {
 }
 
 export type ValidationResult = { account: Account | null; confirmation: "switch" | "active" | null };
-export type EmailSignInPhase = "waiting" | "validating";
+export type AuthPhase =
+  | "discovering_bundle"
+  | "preparing_oauth"
+  | "waiting_for_browser"
+  | "exchanging_code"
+  | "verifying_identity"
+  | "probing_stream";
+
+export type ExploreCategory = "new_releases" | "playlists" | "essentials" | "top_albums" | "awards";
+export type ExploreItemKind = "album" | "playlist";
+
+export interface ExploreItem {
+  id: string;
+  kind: ExploreItemKind;
+  title: string;
+  byline: string | null;
+  date: string | null;
+  edition: string | null;
+  award: string | null;
+  genreId: number | null;
+  genre: string | null;
+  trackCount: number | null;
+  duration: number | null;
+  bitDepth: number | null;
+  sampleRate: number | null;
+  hires: boolean | null;
+  explicit: boolean | null;
+  streamable: boolean | null;
+  description: string | null;
+}
+
+export interface ExploreFeedRequest {
+  sequence: number;
+  category: ExploreCategory;
+  genres?: number[];
+  refresh?: boolean;
+}
+
+export interface ExploreFeed {
+  category: ExploreCategory;
+  genres: number[];
+  items: ExploreItem[];
+  total: number | null;
+  cached: boolean;
+}
+
+export interface ExploreDetailRequest {
+  sequence: number;
+  kind: ExploreItemKind;
+  id: string;
+}
+
+export interface ExploreDetail {
+  item: ExploreItem;
+  tracks: SearchRow[];
+  total: number | null;
+}
+
+export interface ExploreSubmissionRequest {
+  kind: ExploreItemKind;
+  id: string;
+  trackIds?: string[];
+  wholeItem?: boolean;
+  destination: Destination;
+}
+
+export interface ExploreSubmissionReport {
+  accepted: number;
+  duplicates: number;
+}
+
+export interface RecentSearch {
+  query: string;
+  usedAtUs: number;
+}
+
+export type SuggestionKind = "recent" | "album" | "track" | "artist";
+
+export interface SearchSuggestion {
+  value: string;
+  byline: string | null;
+  kind: SuggestionKind;
+}
+
+export interface AudioDeviceDto {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  supportsExclusive: boolean;
+}
+
+export interface LocalTrackEntry {
+  jobId: number;
+  fileId: number;
+  path: string;
+  title: string;
+  artist: string;
+  album: string;
+  thumbnail: string | null;
+  durationSecs: number;
+  bitDepth: number | null;
+  sampleRate: number | null;
+  isPreview: boolean;
+}
+
+export type SignalPathMode = "shared" | "bit_perfect" | "fallback_shared";
+
+export interface SignalPathDto {
+  mode: SignalPathMode;
+  pcmBitrateKbps: number | null;
+  bitDepth: number | null;
+  sampleRate: number | null;
+  fallbackReason: string | null;
+}
+
+export type PlayerPlaybackState = "idle" | "playing" | "paused" | "loading" | "error";
+
+export interface PlayerSnapshot {
+  state: PlayerPlaybackState;
+  queue: LocalTrackEntry[];
+  index: number;
+  positionMs: number;
+  durationMs: number;
+  volume: number;
+  device: string | null;
+  bitPerfectRequested: boolean;
+  signalPath: SignalPathDto;
+  error: string | null;
+}
+
+export interface PlayerTick {
+  positionMs: number;
+}
+
+export type PlayerEvent =
+  | { kind: "snapshot"; data: PlayerSnapshot }
+  | { kind: "tick"; data: PlayerTick };

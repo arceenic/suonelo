@@ -17,6 +17,8 @@ export function useSettings(onError: (message: string, type: "error") => void) {
   const [resetVersion, setResetVersion] = useState(0);
 
   const initialize = useCallback((initial: Settings, systemDark = false) => {
+    clearTimeout(timer.current);
+    pending.current = {};
     legacyDark.current = initial.theme == null
       ? initial.appearance === "dark" || (initial.appearance === "system" && systemDark)
       : null;

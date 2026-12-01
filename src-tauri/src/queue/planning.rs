@@ -5,7 +5,7 @@ use crate::{
 use std::{collections::{BTreeSet, HashMap}, path::PathBuf, sync::Arc};
 
 use super::{
-    Extra, FileDto, FileKind, FilePhase, Job, JobMode, Phase, Status,
+    Extra, FileDto, FileKind, FilePhase, Job, JobMode, Phase, Status, TrackLyricsDto,
     mark_file_unavailable, prune_orphan_extras,
     releases::update_release_subtitle,
     runner::{file_error, update_file},
@@ -14,6 +14,8 @@ use super::{
 
 pub(super) fn plan_file_rows(job: &mut Job, plan: &ResolvedResource) {
     job.audio_file_ids.clear();
+    let initial_lyrics = (job.settings.output.lyrics_mode != LyricsMode::Off)
+        .then(|| TrackLyricsDto::pending(None));
     match job.dto.mode {
         JobMode::Audio => {
             job.dto.files = plan
@@ -23,7 +25,10 @@ pub(super) fn plan_file_rows(job: &mut Job, plan: &ResolvedResource) {
                 .map(|(index, track)| {
                     let id = index as u64 + 1;
                     job.audio_file_ids.insert(index, id);
-                    item(id, FileKind::Audio, track.title.clone(), track, Some(track.disc))
+                    let mut file =
+                        item(id, FileKind::Audio, track.title.clone(), track, Some(track.disc));
+                    file.lyrics.clone_from(&initial_lyrics);
+                    file
                 })
                 .collect();
         }
@@ -81,6 +86,7 @@ pub(super) fn item(
             kind,
             FileKind::Audio | FileKind::Artwork | FileKind::Booklet | FileKind::Playlist
         ),
+        lyrics: None,
         album: crate::qobuz::format_album_title(&track.album),
         edition: crate::qobuz::album_version(&track.album),
     }
@@ -134,6 +140,16 @@ pub(super) fn configure_lyrics(job: &mut Job, plan: &ResolvedResource) {
             .files
             .retain(|file| file.kind != FileKind::Lyrics || file.status == Status::Completed);
         prune_orphan_extras(job);
+        let pending = (job.settings.output.lyrics_mode == LyricsMode::Embed)
+            .then(|| TrackLyricsDto::pending(None));
+        for file in &mut job.dto.files {
+            if file.kind == FileKind::Audio
+                && file.status == Status::Queued
+                && job.only_file.is_none_or(|id| id == file.id)
+            {
+                file.lyrics.clone_from(&pending);
+            }
+        }
         return;
     }
     for (index, track) in plan.tracks.iter().enumerate() {
@@ -141,25 +157,38 @@ pub(super) fn configure_lyrics(job: &mut Job, plan: &ResolvedResource) {
         if job.only_file.is_some_and(|id| id != audio_id) {
             continue;
         }
-        let Some(audio) = job.dto.files.iter().find(|file| file.id == audio_id) else {
+        let Some(audio_status) = job
+            .dto
+            .files
+            .iter()
+            .find(|file| file.id == audio_id)
+            .map(|file| file.status)
+        else {
             continue;
         };
-        if audio.status != Status::Queued {
+        if audio_status != Status::Queued {
             continue;
         }
-        let title = format!("Lyrics · {}", track.title);
-        if lyric_file(job, index).is_none() {
-            let id = next_file(job);
-            job.dto
-                .files
-                .push(item(id, FileKind::Lyrics, title, track, Some(track.disc)));
-            job.extras.insert(
-                id,
-                Extra::Lyrics {
-                    track: index,
-                    audio: PathBuf::new(),
-                },
-            );
+        let lrc_id = match lyric_file(job, index) {
+            Some(existing) => existing,
+            None => {
+                let id = next_file(job);
+                let title = format!("Lyrics · {}", track.title);
+                job.dto
+                    .files
+                    .push(item(id, FileKind::Lyrics, title, track, Some(track.disc)));
+                job.extras.insert(
+                    id,
+                    Extra::Lyrics {
+                        track: index,
+                        audio: PathBuf::new(),
+                    },
+                );
+                id
+            }
+        };
+        if let Some(audio) = job.dto.files.iter_mut().find(|file| file.id == audio_id) {
+            audio.lyrics = Some(TrackLyricsDto::pending(Some(lrc_id)));
         }
     }
 }

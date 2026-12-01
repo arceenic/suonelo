@@ -36,9 +36,14 @@ const LEGACY_STAGE_PREFIX: &str = ".qbdlx-stage-"; // Recovery compatibility onl
 
 #[derive(Clone)]
 pub(super) struct OutputStore {
+    target: Arc<Mutex<OutputStoreTarget>>,
+    db: Arc<Mutex<Option<Connection>>>,
+}
+
+struct OutputStoreTarget {
     database: PathBuf,
     portable_root: PathBuf,
-    db: Arc<Mutex<Option<Connection>>>,
+    journal_policy: crate::storage::JournalPolicy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,11 +109,32 @@ fn conflict(path: &Path) -> MediaError {
 impl OutputStore {
     pub fn new(database: PathBuf, portable_root: PathBuf) -> Self {
         let portable_root = fs::canonicalize(&portable_root).unwrap_or(portable_root);
+        let journal_policy = crate::storage::JournalPolicy::for_path(&database);
         Self {
-            database,
-            portable_root,
+            target: Arc::new(Mutex::new(OutputStoreTarget {
+                database,
+                portable_root,
+                journal_policy,
+            })),
             db: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn retarget(
+        &self,
+        database: PathBuf,
+        portable_root: PathBuf,
+        journal_policy: crate::storage::JournalPolicy,
+    ) {
+        let portable_root = fs::canonicalize(&portable_root).unwrap_or(portable_root);
+        {
+            let mut target = self.target.lock().unwrap_or_else(|p| p.into_inner());
+            target.database = database;
+            target.portable_root = portable_root;
+            target.journal_policy = journal_policy;
+        }
+        let mut slot = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = None;
     }
 
     fn with_db<T>(
@@ -117,18 +143,23 @@ impl OutputStore {
     ) -> Result<T, MediaError> {
         let mut slot = self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_none() {
-            let connection = Connection::open(&self.database).map_err(|_| storage_error())?;
+            let (database, journal_policy) = {
+                let target = self.target.lock().unwrap_or_else(|p| p.into_inner());
+                (target.database.clone(), target.journal_policy)
+            };
+            let connection = Connection::open(&database).map_err(|_| storage_error())?;
             connection
                 .busy_timeout(Duration::from_secs(5))
                 .map_err(|_| storage_error())?;
-            let _ = connection.execute_batch("PRAGMA journal_mode = WAL;");
+            let _ = crate::storage::apply_journal_policy(&connection, journal_policy);
             *slot = Some(connection);
         }
         operation(slot.as_mut().expect("opened SQLite connection"))
     }
 
     fn location(&self, path: &Path) -> String {
-        if let Ok(relative) = path.strip_prefix(&self.portable_root) {
+        let target = self.target.lock().unwrap_or_else(|p| p.into_inner());
+        if let Ok(relative) = path.strip_prefix(&target.portable_root) {
             format!("portable:{}", relative.to_string_lossy())
         } else {
             format!("external:{}", path.to_string_lossy())
@@ -142,13 +173,19 @@ impl OutputStore {
     fn scoped_path<'a>(&self, location: &'a str) -> Option<(PathBuf, &'a str)> {
         let (scope, value) = location.split_once(':')?;
         let path = Path::new(value);
+        let portable_root = self
+            .target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .portable_root
+            .clone();
         let resolved = match scope {
             "portable"
                 if path
                     .components()
                     .all(|part| matches!(part, Component::Normal(_))) =>
             {
-                self.portable_root.join(path)
+                portable_root.join(path)
             }
             "external"
                 if path.is_absolute()

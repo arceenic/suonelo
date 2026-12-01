@@ -1,9 +1,12 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
-  Account, Bookmark, BookmarkScope, BookmarkSnapshot, Bootstrap, ConnectionLimit, Credentials,
-  Destination, EmailSignInPhase, LargePlan, LinkFileInspection, MetadataField, QueueEvent, QueueSnapshot,
-  SearchDetail, SearchGenre, SearchId, SearchQuery, SearchReview, SearchSnapshot, SearchSubmission,
-  SearchSubmissionReport, Settings, SettingsPatch, SubmissionReport, ValidationResult,
+  Account, AudioDeviceDto, AuthPhase, Bookmark, BookmarkScope, BookmarkSnapshot, Bootstrap,
+  CloseDecision, ConnectionLimit, Credentials, DataFolderMode, Destination, ExploreDetail,
+  ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind, ExploreSubmissionReport,
+  ExploreSubmissionRequest, LargePlan, LinkFileInspection, LyricsPreview, MetadataField,
+  PlayerEvent, PlayerSnapshot, QueueEvent, QueueSnapshot, RecentSearch, SearchDetail, SearchGenre,
+  SearchId, SearchQuery, SearchReview, SearchSnapshot, SearchSubmission, SearchSubmissionReport,
+  SearchSuggestion, Settings, SettingsPatch, SubmissionReport, ValidationResult,
 } from "./ipc-types";
 
 export type * from "./ipc-types";
@@ -14,9 +17,14 @@ function subscribe<T>(command: string, receive: (snapshot: T) => void) {
 }
 
 export const desktop = {
-  // Application lifecycle
+  // Application lifecycle & data folder
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
-  requestClose: () => invoke<{ requiresConfirmation: boolean }>("request_close"),
+  selectInitialDataFolder: (mode: DataFolderMode, customPath?: string) =>
+    invoke<Bootstrap>("select_initial_data_folder", { mode, customPath }),
+  retryDataFolder: () => invoke<Bootstrap>("retry_data_folder"),
+  relocateDataFolder: (mode: DataFolderMode, customPath?: string) =>
+    invoke<Bootstrap>("relocate_data_folder", { mode, customPath }),
+  requestClose: () => invoke<CloseDecision>("request_close"),
   shutdownSession: () => invoke<void>("shutdown_session"),
   openAboutLink: (link: "project" | "qobuz-privacy") => invoke<void>("open_about_link", { link }),
 
@@ -31,6 +39,10 @@ export const desktop = {
     invoke<SubmissionReport>("submit_imported_links", { text, destination, qualityOverride }),
   retryJob: (jobId: number) => invoke<void>("retry_job", { jobId }),
   retryFile: (jobId: number, fileId: number) => invoke<void>("retry_file", { jobId, fileId }),
+  retryTrackLyrics: (jobId: number, fileId: number) =>
+    invoke<void>("retry_track_lyrics", { jobId, fileId }),
+  readTrackLyrics: (jobId: number, fileId: number) =>
+    invoke<LyricsPreview>("read_track_lyrics", { jobId, fileId }),
   replaceSearchAudio: (jobId: number, fileId: number, token: string) =>
     invoke<void>("replace_search_audio", { jobId, fileId, token }),
   releaseFolderStatus: (jobId: number) =>
@@ -64,6 +76,21 @@ export const desktop = {
   prepareSearch: (request: SearchSubmission) => invoke<SearchReview>("prepare_search_submission", { request }),
   commitSearch: (token: string) => invoke<SearchSubmissionReport>("commit_search_submission", { token }),
   clearSearchHistory: () => invoke<string>("clear_search_history"),
+  listRecentSearches: () => invoke<RecentSearch[]>("list_recent_searches"),
+  recordRecentSearch: (query: string) => invoke<void>("record_recent_search", { query }),
+  removeRecentSearch: (query: string) => invoke<void>("remove_recent_search", { query }),
+  clearRecentSearches: () => invoke<void>("clear_recent_searches"),
+  searchSuggest: (sequence: number, query: string) =>
+    invoke<SearchSuggestion[]>("search_suggest", { sequence, query }),
+  cancelSearchSuggest: (sequence: number) => invoke<void>("search_suggest_cancel", { sequence }),
+
+  // Explore catalog
+  exploreFeed: (request: ExploreFeedRequest) => invoke<ExploreFeed>("explore_feed", { request }),
+  exploreDetail: (request: ExploreDetailRequest) => invoke<ExploreDetail>("explore_detail", { request }),
+  exploreArtwork: (kind: ExploreItemKind, id: string) =>
+    invoke<string | null>("explore_artwork", { kind, id }),
+  exploreSubmit: (request: ExploreSubmissionRequest) =>
+    invoke<ExploreSubmissionReport>("explore_submit", { request }),
 
   // Settings & metadata
   clearBookmarks: () => invoke<void>("clear_bookmarks"),
@@ -82,12 +109,28 @@ export const desktop = {
   // Account & keyring
   removeCredentials: () => invoke<Account>("reset_vault", { confirmation: true }),
   retryVaultAccess: () => invoke<Account>("retry_vault_access"),
-  validateCredentials: (attempt: string, input?: Credentials) =>
-    invoke<ValidationResult>("validate_credentials", { attempt, input }),
-  startEmailSignIn: (attempt: string, receive: (phase: EmailSignInPhase) => void) =>
+  validateCredentials: (attempt: string, input?: Credentials, receive?: (phase: AuthPhase) => void) =>
+    invoke<ValidationResult>("validate_credentials", { attempt, input, phase: new Channel(receive ?? (() => {})) }),
+  startEmailSignIn: (attempt: string, receive: (phase: AuthPhase) => void) =>
     invoke<ValidationResult>("start_email_sign_in", { attempt, phase: new Channel(receive) }),
+  focusEmailSignIn: () => invoke<void>("focus_email_sign_in"),
   confirmAccountValidation: (attempt: string) => invoke<Account>("confirm_account_validation", { attempt }),
   cancelAccountValidation: (attempt: string) => invoke<void>("cancel_account_validation", { attempt }),
+
+  // Local audio player
+  playerListDevices: () => invoke<AudioDeviceDto[]>("player_list_devices"),
+  playerPlayReleaseTrack: (jobId: number, fileId: number) =>
+    invoke<PlayerSnapshot>("player_play_release_track", { jobId, fileId }),
+  playerTogglePause: () => invoke<PlayerSnapshot>("player_toggle_pause"),
+  playerSeek: (positionMs: number) => invoke<PlayerSnapshot>("player_seek", { positionMs }),
+  playerNext: () => invoke<PlayerSnapshot>("player_next"),
+  playerPrevious: () => invoke<PlayerSnapshot>("player_previous"),
+  playerStop: () => invoke<PlayerSnapshot>("player_stop"),
+  playerSetVolume: (volume: number) => invoke<PlayerSnapshot>("player_set_volume", { volume }),
+  playerSetOutput: (device: string | null, bitPerfect: boolean) =>
+    invoke<PlayerSnapshot>("player_set_output", { device, bitPerfect }),
+  subscribePlayer: (receive: (event: PlayerEvent) => void) =>
+    invoke<PlayerSnapshot>("subscribe_player", { channel: new Channel(receive) }),
 };
 
 export function automaticSetupFailure(code?: string | null): boolean {

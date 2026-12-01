@@ -2069,3 +2069,432 @@ fn pasted_tracks_coalesce_on_resolution_and_active_rows_accept_additions_cleanly
         ["Track 1", "Track 2", "Track 5"]
     );
 }
+
+#[test]
+fn close_summary_tracks_active_queued_paused_terminal_and_playlist_exports() {
+    let mut settings = Settings::default();
+    let empty = Queue::default();
+    assert_eq!(
+        empty.close_summary(),
+        CloseSummary {
+            pending: false,
+            active_jobs: 0,
+            queued_jobs: 0,
+            active_transfers: 0,
+        }
+    );
+
+    // Terminal statuses only -> no pending close confirmation.
+    let mut terminal = Queue::default();
+    terminal.enqueue(
+        vec![
+            normalize_link("https://play.qobuz.com/album/a1").unwrap(),
+            normalize_link("https://play.qobuz.com/album/a2").unwrap(),
+            normalize_link("https://play.qobuz.com/album/a3").unwrap(),
+            normalize_link("https://play.qobuz.com/album/a4").unwrap(),
+        ],
+        &settings,
+        "Waiting",
+    );
+    for (id, status) in [
+        (1, Status::Completed),
+        (2, Status::Failed),
+        (3, Status::Cancelled),
+        (4, Status::Unavailable),
+    ] {
+        let job = terminal.jobs.get_mut(&id).unwrap();
+        job.phase = Phase::Finished;
+        job.running = false;
+        job.dto.status = status;
+    }
+    assert_eq!(
+        terminal.close_summary(),
+        CloseSummary {
+            pending: false,
+            active_jobs: 0,
+            queued_jobs: 0,
+            active_transfers: 0,
+        }
+    );
+
+    // 2 Active jobs (3 Downloading files) + 1 Eligible job.
+    let mut mixed = Queue::default();
+    mixed.enqueue(
+        vec![
+            normalize_link("https://play.qobuz.com/album/m1").unwrap(),
+            normalize_link("https://play.qobuz.com/album/m2").unwrap(),
+            normalize_link("https://play.qobuz.com/album/m3").unwrap(),
+        ],
+        &settings,
+        "Waiting",
+    );
+    let source = track("1", "m1", 1, 1);
+    {
+        let job1 = mixed.jobs.get_mut(&1).unwrap();
+        job1.phase = Phase::Active;
+        let mut f1 = item(1, FileKind::Audio, "T1".into(), &source, Some(1));
+        f1.status = Status::Downloading;
+        let mut f2 = item(2, FileKind::Audio, "T2".into(), &source, Some(2));
+        f2.status = Status::Downloading;
+        job1.dto.files = vec![f1, f2];
+    }
+    {
+        let job2 = mixed.jobs.get_mut(&2).unwrap();
+        job2.phase = Phase::Active;
+        let mut f3 = item(1, FileKind::Audio, "T3".into(), &source, Some(1));
+        f3.status = Status::Downloading;
+        job2.dto.files = vec![f3];
+    }
+    mixed.jobs.get_mut(&3).unwrap().phase = Phase::Eligible;
+    assert_eq!(
+        mixed.close_summary(),
+        CloseSummary {
+            pending: true,
+            active_jobs: 2,
+            queued_jobs: 1,
+            active_transfers: 3,
+        }
+    );
+
+    // Paused queue with 2 Eligible jobs -> pending true, active_jobs 0, queued_jobs 2.
+    let mut paused = Queue::default();
+    paused.enqueue(
+        vec![
+            normalize_link("https://play.qobuz.com/album/p1").unwrap(),
+            normalize_link("https://play.qobuz.com/album/p2").unwrap(),
+        ],
+        &settings,
+        "Waiting",
+    );
+    paused.user_paused = true;
+    paused.jobs.get_mut(&1).unwrap().phase = Phase::Eligible;
+    paused.jobs.get_mut(&2).unwrap().phase = Phase::Eligible;
+    assert_eq!(
+        paused.close_summary(),
+        CloseSummary {
+            pending: true,
+            active_jobs: 0,
+            queued_jobs: 2,
+            active_transfers: 0,
+        }
+    );
+
+    // Unexported ready playlist export -> pending true even when member job finished.
+    settings.output.create_playlist = true;
+    let mut playlist_q = Queue::default();
+    playlist_q.enqueue(
+        vec![normalize_link("https://play.qobuz.com/playlist/88").unwrap()],
+        &settings,
+        "Waiting",
+    );
+    playlist_q.install_album_rows(
+        1,
+        &ResolvedResource {
+            title: "Mix".into(),
+            edition: None,
+            tracks: vec![release_track("10", "alb8", "Luna", "Horizon", 1, 1, 1)],
+            thumbnail_url: None,
+            thumbnail: None,
+        },
+    );
+    {
+        let job = playlist_q.jobs.get_mut(&1).unwrap();
+        job.phase = Phase::Finished;
+        job.running = false;
+        job.dto.status = Status::Completed;
+        job.paths.insert(0, PathBuf::from("track10.flac"));
+    }
+    playlist_q.remember_playlist_paths(1);
+    assert!(!playlist_q.ready_playlist_exports().is_empty());
+    assert!(playlist_q.close_summary().pending);
+}
+
+#[test]
+fn merged_lyrics_projection_omits_standalone_rows_and_preserves_progress_across_modes() {
+    let plan = Arc::new(ResolvedResource {
+        title: "Album".into(),
+        edition: None,
+        tracks: vec![track("1", "alb", 1, 1), track("2", "alb", 1, 2)],
+        thumbnail_url: None,
+        thumbnail: None,
+    });
+
+    // LyricsMode::Off leaves file.lyrics == None and emits zero FileKind::Lyrics rows.
+    let mut off_settings = Settings::default();
+    off_settings.output.lyrics_mode = LyricsMode::Off;
+    let mut off_queue = Queue::new(&off_settings);
+    off_queue.enqueue(
+        vec![normalize_link("https://play.qobuz.com/album/alb").unwrap()],
+        &off_settings,
+        "Waiting",
+    );
+    {
+        let job = off_queue.jobs.get_mut(&1).unwrap();
+        plan_file_rows(job, &plan);
+        job.plan = Some(plan.clone());
+        planning::configure_lyrics(job, &plan);
+    }
+    let off_files = &off_queue.snapshot().jobs[0].files;
+    assert_eq!(off_files.len(), 2);
+    assert!(off_files.iter().all(|file| file.kind != FileKind::Lyrics));
+    assert!(off_files.iter().all(|file| file.lyrics.is_none()));
+
+    // LyricsMode::External projects hidden FileKind::Lyrics rows onto audio.lyrics without distorting progress.
+    let mut ext_settings = Settings::default();
+    ext_settings.output.lyrics_mode = LyricsMode::External;
+    let mut ext_queue = Queue::new(&ext_settings);
+    ext_queue.enqueue(
+        vec![normalize_link("https://play.qobuz.com/album/alb").unwrap()],
+        &ext_settings,
+        "Waiting",
+    );
+    {
+        let job = ext_queue.jobs.get_mut(&1).unwrap();
+        plan_file_rows(job, &plan);
+        job.plan = Some(plan.clone());
+        job.phase = Phase::Active;
+        job.dto.status = Status::Downloading;
+        planning::configure_lyrics(job, &plan);
+        assert_eq!(job.dto.files.len(), 4);
+    }
+    let snap = ext_queue.snapshot();
+    assert_eq!(snap.jobs[0].files.len(), 2);
+    assert!(snap.jobs[0].files.iter().all(|file| file.kind == FileKind::Audio));
+    assert!(snap.jobs[0].files.iter().all(|file| {
+        file.lyrics
+            .as_ref()
+            .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending && lyrics.file_id.is_some())
+    }));
+
+    {
+        let job = ext_queue.jobs.get_mut(&1).unwrap();
+        complete(&mut job.dto.files[0], PathBuf::from("t1.flac"), None, Some(100));
+        let lrc1 = planning::lyric_file(job, 0).unwrap();
+        update_file(job, lrc1, |file| lyric_failure(file, None));
+        complete(&mut job.dto.files[1], PathBuf::from("t2.flac"), None, Some(100));
+        let lrc2 = planning::lyric_file(job, 1).unwrap();
+        update_file(job, lrc2, |file| {
+            complete(file, PathBuf::from("t2.lrc"), None, Some(20))
+        });
+        job.phase = Phase::Finished;
+        job.dto.status = Status::Completed;
+    }
+    let snap = ext_queue.snapshot();
+    assert_eq!(snap.jobs[0].progress, Some(100));
+    assert_eq!(
+        snap.jobs[0].files[0].lyrics.as_ref().map(|l| l.state),
+        Some(TrackLyricsState::Unavailable)
+    );
+    assert_eq!(
+        snap.jobs[0].files[1].lyrics.as_ref().map(|l| l.state),
+        Some(TrackLyricsState::Ready)
+    );
+    assert_eq!(
+        snap.jobs[0].files[1].lyrics.as_ref().and_then(|l| l.path.as_deref()),
+        Some("t2.lrc")
+    );
+
+    // Cancelling a job clears Pending lyrics while keeping Ready/Unavailable intact.
+    let mut cancel_queue = Queue::new(&ext_settings);
+    cancel_queue.enqueue(
+        vec![normalize_link("https://play.qobuz.com/album/alb").unwrap()],
+        &ext_settings,
+        "Waiting",
+    );
+    {
+        let job = cancel_queue.jobs.get_mut(&1).unwrap();
+        plan_file_rows(job, &plan);
+        job.plan = Some(plan.clone());
+        planning::configure_lyrics(job, &plan);
+        complete(&mut job.dto.files[0], PathBuf::from("t1.flac"), None, Some(100));
+        job.dto.files[0].lyrics = Some(TrackLyricsDto {
+            state: TrackLyricsState::Ready,
+            file_id: Some(3),
+            path: Some("t1.lrc".into()),
+            source: Some(crate::qobuz::LyricsSource::Lrclib),
+            timed: Some(true),
+            reason: None,
+        });
+        actions::cancel(job);
+    }
+    let snap = cancel_queue.snapshot();
+    assert_eq!(
+        snap.jobs[0].files[0].lyrics.as_ref().map(|l| l.state),
+        Some(TrackLyricsState::Ready)
+    );
+    assert!(snap.jobs[0].files[1].lyrics.is_none());
+}
+
+#[tokio::test]
+async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::initialize_root(dir.path().to_owned()).unwrap();
+    let flac_bytes = include_bytes!("../../tests/fixtures/pipeline-pcm16-mono.flac");
+    let ext_audio = dir.path().join("ext.flac");
+    let embed_audio = dir.path().join("embed.flac");
+    std::fs::write(&ext_audio, flac_bytes).unwrap();
+    std::fs::write(&embed_audio, flac_bytes).unwrap();
+
+    let plan = Arc::new(ResolvedResource {
+        title: "Album".into(),
+        edition: None,
+        tracks: vec![track("101", "alb1", 1, 1)],
+        thumbnail_url: None,
+        thumbnail: None,
+    });
+
+    {
+        let mut state = app.state();
+        state.account = Some(crate::qobuz::Credentials {
+            token: "tok".into(),
+            app_id: "123456789".into(),
+            app_secret: "sec".into(),
+            transport: crate::qobuz::TokenTransport::HeaderOnly,
+            access_mode: crate::qobuz::AccessMode::Full,
+            #[cfg(target_os = "macos")]
+            app_pair_discovered: false,
+        });
+
+        let mut ext_settings = state.settings.clone();
+        ext_settings.output.lyrics_mode = LyricsMode::External;
+        state.queue.enqueue(
+            vec![normalize_link("https://play.qobuz.com/album/alb1").unwrap()],
+            &ext_settings,
+            "Waiting",
+        );
+        let job1 = state.queue.jobs.get_mut(&1).unwrap();
+        plan_file_rows(job1, &plan);
+        job1.plan = Some(plan.clone());
+        planning::configure_lyrics(job1, &plan);
+        complete(&mut job1.dto.files[0], ext_audio.clone(), None, Some(100));
+        let lrc_id = planning::lyric_file(job1, 0).unwrap();
+        job1.dto.files[0].lyrics = Some(TrackLyricsDto {
+            state: TrackLyricsState::Failed,
+            file_id: Some(lrc_id),
+            path: None,
+            source: None,
+            timed: None,
+            reason: Some("Network error".into()),
+        });
+        update_file(job1, lrc_id, |file| fail(file, "Network error".into()));
+        job1.phase = Phase::Finished;
+        job1.dto.status = Status::Completed;
+
+        let mut embed_settings = state.settings.clone();
+        embed_settings.output.lyrics_mode = LyricsMode::Embed;
+        state.queue.enqueue(
+            vec![normalize_link("https://play.qobuz.com/album/alb2").unwrap()],
+            &embed_settings,
+            "Waiting",
+        );
+        let job2 = state.queue.jobs.get_mut(&2).unwrap();
+        plan_file_rows(job2, &plan);
+        job2.plan = Some(plan);
+        complete(&mut job2.dto.files[0], embed_audio.clone(), None, Some(100));
+        job2.dto.files[0].lyrics = Some(TrackLyricsDto {
+            state: TrackLyricsState::Failed,
+            file_id: None,
+            path: None,
+            source: None,
+            timed: None,
+            reason: Some("Network error".into()),
+        });
+        job2.phase = Phase::Finished;
+        job2.dto.status = Status::Completed;
+        assert!(job2.snapshot().can_retry);
+    }
+
+    // External mode retry writes sidecar .lrc and updates projected FileDto.lyrics.
+    actions::retry_track_lyrics_with(
+        &app,
+        1,
+        1,
+        Some(Ok(Some(crate::qobuz::Lyrics {
+            text: "[00:01.00]External retried line".into(),
+            timed: true,
+            source: crate::qobuz::LyricsSource::Lrclib,
+        }))),
+    )
+    .await
+    .unwrap();
+    let ext_snap = app.state().queue.snapshot();
+    assert!(ext_snap.jobs[0].files.iter().all(|f| f.kind != FileKind::Lyrics));
+    let ext_lyrics = ext_snap.jobs[0].files[0].lyrics.as_ref().unwrap();
+    assert_eq!(ext_lyrics.state, TrackLyricsState::Ready);
+    assert_eq!(ext_lyrics.timed, Some(true));
+    assert_eq!(ext_lyrics.source, Some(crate::qobuz::LyricsSource::Lrclib));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ext.lrc")).unwrap(),
+        "[00:01.00]External retried line"
+    );
+
+    // Embed mode retry embeds in-place and updates FileDto.lyrics without "Lyrics · " in file.reason.
+    actions::retry_track_lyrics_with(
+        &app,
+        2,
+        1,
+        Some(Ok(Some(crate::qobuz::Lyrics {
+            text: "[00:02.00]Embedded retried line".into(),
+            timed: true,
+            source: crate::qobuz::LyricsSource::Qobuz,
+        }))),
+    )
+    .await
+    .unwrap();
+    let embed_snap = app.state().queue.snapshot();
+    let embed_file = &embed_snap.jobs[1].files[0];
+    assert!(embed_file.reason.as_deref().is_none_or(|r| !r.contains("Lyrics ·")));
+    let embed_lyrics = embed_file.lyrics.as_ref().unwrap();
+    assert_eq!(embed_lyrics.state, TrackLyricsState::Ready);
+    assert_eq!(embed_lyrics.source, Some(crate::qobuz::LyricsSource::Qobuz));
+    assert!(!embed_snap.jobs[1].can_retry);
+    assert_eq!(
+        media::metadata::read_local_lyrics(&embed_audio, None).unwrap(),
+        Some(("[00:02.00]Embedded retried line".into(), true))
+    );
+
+    // Embed retry with sharing violation on Windows returns clean retryable error.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        app.state()
+            .queue
+            .jobs
+            .get_mut(&2)
+            .unwrap()
+            .dto
+            .files[0]
+            .lyrics
+            .as_mut()
+            .unwrap()
+            .state = TrackLyricsState::Failed;
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&embed_audio)
+            .unwrap();
+        let err = actions::retry_track_lyrics_with(
+            &app,
+            2,
+            1,
+            Some(Ok(Some(crate::qobuz::Lyrics {
+                text: "[00:03.00]Blocked".into(),
+                timed: true,
+                source: crate::qobuz::LyricsSource::Lrclib,
+            }))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "file_in_use");
+        assert!(err.retryable);
+        assert_eq!(
+            err.message,
+            "Close or pause playback on this track before embedding lyrics."
+        );
+        let after = app.state().queue.snapshot();
+        assert_eq!(
+            after.jobs[1].files[0].lyrics.as_ref().unwrap().state,
+            TrackLyricsState::Failed
+        );
+    }
+}

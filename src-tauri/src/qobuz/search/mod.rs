@@ -97,15 +97,19 @@ pub struct Row {
     pub release: Option<String>,
 }
 
+pub(crate) fn sanitize_query(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn display(value: &Value) -> Option<String> {
-    nonempty(value)
-        .map(|s| {
-            s.chars()
-                .filter(|c| !c.is_control())
-                .take(512)
-                .collect::<String>()
-        })
-        .filter(|s| !s.trim().is_empty())
+    nonempty(value).and_then(sanitize_query)
 }
 
 fn credit(value: &Value) -> Option<Credit> {
@@ -301,6 +305,27 @@ impl QobuzClient {
             .into_iter()
             .map(|kind| (kind, Page::read(&response[kind.group()], kind, 0, None)))
             .collect())
+    }
+
+    pub async fn suggest_catalog(
+        &self,
+        query: &str,
+        account: &Credentials,
+    ) -> Result<Value, QobuzError> {
+        let Some(query) = sanitize_query(query) else {
+            return Ok(Value::Object(Default::default()));
+        };
+        let params = vec![
+            ("query", query),
+            ("limit", "6".to_owned()),
+            ("offset", "0".to_owned()),
+        ];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.metadata("catalog/search", params, account),
+        )
+        .await
+        .map_err(|_| QobuzError::new("api_timeout", "Suggestion lookup timed out.", true))?
     }
 
     pub async fn search_page(

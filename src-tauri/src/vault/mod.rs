@@ -94,6 +94,9 @@ pub struct AccountDto {
     pub access_mode: AccessMode,
     pub reason: Option<String>,
     pub reason_code: Option<&'static str>,
+    pub tier_label: Option<String>,
+    pub masked_hint: Option<String>,
+    pub auth_method: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +129,6 @@ impl CredentialInput {
         committed_at_ms: Option<u64>,
         now_ms: Option<u64>,
     ) -> Result<(Credentials, bool)> {
-        let token = self.token.trim();
         let app_id = self.app_id.as_deref().unwrap_or_default().trim();
         let secret = self.secret.as_deref().unwrap_or_default().trim();
         let automatic = app_id.is_empty() && secret.is_empty();
@@ -140,8 +142,17 @@ impl CredentialInput {
                 false,
             ));
         }
+        let extracted = if self.token.trim().is_empty() {
+            None
+        } else {
+            Some(
+                crate::qobuz::auth::extract_token_input(&self.token)
+                    .map_err(|error| AppError::qobuz(error, "account"))?,
+            )
+        };
+        let entered = extracted.as_ref().map(|item| item.token.as_str()).unwrap_or("");
         if let Some(saved) = saved.filter(|saved| saved.transport == TokenTransport::HeaderOnly)
-            && (token.is_empty() || token == stored_token(saved))
+            && (entered.is_empty() || entered == stored_token(saved))
         {
             if automatic && !self.force_discovery {
                 return Ok((saved.clone(), false));
@@ -151,15 +162,14 @@ impl CredentialInput {
                 "Sign in with email again or enter a different token.",
             ));
         }
-        let token = if token.is_empty() && automatic {
+        let token = if entered.is_empty() && automatic {
             saved.map(stored_token).unwrap_or_default()
         } else {
-            token
+            entered
         };
         if token.is_empty() {
             return Err(AppError::invalid("account", "Enter your Qobuz token."));
         }
-        #[cfg(target_os = "macos")]
         if !crate::qobuz::valid_token(token) {
             return Err(AppError::new(
                 "invalid_token",

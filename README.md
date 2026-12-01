@@ -113,7 +113,7 @@ On Ubuntu 22.04, install the native Tauri and packaging tools, then run the buil
 ```sh
 sudo apt install build-essential libwebkit2gtk-4.1-dev libxdo-dev \
   libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev desktop-file-utils \
-  binutils patchelf file python3
+  libasound2-dev binutils patchelf file python3
 bash scripts/build-linux.sh
 ```
 

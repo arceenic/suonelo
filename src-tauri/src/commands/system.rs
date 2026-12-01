@@ -1,19 +1,60 @@
 use super::Managed;
-use crate::error::Result;
+use crate::{
+    app::{AppState, BootstrapDto},
+    error::Result,
+    locations::DataFolderMode,
+};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmationRequired {
-    requires_confirmation: bool,
+    pub requires_confirmation: bool,
+    pub active_jobs: usize,
+    pub queued_jobs: usize,
+    pub active_transfers: usize,
+}
+
+pub(super) fn close_confirmation(state: &AppState) -> ConfirmationRequired {
+    let summary = state.queue.close_summary();
+    ConfirmationRequired {
+        requires_confirmation: state.settings.confirm_exit_on_pending && summary.pending,
+        active_jobs: summary.active_jobs,
+        queued_jobs: summary.queued_jobs,
+        active_transfers: summary.active_transfers,
+    }
 }
 
 #[tauri::command]
 pub fn request_close(app: Managed<'_>) -> Result<ConfirmationRequired> {
-    Ok(ConfirmationRequired {
-        requires_confirmation: app.state().queue.pending(),
-    })
+    Ok(close_confirmation(&app.state()))
+}
+
+#[tauri::command]
+pub async fn select_initial_data_folder(
+    app: Managed<'_>,
+    mode: DataFolderMode,
+    custom_path: Option<String>,
+) -> Result<BootstrapDto> {
+    crate::data_folder::select_initial(app.inner(), mode, custom_path).await?;
+    Ok(app.bootstrap_dto())
+}
+
+#[tauri::command]
+pub async fn retry_data_folder(app: Managed<'_>) -> Result<BootstrapDto> {
+    crate::data_folder::retry(app.inner()).await?;
+    Ok(app.bootstrap_dto())
+}
+
+#[tauri::command]
+pub async fn relocate_data_folder(
+    app: Managed<'_>,
+    mode: DataFolderMode,
+    custom_path: Option<String>,
+) -> Result<BootstrapDto> {
+    crate::data_folder::relocate(app.inner(), mode, custom_path).await?;
+    Ok(app.bootstrap_dto())
 }
 
 #[tauri::command]

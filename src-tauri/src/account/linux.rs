@@ -137,6 +137,7 @@ pub(super) async fn linux_account_change(
                 &app,
                 &mut state,
                 candidate.credentials,
+                candidate.summary,
                 fingerprint.ok_or_else(account_changed)?,
                 confirmed,
             )
@@ -166,6 +167,7 @@ mod tests {
                 app_secret: "synthetic-secret".into(),
                 ..Default::default()
             },
+            summary: crate::qobuz::SessionSummary::default(),
             id: id.to_owned(),
         }
     }

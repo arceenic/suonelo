@@ -215,6 +215,75 @@ mod windows_tests {
         assert!(signed_out.credentials().is_none());
         assert_eq!(signed_out.account_id(), Some("123"));
     }
+
+    #[test]
+    fn prepare_extracts_token_snippets_and_rejects_malformed_input() {
+        for (raw, expected) in [
+            (r#"{"user_auth_token":"extracted-json-token"}"#, "extracted-json-token"),
+            ("?user_auth_token=extracted-url-token&app_id=123456789", "extracted-url-token"),
+            ("curl -H 'x-user-auth-token: extracted-curl-token' https://example.test", "extracted-curl-token"),
+        ] {
+            let (prepared, retry) = token_input(raw, false).prepare(None, None, None).unwrap();
+            assert_eq!(prepared.token, expected);
+            assert!(prepared.app_id.is_empty());
+            assert!(!retry);
+        }
+        for invalid in ["bad token", "bad\x00token", r#"{"other":"v"}"#] {
+            assert_eq!(
+                token_input(invalid, false).prepare(None, None, None).err().unwrap().code,
+                "invalid_token"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_record_serialization_never_persists_summary_or_pii_fields() {
+        use super::super::AccountDto;
+        use std::collections::BTreeSet;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("credentials.vault");
+        let mut vault = Vault::new(path.clone());
+        let credentials = Credentials {
+            token: "example-token".into(),
+            app_id: "123456789".into(),
+            app_secret: "example-secret".into(),
+            transport: TokenTransport::Query,
+            access_mode: AccessMode::Full,
+        };
+        vault.save_at(credentials, "42".into(), Some(1000)).unwrap();
+        let mut encrypted = fs::read(&path).unwrap();
+        let plaintext = protect(&mut encrypted, false).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+        let keys: BTreeSet<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["account_id", "credentials", "fingerprint_key", "token_committed_at_ms"])
+        );
+        let text = std::str::from_utf8(&plaintext).unwrap();
+        for forbidden in ["tier_label", "masked_hint", "auth_method", "tierLabel", "maskedHint", "authMethod", "@"] {
+            assert!(!text.contains(forbidden), "vault payload unexpectedly contained {forbidden}");
+        }
+
+        let dto = AccountDto {
+            state: "ready",
+            epoch: 1,
+            has_token: true,
+            has_saved_credentials: true,
+            has_app_id: true,
+            has_secret: true,
+            access_mode: AccessMode::Full,
+            reason: None,
+            reason_code: None,
+            tier_label: Some("Studio".into()),
+            masked_hint: Some("l•••@example.com".into()),
+            auth_method: Some("token"),
+        };
+        let dto_json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(dto_json["tierLabel"], "Studio");
+        assert_eq!(dto_json["maskedHint"], "l•••@example.com");
+        assert_eq!(dto_json["authMethod"], "token");
+    }
 }
 
 #[cfg(target_os = "macos")]

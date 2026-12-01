@@ -24,20 +24,19 @@ dialog .actions {
   margin-top: 15px;
 }
 
+dialog .actions button.danger {
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 42%, var(--line));
+}
+
+dialog .actions button.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--bad) 10%, var(--surface));
+}
+
 textarea {
   resize: vertical;
   min-height: 124px;
 }
-
-.catalog-search[data-motion=enter], .add-links[data-motion=enter] { animation: catalog-enter 270ms cubic-bezier(.2, .78, .23, 1) both; }
-.add-links[data-motion=exit] { animation: add-links-exit 210ms cubic-bezier(.52, .06, .77, .3) both; pointer-events: none; }
-:is(.catalog-search, .add-links)[data-motion=enter]::backdrop { animation: catalog-shade 240ms ease both; }
-:is(.catalog-search, .add-links)[data-motion=exit]::backdrop { animation: catalog-shade 210ms ease reverse both; }
-@keyframes add-links-exit {
-  from { transform: var(--add-exit-transform, translateY(0)); opacity: var(--add-exit-opacity, 1); }
-  to { transform: translateY(calc(50dvh + 50%)); opacity: .45; }
-}
-@keyframes catalog-shade { from { opacity: 0; } to { opacity: 1; } }
 
 .import-toolbar { flex-wrap: wrap; gap: 8px; }
 .import-toolbar.actions { justify-content: flex-start; }
@@ -197,8 +196,92 @@ textarea {
 .quality-note { font-size: 12px; line-height: 16px; margin: 4px 0 0; color: var(--dim); }
 .quality-options button:focus-visible { outline-offset: 1px; }
 
+.preview-dialog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.account-setup-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  height: min(460px, calc(100dvh - 24px));
+}
+
+.account-setup-dialog .preview-account-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.account-setup-dialog :is(.preview-account-form, .account-connect-fields) > * {
+  flex-shrink: 0;
+}
+
+.account-setup-dialog .preview-account-form > .actions {
+  margin-top: auto;
+}
+
+.preview-account-form {
+  display: grid;
+  gap: 12px;
+}
+
+.account-connect-fields {
+  display: contents;
+}
+
+.preview-account-form .field,
+.account-connect-fields > p,
+.preview-account-form > .actions {
+  margin: 0;
+}
+
+.account-custom-switch {
+  border: 0;
+  min-height: 40px;
+  padding: 6px 0;
+}
+
+.account-custom-switch .switch-copy {
+  margin-top: 0;
+  line-height: 1.35;
+}
+
+.account-custom-switch .switch-track {
+  pointer-events: none;
+}
+
+.preview-account-form .app-credentials {
+  display: grid;
+  grid-template-rows: 0fr;
+  margin: 0 -5px;
+  opacity: 0;
+  visibility: hidden;
+  transition: grid-template-rows var(--motion-panel) var(--motion-soft), opacity var(--motion-control) var(--motion-out), visibility var(--motion-panel);
+}
+
+.preview-account-form .app-credentials[data-expanded=true] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+
+.account-advanced-fields {
+  display: grid;
+  gap: 12px;
+  min-height: 0;
+  overflow: clip;
+  padding-inline: 5px;
+}
+
+.account-advanced-fields > .field:first-child { margin-top: 8px; }
+.account-advanced-fields > .field:last-child { margin-bottom: 5px; }
+
 .setup-password { position: relative; }
 .setup-password input { padding-right: 42px; }
+.setup-password.preview-paste-field input { padding-right: 76px; }
 .setup-password .setup-password-eye {
   position: absolute;
   right: 4px;
@@ -211,11 +294,22 @@ textarea {
   padding: 0;
   color: var(--dim);
 }
+.setup-password .preview-paste-icon.setup-password-eye { right: 36px; }
 .setup-password .setup-password-eye:hover:not(:disabled) { color: var(--ink); }
 
-.account-alternative { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 12px; }
-.account-alternative button { color: var(--highlight); max-width: 100%; text-align: start; }
-.account-alternative .validation-button > span, .account-alternative .validation-button::before { white-space: normal; }
+.preview-account-form .preview-connect-actions { justify-content: flex-start; }
+.preview-connect-actions > span { max-width: 100%; }
+.preview-connect-actions > span button { color: var(--highlight); }
+.preview-credential-tooltip {
+  max-width: 220px;
+  padding: 7px 9px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 5px 15px #0002;
+  font-size: 12px;
+}
 
 @media (max-width: 480px) {
   .import-toolbar button { font-size: 12px; }
@@ -225,8 +319,7 @@ textarea {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :is(.catalog-search, .add-links)[data-motion],
-  :is(.catalog-search, .add-links)[data-motion]::backdrop {
-    animation: none;
+  .preview-account-form .app-credentials {
+    transition: opacity 100ms var(--motion-out);
   }
 }

@@ -1,6 +1,7 @@
 use super::settings::save_settings_patch;
+use super::system::{ConfirmationRequired, close_confirmation};
 use crate::{
-    app::App,
+    app::{App, Destination},
     storage::{MaxConnections, SettingsPatch},
 };
 
@@ -35,4 +36,43 @@ fn failed_settings_write_preserves_the_saved_and_live_limit() {
         serde_json::from_str::<serde_json::Value>(&saved).unwrap()["maxConnections"],
         1
     );
+}
+
+#[tokio::test]
+async fn confirm_exit_on_pending_gates_close_confirmation_and_shutdown_clears_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let app = App::initialize_root(root.path().to_owned()).unwrap();
+    assert_eq!(
+        close_confirmation(&app.state()),
+        ConfirmationRequired {
+            requires_confirmation: false,
+            active_jobs: 0,
+            queued_jobs: 0,
+            active_transfers: 0,
+        }
+    );
+
+    app.submit(
+        "https://open.qobuz.com/album/0886443927087".into(),
+        Destination::Downloads,
+    )
+    .unwrap();
+    let prompt = close_confirmation(&app.state());
+    assert!(prompt.requires_confirmation);
+    assert_eq!(prompt.queued_jobs, 1);
+    assert_eq!(prompt.active_jobs, 0);
+
+    {
+        let mut state = app.state();
+        let expected = state.settings.revision;
+        let mut patch = SettingsPatch::default();
+        patch.confirm_exit_on_pending = Some(false);
+        save_settings_patch(&app, &mut state, expected, patch, false).unwrap();
+    }
+    let suppressed = close_confirmation(&app.state());
+    assert!(!suppressed.requires_confirmation);
+    assert_eq!(suppressed.queued_jobs, 1);
+
+    app.shutdown().await;
+    assert!(!app.state().queue.pending());
 }

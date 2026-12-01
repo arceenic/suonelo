@@ -34,6 +34,7 @@ pub struct Review {
 
 pub(super) struct Prepared {
     token: String,
+    query: String,
     revision: u64,
     destination: Destination,
     rows: Vec<Row>,
@@ -115,10 +116,12 @@ pub fn prepare(app: &App, request: Submission) -> Result<Review> {
         )
         .filter_map(|row| Some((row.key.id.clone(), row.release.clone()?)))
         .collect();
+    let catalog_query = catalog.query.clone();
     let count = rows.len();
     let token = (count > 0).then(new_token);
     state.search.review = token.as_ref().map(|token| Prepared {
         token: token.clone(),
+        query: catalog_query,
         revision: state.settings.revision,
         destination: request.destination,
         rows,
@@ -291,5 +294,8 @@ pub fn commit(app: &Arc<App>, token: String) -> Result<SubmissionReport> {
             );
         }
     }
+    let prepared_query = prepared.query;
+    drop(state);
+    let _ = app.storage.record_recent_search(&prepared_query);
     Ok(result)
 }

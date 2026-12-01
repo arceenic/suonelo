@@ -1,0 +1,6 @@
+alsa-rs — https://github.com/diwic/alsa-rs
+Copyright (c) David Henningsson and contributors
+
+Dual-licensed under the Apache License, Version 2.0 or the MIT License:
+- Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+- MIT License: https://opensource.org/licenses/MIT

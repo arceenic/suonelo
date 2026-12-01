@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
+import { motionOut } from "@/lib/motion";
 
 export function usePopupStagger(list: RefObject<HTMLElement | null>, selector: string, open: boolean) {
   const lastClose = useRef(-Infinity);
@@ -18,10 +19,10 @@ export function usePopupStagger(list: RefObject<HTMLElement | null>, selector: s
       [...element.querySelectorAll(selector)].filter(row => {
         const { top, bottom } = row.getBoundingClientRect();
         return top < bounds.bottom && bottom > bounds.top;
-      }).forEach((row, index) => row.animate([
-        { opacity: 0, translate: "8px 0", filter: "blur(4px)" },
-        { opacity: 1, translate: "0 0", filter: "blur(0)" },
-      ], { duration: 300, delay: Math.min(index * 16, 200), easing: "cubic-bezier(.215,.61,.355,1)", fill: "backwards" }));
+      }).slice(0, 6).forEach((row, index) => row.animate([
+        { opacity: 0.55, translate: "3px 0" },
+        { opacity: 1, translate: "none" },
+      ], { duration: 135, delay: index * 8, easing: motionOut, fill: "backwards" }));
     });
     return () => cancelAnimationFrame(frame);
   }, [list, selector, open]);

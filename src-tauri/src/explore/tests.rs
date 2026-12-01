@@ -1,0 +1,165 @@
+use super::*;
+use crate::{app::Destination, qobuz::search::row};
+use serde_json::json;
+
+fn sample_album(id: &str, title: &str) -> ExploreItem {
+    ExploreItem {
+        id: id.into(),
+        kind: ExploreItemKind::Album,
+        title: title.into(),
+        byline: Some("Artist".into()),
+        date: Some("2026-01-01".into()),
+        edition: Some("(Deluxe)".into()),
+        award: Some("Qobuzissime".into()),
+        genre_id: Some(80),
+        genre: Some("Jazz".into()),
+        track_count: Some(10),
+        duration: Some(2400),
+        bit_depth: Some(24),
+        sample_rate: Some(96.0),
+        hires: Some(true),
+        explicit: Some(false),
+        streamable: Some(true),
+        description: Some("Editorial pick".into()),
+        artwork: Some("https://static.qobuz.com/images/cover.jpg".into()),
+    }
+}
+
+#[test]
+fn session_caches_within_ttl_expires_and_clears_on_account_switch() {
+    let mut session = ExploreSession::default();
+    let now = Instant::now();
+    let stop = session.start(1).unwrap();
+    assert!(!stop.is_cancelled());
+
+    let genres = canonical_genres(vec![112, 80, 112]).unwrap();
+    assert_eq!(genres, vec![80, 112]);
+
+    session.store_feed(
+        ExploreCategory::NewReleases,
+        genres.clone(),
+        vec![sample_album("001", "First Light")],
+        Some(1),
+        now,
+    );
+    let hit = session
+        .cached_feed(ExploreCategory::NewReleases, &[80, 112], now + Duration::from_secs(599))
+        .unwrap();
+    assert!(hit.cached);
+    assert_eq!(hit.items.len(), 1);
+    assert_eq!(
+        session.artwork_url(ExploreItemKind::Album, "001").as_deref(),
+        Some("https://static.qobuz.com/images/cover.jpg")
+    );
+
+    assert!(
+        session
+            .cached_feed(ExploreCategory::NewReleases, &[80, 112], now + FEED_TTL)
+            .is_none()
+    );
+
+    session.store_feed(
+        ExploreCategory::Awards,
+        vec![],
+        vec![sample_album("002", "Awarded")],
+        Some(1),
+        now,
+    );
+    session.clear();
+    assert!(stop.is_cancelled());
+    assert!(session.cached_feed(ExploreCategory::Awards, &[], now).is_none());
+    assert!(session.artwork_url(ExploreItemKind::Album, "002").is_none());
+}
+
+#[tokio::test]
+async fn submit_delegates_through_queue_enqueue_grouped_and_bookmarks() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::initialize_root(dir.path().to_path_buf()).unwrap();
+    let album_json = json!({
+        "id": "alb1",
+        "title": "Blue Note",
+        "tracks_count": 8,
+        "streamable": true,
+        "artist": {"id": 42, "name": "Miles"}
+    });
+    let t1 = row(Kind::Track, &json!({"id": 101, "title": "One", "album": album_json}), None).unwrap();
+    let t2 = row(Kind::Track, &json!({"id": 102, "title": "Two", "album": album_json}), None).unwrap();
+    {
+        let mut state = app.state();
+        state.account = Some(Credentials::default());
+        state.explore.store_detail(
+            ExploreDetail {
+                item: sample_album("alb1", "Blue Note"),
+                tracks: vec![t1, t2],
+                total: Some(8),
+            },
+            Instant::now(),
+        );
+    }
+
+    // Two tracks from the same album group into one unified release row.
+    let report = submit(
+        &app,
+        ExploreSubmissionRequest {
+            kind: ExploreItemKind::Album,
+            id: "alb1".into(),
+            track_ids: vec!["101".into(), "102".into()],
+            whole_item: false,
+            destination: Destination::Downloads,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.accepted, 2);
+    assert_eq!(report.duplicates, 0);
+    {
+        let snap = app.state().queue.snapshot();
+        assert_eq!(snap.jobs.len(), 1);
+        assert_eq!(snap.jobs[0].title, "Blue Note");
+        assert_eq!(snap.jobs[0].subtitle, "Miles · Album · 2 of 8 tracks");
+    }
+
+    // Playlist whole submission creates a playlist job; repeat is flagged as duplicate.
+    let pl = submit(
+        &app,
+        ExploreSubmissionRequest {
+            kind: ExploreItemKind::Playlist,
+            id: "555".into(),
+            track_ids: vec![],
+            whole_item: true,
+            destination: Destination::Downloads,
+        },
+    )
+    .unwrap();
+    assert_eq!(pl.accepted, 1);
+    let pl_dup = submit(
+        &app,
+        ExploreSubmissionRequest {
+            kind: ExploreItemKind::Playlist,
+            id: "555".into(),
+            track_ids: vec![],
+            whole_item: true,
+            destination: Destination::Downloads,
+        },
+    )
+    .unwrap();
+    assert_eq!(pl_dup.accepted, 0);
+    assert_eq!(pl_dup.duplicates, 1);
+
+    // Bookmark whole album.
+    let bm = submit(
+        &app,
+        ExploreSubmissionRequest {
+            kind: ExploreItemKind::Album,
+            id: "alb1".into(),
+            track_ids: vec![],
+            whole_item: true,
+            destination: Destination::Bookmarks,
+        },
+    )
+    .unwrap();
+    assert_eq!(bm.accepted, 1);
+    assert_eq!(app.state().bookmarks.len(), 1);
+
+    app.state().queue.clear_downloads();
+    app.shutdown().await;
+}

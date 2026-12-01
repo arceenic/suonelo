@@ -1,3 +1,4 @@
+pub use super::auth::{AuthPhase, SessionSummary};
 use super::{
     API, Credentials, PLAYER, QobuzClient, QobuzError, TokenTransport, bounded_body,
     parse_positive_id, valid_token,
@@ -5,7 +6,7 @@ use super::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
 use reqwest::{RequestBuilder, StatusCode, header::HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, ipc::Channel,
+    AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, ipc::Channel,
     webview::NewWindowResponse,
 };
 use tokio::sync::oneshot;
@@ -21,14 +22,19 @@ use url::Url;
 use zeroize::Zeroizing;
 
 const HOSTED_SIGN_IN: &str = "https://www.qobuz.com/signin/oauth";
+const SIGN_IN_WINDOW_PREFIX: &str = "qobuz-sign-in-";
 const WAIT_FOR_BROWSER: Duration = Duration::from_secs(300);
 const MAX_EXCHANGE_RESPONSE: usize = 128 * 1024;
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EmailSignInPhase {
-    Waiting,
-    Validating,
+pub(crate) fn focus_sign_in_window(app: &AppHandle, label: &str) -> Result<(), QobuzError> {
+    if !label.starts_with(SIGN_IN_WINDOW_PREFIX) {
+        return Err(window_closed());
+    }
+    let Some(window) = app.get_webview_window(label) else {
+        return Err(window_closed());
+    };
+    let _ = window.unminimize();
+    window.set_focus().map_err(|_| cannot_open())
 }
 
 struct HostedAttempt {
@@ -65,21 +71,22 @@ impl HostedAttempt {
     async fn code(
         &self,
         parent: WebviewWindow,
-        phase: &Channel<EmailSignInPhase>,
+        phase: &Channel<AuthPhase>,
+        on_window: impl FnOnce(&str),
     ) -> Result<BrowserWait, QobuzError> {
         let callback = self.callback.clone();
         let state = self.state.clone();
         let (send, receive) = oneshot::channel();
         let send = Arc::new(Mutex::new(Some(send)));
         let navigation = send.clone();
-        let label = format!("qobuz-sign-in-{}", &*self.state);
+        let label = format!("{SIGN_IN_WINDOW_PREFIX}{}", &*self.state);
         #[cfg(target_os = "macos")]
         let initial_url = Url::parse("about:blank").expect("fixed blank URL");
         #[cfg(not(target_os = "macos"))]
         let initial_url = self.authorization.clone();
         let window = WebviewWindowBuilder::new(
             parent.app_handle(),
-            label,
+            label.clone(),
             WebviewUrl::External(initial_url),
         )
         .parent(&parent)
@@ -122,8 +129,9 @@ impl HostedAttempt {
                 .navigate(self.authorization.clone())
                 .map_err(|_| cannot_open())?;
         }
+        on_window(&label);
         phase
-            .send(EmailSignInPhase::Waiting)
+            .send(AuthPhase::WaitingForBrowser)
             .map_err(|_| window_closed())?;
         Ok(browser)
     }
@@ -206,8 +214,12 @@ impl QobuzClient {
     pub async fn sign_in_with_email(
         &self,
         parent: WebviewWindow,
-        phase: Channel<EmailSignInPhase>,
-    ) -> Result<(Credentials, String), QobuzError> {
+        phase: Channel<AuthPhase>,
+        mut on_window: impl FnMut(Option<&str>) + Send,
+    ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
+        phase
+            .send(AuthPhase::PreparingOauth)
+            .map_err(|_| window_closed())?;
         let bundle = tokio::time::timeout(Duration::from_secs(45), self.player_bundle())
             .await
             .map_err(|_| timed_out())??;
@@ -217,22 +229,27 @@ impl QobuzClient {
         drop(bundle);
 
         let attempt = HostedAttempt::new(&candidates.app_id)?;
-        let mut browser = attempt.code(parent, &phase).await?;
+        let mut browser = attempt
+            .code(parent, &phase, |label| on_window(Some(label)))
+            .await?;
         let code = tokio::time::timeout(WAIT_FOR_BROWSER, &mut browser.receive)
             .await
             .map_err(|_| timed_out())?
             .map_err(|_| window_closed())??;
         drop(browser);
+        on_window(None);
         phase
-            .send(EmailSignInPhase::Validating)
+            .send(AuthPhase::ExchangingCode)
             .map_err(|_| window_closed())?;
 
         tokio::time::timeout(Duration::from_secs(60), async {
             let (session, issued_id) = self
                 .exchange_email_code(&candidates.app_id, &key, &code, &attempt.verifier)
                 .await?;
-            let (session, verified_id) = self
-                .validate_with_candidates(&session, Some(candidates))
+            let (session, verified_id, summary) = self
+                .validate_with_candidates_with_phase(&session, Some(candidates), |next| {
+                    let _ = phase.send(next);
+                })
                 .await?;
             if verified_id != issued_id {
                 return Err(QobuzError::new(
@@ -241,7 +258,7 @@ impl QobuzClient {
                     true,
                 ));
             }
-            Ok((session, verified_id))
+            Ok((session, verified_id, summary))
         })
         .await
         .map_err(|_| timed_out())?

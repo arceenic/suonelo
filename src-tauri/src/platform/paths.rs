@@ -1,7 +1,8 @@
-use crate::error::AppError;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::error::Result;
-use std::path::{Path, PathBuf};
+use crate::error::{AppError, Result};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub fn case_folded_text(text: &str) -> String {
     if cfg!(windows) {
@@ -13,6 +14,17 @@ pub fn case_folded_text(text: &str) -> String {
 
 pub fn case_folded_key(path: &Path) -> String {
     case_folded_text(&path.to_string_lossy())
+}
+
+pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 #[cfg(windows)]
@@ -42,7 +54,7 @@ pub fn profile_error() -> AppError {
     AppError::new(
         "portable_storage",
         "storage",
-        "suonelo needs a writable data folder beside the executable.",
+        "suonelo needs a writable data folder.",
         true,
     )
 }
@@ -67,6 +79,130 @@ pub fn profile_error() -> AppError {
     )
 }
 
+#[cfg(windows)]
+fn known_local_app_data() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath,
+    };
+    unsafe {
+        let value =
+            SHGetKnownFolderPath(&FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG(0x4000), None).ok()?;
+        let path = value.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(value.0.cast()));
+        path
+    }
+}
+
+#[cfg(windows)]
+pub fn local_app_root() -> Result<PathBuf> {
+    let base = known_local_app_data().ok_or_else(profile_error)?;
+    ensure_local_root_in(&base)
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_local_root_in(base: &Path) -> Result<PathBuf> {
+    ensure_safe_dir(base)?;
+    let root = base.join("suonelo");
+    ensure_safe_dir(&root)?;
+    let data = root.join("data");
+    ensure_safe_dir(&data)?;
+    ensure_safe_dir(&data.join("webview"))?;
+    dunce::canonicalize(&root).map_err(|_| profile_error())
+}
+
+#[cfg(windows)]
+pub fn legacy_portable_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    legacy_portable_root_in(exe_dir)
+}
+
+#[cfg(windows)]
+pub(crate) fn legacy_portable_root_in(exe_dir: &Path) -> Option<PathBuf> {
+    if is_native_qa_dir(exe_dir) {
+        return None;
+    }
+    let data = exe_dir.join("data");
+    let data_meta = fs::symlink_metadata(&data).ok()?;
+    if !data_meta.is_dir() || is_reparse_or_symlink(&data_meta) {
+        return None;
+    }
+    let has_db = ["suonelo.sqlite3", "qbdlx.sqlite3"].iter().any(|name| {
+        fs::symlink_metadata(data.join(name))
+            .is_ok_and(|meta| meta.is_file() && !is_reparse_or_symlink(&meta))
+    });
+    if !has_db {
+        return None;
+    }
+    dunce::canonicalize(exe_dir).ok()
+}
+
+#[cfg(windows)]
+fn is_native_qa_dir(path: &Path) -> bool {
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    names
+        .windows(2)
+        .any(|pair| pair[0] == "target" && pair[1] == "native-qa")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_safe_dir(path: &Path) -> Result<()> {
+    match fs::create_dir_all(path) {
+        Ok(()) => {}
+        Err(_) => return Err(profile_error()),
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| profile_error())?;
+    if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+        return Err(profile_error());
+    }
+    Ok(())
+}
+
+pub fn ensure_data_dir(path: &Path, is_custom: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if is_custom {
+            fs::create_dir_all(path).map_err(|_| profile_error())?;
+            let meta = fs::symlink_metadata(path).map_err(|_| profile_error())?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(profile_error());
+            }
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| profile_error())?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::symlink_metadata(path).map_err(|_| profile_error())?;
+                if meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && (meta.permissions().mode() & 0o077) == 0
+                {
+                    return Ok(());
+                }
+                return Err(profile_error());
+            }
+            Err(_) => return Err(profile_error()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = is_custom;
+        ensure_safe_dir(path)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub struct MacProfile {
     pub root: PathBuf,
@@ -74,29 +210,54 @@ pub struct MacProfile {
 }
 
 #[cfg(target_os = "macos")]
+pub fn local_app_root() -> Result<PathBuf> {
+    let app_root = dirs::data_dir()
+        .ok_or_else(profile_error)?
+        .join("com.suonelo.desktop");
+    let qa_name = qa_profile_name(std::env::args_os().skip(1))?;
+    prepare_macos_root(app_root, qa_name).map(|profile| profile.root)
+}
+
+#[cfg(target_os = "macos")]
 pub fn macos_profile(app: &tauri::App<tauri::Wry>) -> Result<MacProfile> {
     use tauri::Manager;
 
     let app_root = app.path().app_data_dir().map_err(|_| profile_error())?;
-    let Some(name) = qa_profile_name(std::env::args_os().skip(1))? else {
-        return Ok(MacProfile {
-            root: app_root,
-            qa_name: None,
-        });
-    };
-    let qa_root = app_root.join("qa");
-    let root = qa_root.join(&name);
-    for path in [&app_root, &qa_root, &root, &root.join("data")] {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_dir() => (),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            _ => return Err(profile_error()),
+    let qa_name = qa_profile_name(std::env::args_os().skip(1))?;
+    prepare_macos_root(app_root, qa_name)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_root(app_root: PathBuf, qa_name: Option<String>) -> Result<MacProfile> {
+    let root = match &qa_name {
+        Some(name) => {
+            let qa_root = app_root.join("qa");
+            let root = qa_root.join(name);
+            for path in [&app_root, &qa_root, &root, &root.join("data")] {
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(profile_error()),
+                }
+            }
+            root
         }
-    }
-    Ok(MacProfile {
-        root,
-        qa_name: Some(name),
-    })
+        None => {
+            for path in [&app_root, &app_root.join("data")] {
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(profile_error()),
+                }
+            }
+            app_root
+        }
+    };
+    ensure_safe_dir(&root)?;
+    ensure_safe_dir(&root.join("data"))?;
+    ensure_safe_dir(&root.join("data").join("webview"))?;
+    let root = dunce::canonicalize(&root).map_err(|_| profile_error())?;
+    Ok(MacProfile { root, qa_name })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -128,6 +289,11 @@ fn qa_profile_name(
 }
 
 #[cfg(target_os = "linux")]
+pub fn local_app_root() -> Result<PathBuf> {
+    linux_profile()
+}
+
+#[cfg(target_os = "linux")]
 pub fn linux_profile() -> Result<PathBuf> {
     let base = dirs::data_dir().ok_or_else(profile_error)?;
     let qa_name = qa_profile_name(std::env::args_os().skip(1))?;
@@ -136,7 +302,7 @@ pub fn linux_profile() -> Result<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn create_linux_profile(base: &Path, qa_name: Option<&str>) -> Result<PathBuf> {
-    use std::{fs, os::unix::fs::DirBuilderExt};
+    use std::os::unix::fs::DirBuilderExt;
 
     fn profile_directory(path: &Path) -> Result<()> {
         match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -170,6 +336,47 @@ fn create_linux_profile(base: &Path, qa_name: Option<&str>) -> Result<PathBuf> {
     dunce::canonicalize(root).map_err(|_| profile_error())
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn local_root_creates_data_and_webview_directories() {
+        let base = tempfile::tempdir().unwrap();
+        let root = ensure_local_root_in(base.path()).unwrap();
+        assert!(root.join("data").is_dir());
+        assert!(root.join("data/webview").is_dir());
+    }
+
+    #[test]
+    fn legacy_portable_adopts_only_exe_data_and_never_native_qa() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("portable");
+        fs::create_dir_all(exe_dir.join("data")).unwrap();
+        assert!(legacy_portable_root_in(&exe_dir).is_none());
+
+        fs::write(exe_dir.join("data/suonelo.sqlite3"), b"db").unwrap();
+        assert_eq!(
+            legacy_portable_root_in(&exe_dir).unwrap(),
+            dunce::canonicalize(&exe_dir).unwrap()
+        );
+
+        let legacy_dir = dir.path().join("legacy");
+        fs::create_dir_all(legacy_dir.join("data")).unwrap();
+        fs::write(legacy_dir.join("data/qbdlx.sqlite3"), b"db").unwrap();
+        assert!(legacy_portable_root_in(&legacy_dir).is_some());
+
+        let qa_dir = dir.path().join("target").join("native-qa");
+        fs::create_dir_all(qa_dir.join("data")).unwrap();
+        fs::write(qa_dir.join("data/suonelo.sqlite3"), b"qa-db").unwrap();
+        assert!(legacy_portable_root_in(&qa_dir).is_none());
+
+        let release_dir = dir.path().join("target").join("release");
+        fs::create_dir_all(&release_dir).unwrap();
+        assert!(legacy_portable_root_in(&release_dir).is_none());
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
@@ -193,6 +400,15 @@ mod linux_tests {
         }
         symlink(&production, production.join("qa/linked")).unwrap();
         assert!(create_linux_profile(base.path(), Some("linked")).is_err());
+    }
+
+    #[test]
+    fn custom_remote_directory_allows_non_0700_permissions() {
+        let base = tempfile::tempdir().unwrap();
+        let custom = base.path().join("smb-mount");
+        fs::create_dir_all(&custom).unwrap();
+        fs::set_permissions(&custom, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_data_dir(&custom, true).is_ok());
     }
 
     #[test]

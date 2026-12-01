@@ -1,16 +1,16 @@
-mod auth;
+pub(crate) mod auth;
+pub mod explore;
 pub(crate) mod hosted;
 mod lyrics;
 mod resources;
 pub mod search;
 mod stream;
 
-pub use auth::{AccessMode, Credentials};
+pub use auth::{AccessMode, Credentials, SessionSummary};
 #[cfg(target_os = "macos")]
 pub(crate) use auth::AppPair;
 pub(crate) use auth::{valid_app_id, valid_token};
-pub use hosted::EmailSignInPhase;
-pub use lyrics::{Lyrics, LyricsSource};
+pub use lyrics::{Lyrics, LyricsLine, LyricsSource, parse_lrc};
 pub use resources::{
     BookmarkSummary, CanonicalResource, ResolvedResource, ResolvedTrack, ResourceKey, ResourceKind,
     album_version, format_album_title, normalize_link,

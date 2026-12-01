@@ -3,7 +3,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::super::{
-    ArtworkResolution, DeliveredQuality, LyricsMode, Media, MediaError, metadata,
+    ArtworkResolution, AudioFormat, DeliveredQuality, LyricsMode, Media, MediaError, metadata,
     output_store::Receipt,
 };
 #[cfg(target_os = "macos")]
@@ -53,8 +53,10 @@ pub(super) fn audio_receipt(
     let variant = Variant {
         quality,
         tags,
-        // Preserve the existing receipt fingerprint for the default processing path.
-        reencode_flac: false,
+        // Legacy v1.0.11 receipts recorded `false`; v1.0.12+ always re-encodes
+        // FLAC downloads (`true`) while `output_store::same_variant` ignores
+        // `reencode_flac` so older profiles still reuse existing outputs.
+        reencode_flac: quality.format == AudioFormat::Flac,
         embedded,
         lyrics_missing: (options.lyrics_mode == LyricsMode::Embed && !embedded).then_some(true),
         cover: (options.download_cover_art && options.embed_cover_art)

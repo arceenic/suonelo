@@ -34,7 +34,7 @@ async fn mp3_preview_receipt_cannot_satisfy_or_replace_full_audio() {
     #[cfg(not(target_os = "macos"))]
     {
         let db = Connection::open(&database).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 4);
+        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
         assert_eq!(db.pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0)).unwrap(), "ok");
         fs::write(&path, "tampered preview").unwrap();
         assert!(store.verify(&path, &preview, &cancel).await.is_err());

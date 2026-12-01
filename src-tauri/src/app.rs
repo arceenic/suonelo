@@ -1,40 +1,56 @@
-use crate::platform::paths::profile_error;
 use crate::{
+    data_folder::{DataFolderDto, StorageReadiness, open_storage_blocking, plan_startup, StartupPlan},
     error::{AppError, Result},
+    locations::{BootstrapConfig, DataFolderMode},
     media::Media,
+    platform::fs_kind::SessionLock,
     qobuz::{CanonicalResource, Credentials, QobuzClient, ResourceKey, normalize_link},
     queue::{self, Queue, QueueSnapshot},
-    storage::{Bookmark, BookmarkDto, Settings, SettingsDto, Storage},
+    storage::{Bookmark, BookmarkDto, JournalPolicy, Settings, SettingsDto, Storage},
     vault::{AccountDto, Vault},
 };
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, ipc::Channel};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+pub(crate) struct MountedStorage {
+    pub storage: Storage,
+    pub settings: Settings,
+    pub bookmarks: BTreeMap<u64, Bookmark>,
+    pub next_bookmark: u64,
+    pub lock: SessionLock,
+    pub readiness: StorageReadiness,
+    pub db_path: PathBuf,
+    pub policy: JournalPolicy,
+}
 
 pub struct App {
     pub root: PathBuf,
+    pub local_root: PathBuf,
     pub storage: Storage,
     pub media: Media,
     pub qobuz: QobuzClient,
+    pub lyrics_preview: crate::lyrics_preview::LyricsPreviewCache,
+    pub player: Arc<crate::player::Player>,
     pub tasks: TaskTracker,
     pub stop: CancellationToken,
     pub(crate) meter: Arc<crate::queue::TransferMeter>,
     pub(crate) schedule_wake: Arc<tokio::sync::Notify>,
     #[cfg(target_os = "linux")]
     pub vault_operations: tokio::sync::Mutex<()>,
+    pub(crate) data_folder_operations: tokio::sync::Mutex<()>,
+    initial_storage: watch::Sender<bool>,
+    pending_startup_custom: Mutex<Option<PathBuf>>,
     bookmark_workers: Semaphore,
     pub handle: OnceLock<AppHandle>,
     state: Mutex<AppState>,
-    _session_lock: File,
 }
 
 pub struct AppState {
@@ -51,7 +67,9 @@ pub struct AppState {
     #[cfg(target_os = "linux")]
     pub(crate) vault_write: Option<crate::account::linux::LinuxVaultWrite>,
     pub account: Option<Credentials>,
+    pub(crate) account_summary: Option<crate::qobuz::SessionSummary>,
     pub search: crate::search::Session,
+    pub explore: crate::explore::ExploreSession,
     pub fingerprint: Option<String>,
     pub(crate) account_attempt: Option<crate::account::AccountAttempt>,
     pub validating: bool,
@@ -59,6 +77,9 @@ pub struct AppState {
     pub account_epoch: u64,
     pub account_cancel: CancellationToken,
     pub closing: bool,
+    pub readiness: StorageReadiness,
+    pub(crate) relocating: bool,
+    pub(crate) session_lock: Option<SessionLock>,
 }
 
 #[derive(Clone, Serialize)]
@@ -75,6 +96,7 @@ pub struct BootstrapDto {
     pub queue: QueueSnapshot,
     pub bookmarks: Vec<BookmarkDto>,
     pub account: AccountDto,
+    pub data_folder: DataFolderDto,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -98,61 +120,89 @@ pub struct SubmissionReport {
 }
 
 impl App {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     pub fn initialize() -> Result<Arc<Self>> {
-        let exe = std::env::current_exe().map_err(|_| profile_error())?;
-        let root = dunce::canonicalize(exe.parent().ok_or_else(profile_error)?)
-            .map_err(|_| profile_error())?;
-        Self::initialize_root(root)
+        let local_root = crate::platform::paths::local_app_root()?;
+        Self::initialize_from_local_root(local_root, None)
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn initialize() -> Result<Arc<Self>> {
-        let root = crate::platform::paths::linux_profile()?;
-        Self::initialize_at(root.clone(), |_| Vault::linux(&root))
-    }
-
-    #[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
+    #[cfg(test)]
     pub(crate) fn initialize_root(root: PathBuf) -> Result<Arc<Self>> {
-        Self::initialize_at(root, |data| Vault::new(data.join("credentials.vault")))
+        let data = root.join("data");
+        let mounted = open_storage_blocking(DataFolderMode::AppData, &data)?;
+        let vault = Vault::new(data.join("credentials.vault"));
+        Self::build_instance(root.clone(), root, Some(mounted), StorageReadiness::NeedsInitialChoice, vault, None)
     }
 
     #[cfg(target_os = "macos")]
     pub fn initialize_macos(root: PathBuf, qa_name: Option<&str>) -> Result<Arc<Self>> {
-        Self::initialize_at(root, |_| Vault::keychain(qa_name))
+        Self::initialize_from_local_root(root, qa_name)
     }
 
-    fn initialize_at(root: PathBuf, vault: impl FnOnce(&Path) -> Vault) -> Result<Arc<Self>> {
-        let data = root.join("data");
-        fs::create_dir_all(&data).map_err(|_| profile_error())?;
-        #[cfg(target_os = "macos")]
-        let root = dunce::canonicalize(&root).map_err(|_| profile_error())?;
-        #[cfg(target_os = "macos")]
-        let data = root.join("data");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(data.join("session.lock"))
-            .map_err(|_| profile_error())?;
-        FileExt::try_lock_exclusive(&lock).map_err(|error| {
-            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
-                AppError::new(
-                    "session_open",
-                    "storage",
-                    "Another instance of suonelo is already using this profile.",
-                    true,
+    pub(crate) fn initialize_from_local_root(
+        local_root: PathBuf,
+        qa_name: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        match plan_startup(&local_root)? {
+            StartupPlan::NeedsChoice => {
+                let vault = local_vault(&local_root, None, qa_name);
+                Self::build_instance(
+                    local_root.clone(),
+                    local_root,
+                    None,
+                    StorageReadiness::NeedsInitialChoice,
+                    vault,
+                    None,
                 )
-            } else {
-                profile_error()
             }
-        })?;
-        #[cfg(not(target_os = "macos"))]
-        let database = crate::profile_migration::prepare(&data)?;
-        #[cfg(target_os = "macos")]
-        let database = data.join("suonelo.sqlite3");
-        let (storage, settings, bookmarks, next_bookmark) = Storage::initialize(database)?;
+            StartupPlan::Local {
+                mode,
+                app_root,
+                data_dir,
+                adopt_config,
+            } => {
+                let mounted = open_storage_blocking(mode, &data_dir)?;
+                if let Some(config) = adopt_config {
+                    BootstrapConfig::save(&local_root, &config)?;
+                }
+                let legacy_dir =
+                    (mode == DataFolderMode::LegacyPortable).then_some(data_dir.as_path());
+                let vault = local_vault(&local_root, legacy_dir, qa_name);
+                Self::build_instance(
+                    app_root,
+                    local_root,
+                    Some(mounted),
+                    StorageReadiness::NeedsInitialChoice,
+                    vault,
+                    None,
+                )
+            }
+            StartupPlan::Custom { data_dir } => {
+                let vault = local_vault(&local_root, None, qa_name);
+                let readiness = StorageReadiness::Offline {
+                    path: data_dir.clone(),
+                    reason: "Connecting to data folder...".into(),
+                };
+                Self::build_instance(
+                    local_root.clone(),
+                    local_root,
+                    None,
+                    readiness,
+                    vault,
+                    Some(data_dir),
+                )
+            }
+        }
+    }
+
+    fn build_instance(
+        root: PathBuf,
+        local_root: PathBuf,
+        mounted: Option<MountedStorage>,
+        fallback_readiness: StorageReadiness,
+        vault: Vault,
+        pending_startup_custom: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("suonelo/", env!("CARGO_PKG_VERSION")))
@@ -168,24 +218,56 @@ impl App {
                     true,
                 )
             })?;
-        let media = Media::new(client, storage.path.clone(), root.clone());
         let qobuz = QobuzClient::new().map_err(|error| AppError::qobuz(error, "network"))?;
         let meter = Arc::new(crate::queue::TransferMeter::default());
         let schedule_wake = Arc::new(tokio::sync::Notify::new());
+        let initial_ready = pending_startup_custom.is_none();
+        let (initial_storage, _) = watch::channel(initial_ready);
+        let (storage, media, settings, bookmarks, next_bookmark, lock, readiness) = match mounted {
+            Some(m) => {
+                let media = Media::new(client, m.db_path, root.clone());
+                (
+                    m.storage,
+                    media,
+                    m.settings,
+                    m.bookmarks,
+                    m.next_bookmark,
+                    Some(m.lock),
+                    m.readiness,
+                )
+            }
+            None => {
+                let media = Media::new(client, local_root.join("data/suonelo.sqlite3"), root.clone());
+                (
+                    Storage::pending(),
+                    media,
+                    Settings::default(),
+                    BTreeMap::new(),
+                    1,
+                    None,
+                    fallback_readiness,
+                )
+            }
+        };
         Ok(Arc::new(Self {
             root,
+            local_root,
             storage,
             media,
             qobuz,
+            lyrics_preview: crate::lyrics_preview::LyricsPreviewCache::default(),
+            player: Arc::new(crate::player::Player::new()),
             tasks: TaskTracker::new(),
             stop: CancellationToken::new(),
             meter,
             schedule_wake: schedule_wake.clone(),
             #[cfg(target_os = "linux")]
             vault_operations: tokio::sync::Mutex::new(()),
+            data_folder_operations: tokio::sync::Mutex::new(()),
+            initial_storage,
+            pending_startup_custom: Mutex::new(pending_startup_custom),
             bookmark_workers: Semaphore::new(4),
             handle: OnceLock::new(),
-            _session_lock: lock,
             state: Mutex::new(AppState {
                 queue: Queue::new_with_wake(&settings, schedule_wake),
                 settings,
@@ -196,11 +278,13 @@ impl App {
                 bookmark_requests: BTreeSet::new(),
                 bookmark_activity: BTreeMap::new(),
                 bookmark_refresh: BTreeSet::new(),
-                vault: vault(&data),
+                vault,
                 #[cfg(target_os = "linux")]
                 vault_write: None,
                 account: None,
+                account_summary: None,
                 search: crate::search::Session::default(),
+                explore: crate::explore::ExploreSession::default(),
                 fingerprint: None,
                 account_attempt: None,
                 validating: false,
@@ -208,8 +292,78 @@ impl App {
                 account_epoch: 0,
                 account_cancel: CancellationToken::new(),
                 closing: false,
+                readiness,
+                relocating: false,
+                session_lock: lock,
             }),
         }))
+    }
+
+    pub fn bootstrap_dto(&self) -> BootstrapDto {
+        let state = self.state();
+        BootstrapDto {
+            settings: state.settings.dto(&self.root),
+            queue: state.queue.snapshot(),
+            bookmarks: state.bookmark_dtos(),
+            account: state.account_status(),
+            data_folder: state.readiness.dto(&self.local_root),
+        }
+    }
+
+    pub async fn wait_initial_storage(&self) {
+        let mut rx = self.initial_storage.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => {}
+            _ = rx.wait_for(|ready| *ready) => {}
+        }
+    }
+
+    pub(crate) fn mark_initial_storage_ready(&self) {
+        let _ = self.initial_storage.send_replace(true);
+    }
+
+    pub(crate) fn apply_mounted_storage(&self, mounted: MountedStorage, notify_bookmarks: bool) {
+        self.storage.mount(mounted.storage);
+        self.media
+            .retarget_storage(mounted.db_path, self.root.clone(), mounted.policy);
+        let old_lock = {
+            let mut state = self.state();
+            state
+                .queue
+                .settings_saved(&mounted.settings, false, self.qobuz.recovery());
+            state.settings = mounted.settings;
+            state.bookmarks = mounted.bookmarks;
+            state.next_bookmark = mounted.next_bookmark;
+            state.readiness = mounted.readiness;
+            if notify_bookmarks {
+                state.bookmarks_changed();
+            }
+            state.session_lock.replace(mounted.lock)
+        };
+        drop(old_lock);
+    }
+
+    pub(crate) fn apply_relocated_storage(
+        &self,
+        storage: Storage,
+        dest_db: PathBuf,
+        policy: JournalPolicy,
+        lock: SessionLock,
+        readiness: StorageReadiness,
+    ) {
+        self.storage.mount(storage);
+        self.media
+            .retarget_storage(dest_db, self.root.clone(), policy);
+        let old_lock = {
+            let mut state = self.state();
+            state.readiness = readiness;
+            state.session_lock.replace(lock)
+        };
+        drop(old_lock);
     }
 
     pub fn state(&self) -> MutexGuard<'_, AppState> {
@@ -221,6 +375,13 @@ impl App {
     }
 
     pub async fn start(self: Arc<Self>) {
+        let pending_custom = self.pending_startup_custom.lock().unwrap().take();
+        if let Some(custom_dir) = pending_custom {
+            crate::data_folder::open_startup_custom(&self, custom_dir).await;
+            if self.stop.is_cancelled() {
+                return;
+            }
+        }
         #[cfg(target_os = "macos")]
         if !self.restore_keychain(Vault::read_keychain).await {
             return;
@@ -233,15 +394,18 @@ impl App {
             }
         }
         let app = self.clone();
-        {
+        let ready = {
             let state = self.state();
             if state.vault.credentials().is_some() && !state.closing {
                 self.tasks.spawn(async move {
                     let _ = crate::account::validate_saved_account(app).await;
                 });
             }
+            matches!(state.readiness, StorageReadiness::Ready { .. })
+        };
+        if ready {
+            let _ = self.media.cleanup_stages().await;
         }
-        let _ = self.media.cleanup_stages().await;
         queue::scheduler(self).await;
     }
 
@@ -346,7 +510,7 @@ impl App {
         };
         let mut report = SubmissionReport::default();
         let mut state = self.state();
-        state.ensure_open()?;
+        state.ensure_ready()?;
         let mut effective_settings = state.settings.clone();
         if let Some(quality) = quality_override {
             effective_settings.output.quality = quality;
@@ -441,7 +605,7 @@ impl App {
     pub fn download_bookmarks(self: &Arc<Self>, ids: Option<Vec<u64>>) -> Result<SubmissionReport> {
         let ids = ids.map(|ids| ids.into_iter().collect::<HashSet<_>>());
         let mut state = self.state();
-        state.ensure_open()?;
+        state.ensure_ready()?;
         let settings = state.settings.clone();
         let mut seen: HashSet<ResourceKey> = HashSet::new();
         let mut report = SubmissionReport::default();
@@ -590,7 +754,7 @@ impl App {
     }
 
     pub async fn shutdown(&self) {
-        {
+        let ready = {
             let mut state = self.state();
             state.closing = true;
             state.queue.shutdown();
@@ -598,12 +762,46 @@ impl App {
             state.vault.clear_memory();
             self.stop.cancel();
             self.tasks.close();
-        }
+            matches!(state.readiness, StorageReadiness::Ready { .. })
+        };
+        self.mark_initial_storage_ready();
         self.wake_scheduler();
+        self.lyrics_preview.clear();
+        self.player.shutdown().await;
         #[cfg(target_os = "linux")]
         drop(self.vault_operations.lock().await);
         self.tasks.wait().await;
-        let _ = self.media.cleanup_stages().await;
+        if ready {
+            let _ = self.media.cleanup_stages().await;
+        }
+    }
+}
+
+fn local_vault(
+    local_root: &Path,
+    legacy_data_dir: Option<&Path>,
+    qa_name: Option<&str>,
+) -> Vault {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (local_root, legacy_data_dir);
+        return Vault::keychain(qa_name);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (legacy_data_dir, qa_name);
+        return Vault::linux(local_root);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = qa_name;
+        if let Some(dir) = legacy_data_dir {
+            let portable_vault = dir.join("credentials.vault");
+            if portable_vault.is_file() {
+                return Vault::new(portable_vault);
+            }
+        }
+        Vault::new(local_root.join("data").join("credentials.vault"))
     }
 }
 
@@ -619,6 +817,19 @@ impl AppState {
         } else {
             Ok(())
         }
+    }
+
+    pub fn ensure_ready(&self) -> Result<()> {
+        self.ensure_open()?;
+        if !matches!(self.readiness, StorageReadiness::Ready { .. }) {
+            return Err(AppError::new(
+                "storage_not_ready",
+                "storage",
+                "Choose or reconnect a data folder first.",
+                true,
+            ));
+        }
+        Ok(())
     }
 
     pub fn account_state(&self) -> &'static str {
@@ -656,6 +867,9 @@ impl AppState {
             #[cfg(target_os = "macos")]
             can_remember_saved_app_pair: self.vault.can_remember_saved_app_pair(),
             access_mode: self.account.as_ref().map_or(crate::qobuz::AccessMode::Unknown, |value| value.access_mode),
+            tier_label: self.account_summary.as_ref().and_then(|summary| summary.tier_label.clone()),
+            masked_hint: self.account_summary.as_ref().and_then(|summary| summary.masked_hint.clone()),
+            auth_method: self.account_summary.as_ref().and_then(|summary| summary.auth_method),
             reason_code: self.account_error.as_ref().or_else(|| self.vault.load_error()).map(|error| error.code),
             reason: self
                 .account_error
@@ -677,12 +891,14 @@ impl AppState {
 
     pub fn clear_account(&mut self) {
         self.search.invalidate();
+        self.explore.clear();
         self.bookmark_refresh.extend(self.bookmark_requests.iter()
             .filter(|(_, epoch)| *epoch == self.account_epoch).map(|(id, _)| *id));
         self.account_epoch += 1;
         self.account_cancel.cancel();
         self.account_cancel = CancellationToken::new();
         self.account = None;
+        self.account_summary = None;
         if let Some(attempt) = self.account_attempt.take() {
             attempt.cancel.cancel();
         }
@@ -729,6 +945,8 @@ impl AppState {
 #[cfg(test)]
 mod submission_tests {
     use super::*;
+    use fs2::FileExt;
+    use std::fs::{self, OpenOptions};
 
     #[cfg(not(target_os = "macos"))]
     #[test]
@@ -853,7 +1071,8 @@ mod submission_tests {
             .submit_with_options(captured, Destination::Bookmarks, Some(1), true)
             .unwrap();
         assert_eq!(bookmark_report.accepted, [good]);
-        let (_, settings, bookmarks, _) = Storage::initialize(app.storage.path.clone()).unwrap();
+        let (_, settings, bookmarks, _) =
+            Storage::initialize(app.storage.path().unwrap()).unwrap();
         assert_eq!(settings.output.quality, 4);
         assert_eq!(bookmarks.len(), 1);
         assert_eq!(bookmarks.values().next().unwrap().dto.url, good);

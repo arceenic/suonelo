@@ -70,6 +70,53 @@ impl JobMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackLyricsState {
+    Pending,
+    Ready,
+    Failed,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackLyricsDto {
+    pub state: TrackLyricsState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<LyricsSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl TrackLyricsDto {
+    pub(super) fn pending(file_id: Option<u64>) -> Self {
+        Self {
+            state: TrackLyricsState::Pending,
+            file_id,
+            path: None,
+            source: None,
+            timed: None,
+            reason: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackLyricsSource {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub audio_path: PathBuf,
+    pub sidecar_path: Option<PathBuf>,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDto {
@@ -95,6 +142,8 @@ pub struct FileDto {
     pub reason: Option<String>,
     pub reused: bool,
     pub independent_retry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyrics: Option<TrackLyricsDto>,
 }
 
 #[derive(Clone, Serialize)]
@@ -175,6 +224,15 @@ pub struct ClearReport {
     pub protected: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseSummary {
+    pub pending: bool,
+    pub active_jobs: usize,
+    pub queued_jobs: usize,
+    pub active_transfers: usize,
+}
+
 
 pub(super) fn aggregate(finished: usize, total: usize) -> Status {
     if finished == 0 {
@@ -187,14 +245,17 @@ pub(super) fn aggregate(finished: usize, total: usize) -> Status {
 }
 
 pub(super) fn release_progress(job: &Job) -> Option<u8> {
-    let count = job.dto.files.len() + usize::from(job.playlist_reserved);
-    if count == 0 {
-        return Some(0);
-    }
-    let sum: usize = job
+    let visible = job
         .dto
         .files
         .iter()
+        .filter(|file| file.kind != FileKind::Lyrics);
+    let count = visible.clone().count() + usize::from(job.playlist_reserved);
+    if count == 0 {
+        return Some(0);
+    }
+    let sum: usize = visible
+        .clone()
         .map(|file| match file.status {
             Status::Completed => 100,
             Status::Failed | Status::Cancelled | Status::Unavailable => 0,
@@ -205,11 +266,7 @@ pub(super) fn release_progress(job: &Job) -> Option<u8> {
     let finalized = job.phase == Phase::Finished
         && job.dto.status == Status::Completed
         && !job.playlist_reserved
-        && job
-            .dto
-            .files
-            .iter()
-            .all(|file| file.status == Status::Completed);
+        && visible.clone().all(|file| file.status == Status::Completed);
     Some(if finalized { average } else { average.min(99) })
 }
 
@@ -221,15 +278,4 @@ pub(super) fn quality_label(quality: &DeliveredQuality) -> String {
         (Some(bits), Some(rate)) => format!("FLAC · {bits}-bit / {rate} kHz"),
         _ => format!("FLAC · tier {}", quality.tier),
     }
-}
-
-pub(super) fn lyrics_label(source: LyricsSource, timed: bool) -> String {
-    let provider = match source {
-        LyricsSource::Qobuz => "Qobuz",
-        LyricsSource::Lrclib => "LRCLIB",
-    };
-    format!(
-        "{provider} · {}",
-        if timed { "Timed" } else { "Plain text" }
-    )
 }

@@ -1,5 +1,37 @@
 # suonelo changelog
 
+## [1.0.12] - 2026-12-01
+
+### Added
+
+- [win/mac/linux] Added a three-step first-launch setup wizard and configurable data folder location (`AppData` or custom/remote drive with offline recovery, `VACUUM INTO` relocation, and file/lease locking) accessible from the new **Settings → General** section.
+- [win/mac/linux] Added an **Explore** library view backed by Qobuz featured feeds (**New Releases**, **Playlists**, **Essentials**, **Top Albums**, **Awards**) with multi-genre filtering, inline track/album detail views, cover-click downloading, and configurable default launch home (`Downloads` or `Explore`).
+- [win/mac/linux] Added persistent **Recent searches** (up to 20 profile-scoped entries with individual/bulk clear) and cancellable live keyboard **Search suggestions** (`↑`/`↓`, `Tab`, `Enter`, `Escape`) inside catalog search.
+- [win/mac/linux] Added a built-in **Audio player** bar and expandable full-screen view with real-time WebGL2 veil backdrop shaders, gapless release queue stepping, device selection, and bit-perfect exclusive mode (WASAPI Exclusive on Windows, CoreAudio hog mode on macOS, and ALSA hardware integer output on Linux).
+- [win/mac/linux] Added merged track **Play** and **Lyrics** status/preview actions directly inside audio track rows with a built-in synchronized/plain lyrics modal (`Sync` auto-scroll toggle and click-to-seek when active).
+- [win/mac/linux] Added a confirmation prompt when closing with active or queued downloads showing live counts and backed by a **Confirm before closing with unfinished downloads** toggle in **Settings → General**.
+
+### Changed
+
+- [win/mac/linux] Streamlined Qobuz account setup and **Settings → Account** into a unified token/OAuth sign-in form with clipboard token extraction, custom App ID/Secret toggle, live sign-in progress stages, and sign-in window focusing.
+- [win/mac/linux] Replaced the sequential pure-Rust FLAC repair/encoder path with a pure-Rust, runtime SIMD-accelerated FLAC encoder (`AVX2`/`SSE4.2` on x86_64, `NEON` on ARM64) for downloaded audio.
+- [win/mac/linux] Replaced oversized FLAC embedded artwork rejection with automatic JPEG recompression/downscaling via `jpegli-rs` and `image` to fit Vorbis metadata block limits while leaving separate cover images untouched.
+- [win/mac/linux] Refined shared spring/reveal motion across dialogs, connection controls, library rows, settings, and search surfaces with `prefers-reduced-motion: reduce` support.
+
+### Removed
+
+- [win/mac/linux] Removed standalone external lyrics rows from Downloads file lists, consolidating lyrics pending, retry, unavailable, and preview states onto their parent audio track rows.
+
+### Compatibility
+
+- [linux] Native ALSA audio output adds a runtime dependency on `libasound2` (and `libasound2-dev` when building from source).
+
+### Note
+
+- These are unsigned binaries, your system may try to block it from executing. When prompted on Windows, click **Run Anyway**. On macOS go to Settings > Privacy & Security then scroll down to find **suonelo** and click **Open anyway**.
+- There is a known issue with Windows wherein RTSS may cause webview2 to crash, as a workaround open up RTSS profile editor, add the executable file and set the app detection level to *None*.
+- Each release will come with corresponding packages for Windows, macOS and Linux builds. Cross-check with SHA256SUMS.txt to verify your downloads.
+
 ## [1.0.11] - 2026-11-26
 
 ### Added

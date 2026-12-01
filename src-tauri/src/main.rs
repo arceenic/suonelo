@@ -3,15 +3,19 @@
 mod account;
 mod app;
 mod commands;
+mod data_folder;
 mod diagnostics;
 mod error;
+mod explore;
 mod link_import;
 mod locations;
+mod lyrics_preview;
 mod media;
 mod net_url;
 mod platform;
 #[cfg(any(not(target_os = "macos"), test))]
 mod profile_migration;
+mod player;
 mod qobuz;
 mod queue;
 mod recovery;
@@ -73,7 +77,7 @@ fn main() {
                     config.title = format!("suonelo v{}", env!("CARGO_PKG_VERSION"));
                     config
                 };
-                preload::build(app, window, &state.root)?;
+                preload::build(app, window, &state.local_root)?;
                 tauri::async_runtime::spawn(state.clone().start());
             }
             Ok(())
@@ -107,6 +111,8 @@ fn main() {
             commands::clear_downloads,
             commands::retry_job,
             commands::retry_file,
+            commands::retry_track_lyrics,
+            commands::read_track_lyrics,
             commands::replace_search_audio,
             commands::download_again,
             commands::cancel_job,
@@ -129,12 +135,17 @@ fn main() {
             commands::retry_vault_access,
             commands::validate_credentials,
             commands::start_email_sign_in,
+            commands::focus_email_sign_in,
             commands::confirm_account_validation,
             commands::cancel_account_validation,
             commands::open_containing_folder,
             commands::release_folder_status,
             commands::open_release_folder,
             commands::retry_connection,
+            commands::explore_feed,
+            commands::explore_detail,
+            commands::explore_artwork,
+            commands::explore_submit,
             commands::search_genres,
             commands::search_query,
             commands::search_cancel,
@@ -143,17 +154,36 @@ fn main() {
             commands::clear_search_history,
             commands::prepare_search_submission,
             commands::commit_search_submission,
+            commands::list_recent_searches,
+            commands::record_recent_search,
+            commands::remove_recent_search,
+            commands::clear_recent_searches,
+            commands::search_suggest,
+            commands::search_suggest_cancel,
             commands::metadata_catalog,
             commands::preview_output,
+            commands::select_initial_data_folder,
+            commands::retry_data_folder,
+            commands::relocate_data_folder,
             commands::request_close,
             commands::shutdown_session,
             commands::open_about_link,
+            commands::player_list_devices,
+            commands::player_play_release_track,
+            commands::player_toggle_pause,
+            commands::player_seek,
+            commands::player_next,
+            commands::player_previous,
+            commands::player_stop,
+            commands::player_set_volume,
+            commands::player_set_output,
+            commands::subscribe_player,
         ]);
     #[cfg(not(target_os = "macos"))]
     if builder.run(tauri::generate_context!()).is_err() {
         #[cfg(windows)]
         platform::show_error(
-            "suonelo could not open the desktop window. Check that the WebView2 Runtime is usable and the portable folder is writable.",
+            "suonelo could not open the desktop window. Check that the WebView2 Runtime is usable and the local application data folder is writable.",
         );
         #[cfg(target_os = "linux")]
         platform::show_error(

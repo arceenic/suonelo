@@ -1,5 +1,8 @@
 mod account;
 mod bookmarks;
+mod explore;
+mod lyrics;
+mod player;
 mod queue;
 mod search;
 mod settings;
@@ -10,6 +13,9 @@ mod tests;
 
 pub use account::*;
 pub use bookmarks::*;
+pub use explore::*;
+pub use lyrics::*;
+pub use player::*;
 pub use queue::*;
 pub use search::*;
 pub use settings::*;

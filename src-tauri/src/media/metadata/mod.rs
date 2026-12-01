@@ -1,3 +1,7 @@
+mod lyrics;
+
+pub use lyrics::{embed_lyrics_in_place, read_local_lyrics};
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -594,13 +598,17 @@ pub(super) fn write_tags(
                 .at_path(cover)
             };
             let mut source = File::open(cover).map_err(|_| failure())?;
-            if format == AudioFormat::Flac
-                && source.metadata().map_err(|_| failure())?.len() >= 16_777_000
-            {
-                return Err(failure());
-            }
             let mut picture = Picture::from_reader(&mut source).map_err(|_| failure())?;
             picture.set_pic_type(PictureType::CoverFront);
+            if format == AudioFormat::Flac {
+                let mime = picture.mime_type().map_or("", |mime| mime.as_str());
+                let description = picture.description().unwrap_or("");
+                if super::assets::vorbis_picture_block_len(mime, description, picture.data().len())
+                    > super::assets::MAX_VORBIS_PICTURE_BLOCK
+                {
+                    return Err(failure());
+                }
+            }
             Ok(picture)
         })
         .transpose()?;

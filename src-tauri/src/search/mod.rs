@@ -1,6 +1,8 @@
 pub mod activity;
 mod rank;
+pub mod recent;
 mod submit;
+pub mod suggest;
 #[cfg(test)]
 mod tests;
 pub use submit::{Review, Submission, SubmissionReport, commit, prepare};
@@ -39,7 +41,7 @@ struct Taxonomy {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Genre {
-    id: u32,
+    pub id: u32,
     label: String,
     parent: Option<u32>,
     path: Vec<u32>,
@@ -476,6 +478,8 @@ impl Catalog {
 pub struct Session {
     sequence: u64,
     cancel: CancellationToken,
+    suggest_seq: u64,
+    suggest_cancel: CancellationToken,
     catalog: Option<Catalog>,
     review: Option<submit::Prepared>,
 }
@@ -483,6 +487,7 @@ pub struct Session {
 impl Session {
     pub fn invalidate(&mut self) {
         self.cancel.cancel();
+        self.suggest_cancel.cancel();
         self.catalog = None;
         self.review = None;
     }
@@ -493,6 +498,29 @@ impl Session {
             self.cancel.cancel();
             self.review = None;
         }
+    }
+
+    pub fn cancel_suggest(&mut self, sequence: u64) {
+        if sequence > self.suggest_seq {
+            self.suggest_seq = sequence;
+            self.suggest_cancel.cancel();
+        }
+    }
+
+    fn start_suggest(&mut self, sequence: u64) -> Result<CancellationToken> {
+        if sequence <= self.suggest_seq {
+            return Err(stale());
+        }
+        self.cancel_suggest(sequence);
+        self.suggest_cancel = CancellationToken::new();
+        Ok(self.suggest_cancel.clone())
+    }
+
+    fn check_suggest(&self, sequence: u64) -> Result<()> {
+        if sequence != self.suggest_seq || self.suggest_cancel.is_cancelled() {
+            return Err(stale());
+        }
+        Ok(())
     }
 
     fn start(&mut self, sequence: u64) -> Result<CancellationToken> {
@@ -986,9 +1014,13 @@ pub async fn detail(app: &App, request: DetailRequest) -> Result<DetailResult> {
         error: detail.pages.error,
         provider_total: detail.pages.total,
     };
-    let mut state = app.state();
-    state.search.check(request.sequence)?;
-    state.search.catalog = Some(catalog);
+    let query_to_record = catalog.query.clone();
+    {
+        let mut state = app.state();
+        state.search.check(request.sequence)?;
+        state.search.catalog = Some(catalog);
+    }
+    let _ = app.storage.record_recent_search(&query_to_record);
     Ok(DetailResult {
         row: detail.row,
         group,

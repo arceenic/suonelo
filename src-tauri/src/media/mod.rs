@@ -1,15 +1,15 @@
 mod assets;
 mod audio;
 mod codec;
-mod metadata;
+pub(crate) mod metadata;
 mod output_store;
 mod playlist;
 mod template;
 mod thumbnail;
 
 pub use assets::{ArtworkCache, ArtworkResolution, BookletSource, resolve_booklets, validate_cover_filename};
-pub use audio::AudioRequest;
-pub use metadata::MetadataField;
+pub use audio::{AudioRequest, LyricsOutput};
+pub use metadata::{MetadataField, embed_lyrics_in_place};
 pub use output_store::{AudioReplacement, RECEIPT_SCHEMA, migrate_replacement_receipts};
 pub use template::{plan_output, preview_output};
 
@@ -46,7 +46,7 @@ pub struct MediaError {
 }
 
 impl MediaError {
-    fn new(code: &'static str, message: impl Into<String>, retryable: bool) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>, retryable: bool) -> Self {
         Self {
             code,
             message: message.into(),
@@ -255,6 +255,15 @@ impl Media {
             thumbnails: thumbnail::ThumbnailCache::default(),
             next_transfer_attempt: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn retarget_storage(
+        &self,
+        db_path: PathBuf,
+        portable_root: PathBuf,
+        journal_policy: crate::storage::JournalPolicy,
+    ) {
+        self.store.retarget(db_path, portable_root, journal_policy);
     }
 
     pub fn observe_track_metadata(&self, track: &ResolvedTrack) {

@@ -186,3 +186,124 @@ fn standard_values_and_write_tags_include_album_version_when_present() {
         Some("Moonlight")
     );
 }
+
+fn minimal_mp3_bytes() -> Vec<u8> {
+    let mut frame = vec![0_u8; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+    frame.repeat(10)
+}
+
+#[test]
+fn read_local_lyrics_handles_sidecars_embedded_tags_and_security_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let flac_fixture = include_bytes!("../../../tests/fixtures/pipeline-pcm16-mono.flac");
+    let flac_path = dir.path().join("song.flac");
+    std::fs::write(&flac_path, flac_fixture).unwrap();
+
+    assert_eq!(read_local_lyrics(&flac_path, None).unwrap(), None);
+
+    embed_lyrics_in_place(&flac_path, "[00:05.00]Embedded FLAC line").unwrap();
+    assert_eq!(
+        read_local_lyrics(&flac_path, None).unwrap(),
+        Some(("[00:05.00]Embedded FLAC line".into(), true))
+    );
+
+    let txt_sidecar = dir.path().join("song.txt");
+    std::fs::write(&txt_sidecar, "Plain text sidecar\nSecond line").unwrap();
+    assert_eq!(
+        read_local_lyrics(&flac_path, None).unwrap(),
+        Some(("Plain text sidecar\nSecond line".into(), false))
+    );
+
+    let lrc_sidecar = dir.path().join("song.lrc");
+    std::fs::write(&lrc_sidecar, "[00:01.00]Timed LRC sidecar").unwrap();
+    assert_eq!(
+        read_local_lyrics(&flac_path, None).unwrap(),
+        Some(("[00:01.00]Timed LRC sidecar".into(), true))
+    );
+
+    let custom_sidecar = dir.path().join("custom.txt");
+    std::fs::write(&custom_sidecar, "Explicit sidecar path").unwrap();
+    assert_eq!(
+        read_local_lyrics(&flac_path, Some(&custom_sidecar)).unwrap(),
+        Some(("Explicit sidecar path".into(), false))
+    );
+
+    let oversized = vec![b'a'; 1024 * 1024 + 1];
+    std::fs::write(&lrc_sidecar, oversized).unwrap();
+    let err = read_local_lyrics(&flac_path, None).unwrap_err();
+    assert_eq!(err.code, "lyrics_too_large");
+
+    std::fs::remove_file(&lrc_sidecar).unwrap();
+    std::fs::create_dir(&lrc_sidecar).unwrap();
+    let err = read_local_lyrics(&flac_path, None).unwrap_err();
+    assert_eq!(err.code, "lyrics_unsafe");
+    std::fs::remove_dir(&lrc_sidecar).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&custom_sidecar, &lrc_sidecar).unwrap();
+        let err = read_local_lyrics(&flac_path, None).unwrap_err();
+        assert_eq!(err.code, "lyrics_unsafe");
+    }
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&custom_sidecar, &lrc_sidecar).is_ok() {
+        let err = read_local_lyrics(&flac_path, None).unwrap_err();
+        assert_eq!(err.code, "lyrics_unsafe");
+    }
+}
+
+#[test]
+fn embed_lyrics_in_place_updates_flac_and_mp3_atomically_and_preserves_flac_md5() {
+    let dir = tempfile::tempdir().unwrap();
+    let flac_fixture = include_bytes!("../../../tests/fixtures/pipeline-pcm16-mono.flac");
+    let flac_path = dir.path().join("atomic.flac");
+    std::fs::write(&flac_path, flac_fixture).unwrap();
+
+    let orig_info = lyrics::read_flac_streaminfo_payload(&flac_path).unwrap();
+    embed_lyrics_in_place(&flac_path, "[00:10.00]First\n[00:20.00]Second").unwrap();
+    let new_info = lyrics::read_flac_streaminfo_payload(&flac_path).unwrap();
+    assert_eq!(orig_info, new_info);
+    super::super::codec::verify_sync(&flac_path).unwrap();
+    assert_eq!(
+        read_local_lyrics(&flac_path, None).unwrap(),
+        Some(("[00:10.00]First\n[00:20.00]Second".into(), true))
+    );
+
+    let mp3_path = dir.path().join("atomic.mp3");
+    std::fs::write(&mp3_path, minimal_mp3_bytes()).unwrap();
+    embed_lyrics_in_place(&mp3_path, "Plain MP3 verse").unwrap();
+    assert_eq!(
+        read_local_lyrics(&mp3_path, None).unwrap(),
+        Some(("Plain MP3 verse".into(), false))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn embed_lyrics_in_place_reports_sharing_violation_when_file_is_open_by_player() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let flac_path = dir.path().join("playing.flac");
+    std::fs::write(
+        &flac_path,
+        include_bytes!("../../../tests/fixtures/pipeline-pcm16-mono.flac"),
+    )
+    .unwrap();
+
+    // FILE_SHARE_READ (1) without FILE_SHARE_DELETE simulates an active audio playback handle.
+    let _playback_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&flac_path)
+        .unwrap();
+
+    let err = embed_lyrics_in_place(&flac_path, "[00:01.00]Hello").unwrap_err();
+    assert_eq!(err.code, "file_in_use");
+    assert!(err.retryable);
+    assert_eq!(
+        err.message,
+        "Close or pause playback on this track before embedding lyrics."
+    );
+}

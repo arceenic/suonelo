@@ -1,10 +1,12 @@
 use super::Managed;
 use crate::{
     account::{self, ValidationResult},
+    app::App,
     error::{AppError, Result},
-    qobuz::EmailSignInPhase,
+    qobuz::auth::AuthPhase,
     vault::{AccountDto, CredentialInput},
 };
+use std::sync::Arc;
 use tauri::ipc::Channel;
 
 #[tauri::command]
@@ -15,7 +17,10 @@ pub async fn reset_vault(app: Managed<'_>, confirmation: bool) -> Result<Account
             "Confirm removing the saved Qobuz credentials.",
         ));
     }
-    account::reset_vault(app.inner().clone()).await
+    let status = account::reset_vault(app.inner().clone()).await?;
+    app.lyrics_preview.clear();
+    app.player.stop_if_active();
+    Ok(status)
 }
 
 #[cfg(target_os = "linux")]
@@ -39,8 +44,14 @@ pub async fn validate_credentials(
     app: Managed<'_>,
     attempt: String,
     input: Option<CredentialInput>,
+    phase: Channel<AuthPhase>,
 ) -> Result<ValidationResult> {
-    account::validate_credentials(app.inner().clone(), attempt, input).await
+    let result = account::validate_credentials(app.inner().clone(), attempt, input, phase).await?;
+    if result.account.is_some() {
+        app.lyrics_preview.clear();
+        app.player.stop_if_active();
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -48,7 +59,7 @@ pub async fn start_email_sign_in(
     window: tauri::WebviewWindow,
     app: Managed<'_>,
     attempt: String,
-    phase: Channel<EmailSignInPhase>,
+    phase: Channel<AuthPhase>,
 ) -> Result<ValidationResult> {
     if window.label() != "main" {
         return Err(AppError::invalid(
@@ -56,12 +67,28 @@ pub async fn start_email_sign_in(
             "Start Qobuz sign-in from the main window.",
         ));
     }
-    account::start_email_sign_in(window, app.inner().clone(), attempt, phase).await
+    let result = account::start_email_sign_in(window, app.inner().clone(), attempt, phase).await?;
+    if result.account.is_some() {
+        app.lyrics_preview.clear();
+        app.player.stop_if_active();
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn focus_email_sign_in(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<App>>,
+) -> std::result::Result<(), AppError> {
+    account::focus_sign_in_window(&app, state.inner())
 }
 
 #[tauri::command]
 pub async fn confirm_account_validation(app: Managed<'_>, attempt: String) -> Result<AccountDto> {
-    account::confirm_validation(app.inner().clone(), attempt).await
+    let status = account::confirm_validation(app.inner().clone(), attempt).await?;
+    app.lyrics_preview.clear();
+    app.player.stop_if_active();
+    Ok(status)
 }
 
 #[tauri::command]

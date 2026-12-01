@@ -1,0 +1,193 @@
+"use client";
+
+import { Popover } from "@base-ui/react/popover";
+import { Pause, Play, SkipBack, SkipForward, Speaker, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from "react";
+import type { AudioDeviceDto, LocalTrackEntry, SignalPathDto } from "@/lib/desktop";
+import { formatTimeMs, usePositionMs, useRestartThreshold } from "@/lib/use-audio-player";
+import { AnimatedSelect } from "./ui/animated-select";
+import { Button, SettingSwitch } from "./ui/primitives";
+
+const SYSTEM_DEFAULT = "__system_default__";
+const bounce = "linear(0, .11 8%, .35 17%, .63 27%, .87 38%, 1.01 49%, 1.10 61%, 1.12 69%, 1.08 80%, 1.03 92%, 1)";
+
+function springPress(element: HTMLElement | null, from: number, to: number) {
+  if (!element || typeof element.animate !== "function" || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  if (element.getAnimations().some(animation => animation.id === "player-press")) return;
+  const keyframes: Keyframe[] = to === 1 ? [{ scale: from, easing: bounce }, { scale: 1 }] : [{ scale: from }, { scale: to, offset: 0.18, easing: bounce }, { scale: 1 }];
+  const animation = element.animate(keyframes, { duration: 360 });
+  animation.id = "player-press";
+}
+
+interface PlayerRangeProps extends Omit<ComponentProps<"input">, "type" | "min" | "max" | "value"> {
+  value: number; max: number; bouncy?: boolean;
+}
+
+function PlayerRange({ value, max, bouncy, onChange, onPointerDown, ...props }: PlayerRangeProps) {
+  const thumb = useRef<HTMLSpanElement>(null);
+  const progress = max > 0 ? Math.min(1, Math.max(0, value / max)) : 0;
+  return (
+    <span className="player-range" style={{ "--range-progress": `${progress * 100}%` } as CSSProperties}>
+      <span className="player-range-rail" aria-hidden="true">
+        <span className="player-range-fill" />
+        <span className="player-range-thumb" ref={thumb} />
+      </span>
+      <input {...props} type="range" min={0} max={max} value={Math.min(max, Math.max(0, value))}
+        onPointerDown={e => { onPointerDown?.(e); if (bouncy) springPress(thumb.current, 1, 1.3); }}
+        onChange={e => { if (bouncy) springPress(thumb.current, 1, 1.26); onChange?.(e); }} />
+    </span>
+  );
+}
+
+export function PlayerVolume({ volume, setVolume, mute, locked }: {
+  volume: number; setVolume: (percent: number) => void; mute: () => void; locked: boolean;
+}) {
+  const id = useId(), control = useRef<HTMLDivElement>(null), speaker = useRef<HTMLButtonElement>(null), hoverDismissed = useRef(false);
+  const [hovered, setHovered] = useState(false), [activated, setActivated] = useState(false), [dragging, setDragging] = useState(false);
+  const open = !locked && (hovered || activated || dragging);
+  const label = locked ? "Volume locked in bit-perfect mode" : !open ? "Volume" : volume ? "Mute" : "Unmute";
+
+  useEffect(() => {
+    if (!activated) return;
+    const dismiss = (e: PointerEvent) => { if (e.target instanceof Node && !control.current?.contains(e.target)) setActivated(false); };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [activated]);
+
+  return (
+    <div className="player-volume" ref={control} data-open={open || undefined} title={locked ? label : undefined}
+      onPointerEnter={e => { if (e.pointerType === "mouse" && !locked && !hoverDismissed.current) setHovered(true); }}
+      onPointerLeave={() => { hoverDismissed.current = false; setHovered(false); }}
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setActivated(false); }}
+      onKeyDown={e => {
+        if (e.key !== "Escape" || !open) return;
+        e.preventDefault(); e.stopPropagation();
+        hoverDismissed.current = hovered; speaker.current?.focus({ preventScroll: true });
+        setHovered(false); setActivated(false);
+      }}>
+      <Button className="ghost preview-icon" ref={speaker} disabled={locked} aria-label={label} title={label}
+        aria-controls={id} aria-expanded={open} onClick={() => open ? mute() : setActivated(true)}>
+        {volume ? <Volume2 className="icon" aria-hidden /> : <VolumeX className="icon" aria-hidden />}
+      </Button>
+      <div className="player-volume-track" id={id} inert={!open} aria-hidden={!open}>
+        <PlayerRange max={100} step={1} value={volume} aria-label="Playback volume" aria-valuetext={`${volume}%`}
+          onChange={e => setVolume(e.currentTarget.valueAsNumber)}
+          onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); setDragging(true); }}
+          onPointerUp={e => {
+            if (e.pointerType === "mouse") setHovered(Boolean(control.current?.contains(document.elementFromPoint(e.clientX, e.clientY))));
+            setDragging(false);
+          }}
+          onLostPointerCapture={() => setDragging(false)}
+          onKeyDown={e => { if (e.key !== "Escape" && e.key !== "Tab") setActivated(true); }} />
+      </div>
+    </div>
+  );
+}
+
+interface PlayerToolsProps {
+  host: HTMLElement | null; devices: AudioDeviceDto[]; refreshDevices: () => void;
+  device: string | null; bitPerfectRequested: boolean; signalPath: SignalPathDto;
+  volume: number; setVolume: (vol: number) => void; toggleMute: () => void;
+  setOutput: (device: string | null, bitPerfect: boolean) => void;
+}
+
+export function PlayerTools({
+  host, devices, refreshDevices, device, bitPerfectRequested, signalPath, volume, setVolume, toggleMute, setOutput,
+}: PlayerToolsProps) {
+  const bitPerfectActive = signalPath.mode === "bit_perfect";
+  const items = useMemo(() => {
+    const list = [{ value: SYSTEM_DEFAULT, label: "System default" }, ...devices.map(item => ({ value: item.id, label: item.name }))];
+    if (device && !devices.some(item => item.id === device)) list.push({ value: device, label: device });
+    return list;
+  }, [devices, device]);
+  const statusDetail = bitPerfectActive ? "Adjust volume on your audio device."
+    : signalPath.fallbackReason ?? (bitPerfectRequested ? "This device couldn’t open in bit-perfect mode. Playing in shared mode." : "Sound is mixed with other apps.");
+
+  return (
+    <>
+      <Popover.Root modal={false} onOpenChange={open => { if (open) refreshDevices(); }}>
+        <Popover.Trigger render={<Button className="ghost preview-icon" aria-label="Audio output" title="Audio output" />}>
+          <Speaker className="icon" aria-hidden />
+        </Popover.Trigger>
+        {host && (
+          <Popover.Portal container={host}>
+            <Popover.Positioner className="dropdown-position player-output-position" side="top" align="end"
+              positionMethod="fixed" sideOffset={12} collisionPadding={12}>
+              <Popover.Popup className="dropdown-popup preview-output" initialFocus={method => method === "keyboard"}>
+                <Popover.Title className="player-output-title">Audio output</Popover.Title>
+                <AnimatedSelect label="Output device" value={device ?? SYSTEM_DEFAULT} items={items} modal={false}
+                  change={next => setOutput(next === SYSTEM_DEFAULT ? null : next, bitPerfectRequested)} />
+                <SettingSwitch name="bitPerfect" label="Bit-perfect (Exclusive)"
+                  description="Send music directly to the audio device. Other apps may be silent while it’s in use."
+                  checked={bitPerfectRequested} change={checked => setOutput(device, checked)} />
+                <p className="player-output-status" role="status">
+                  <strong>{bitPerfectActive ? "Exclusive output active" : "Shared output active"}</strong>
+                  <span>{statusDetail}</span>
+                </p>
+              </Popover.Popup>
+            </Popover.Positioner>
+          </Popover.Portal>
+        )}
+      </Popover.Root>
+      <PlayerVolume volume={Math.round(volume * 100)} setVolume={pct => setVolume(pct / 100)} mute={toggleMute} locked={bitPerfectActive} />
+    </>
+  );
+}
+
+export function Transport({ playing, index, queueLength, onPrevious, onTogglePause, onNext }: {
+  playing: boolean; index: number; queueLength: number; onPrevious: () => void; onTogglePause: () => void; onNext: () => void;
+}) {
+  const canRestart = useRestartThreshold(index === 0);
+  return (
+    <div className="preview-transport" role="group" aria-label="Playback controls">
+      <Button className="ghost preview-icon" aria-label="Previous track" disabled={index === 0 && !canRestart}
+        onClick={e => { springPress(e.currentTarget, 0.87, 1); onPrevious(); }}>
+        <SkipBack className="icon" aria-hidden />
+      </Button>
+      <Button className="primary preview-icon player-pause" aria-label={playing ? "Pause playback" : "Resume playback"}
+        onClick={e => { springPress(e.currentTarget, 0.87, 1); onTogglePause(); }}>
+        {playing ? <Pause className="icon" aria-hidden /> : <Play className="icon" aria-hidden />}
+      </Button>
+      <Button className="ghost preview-icon" aria-label="Next track" disabled={index >= queueLength - 1}
+        onClick={e => { springPress(e.currentTarget, 0.87, 1); onNext(); }}>
+        <SkipForward className="icon" aria-hidden />
+      </Button>
+    </div>
+  );
+}
+
+export function Timeline({ durationMs, onSeek }: { durationMs: number; onSeek: (ms: number) => void }) {
+  const positionMs = usePositionMs();
+  const max = Math.max(0, durationMs), clamped = max > 0 ? Math.min(max, Math.max(0, positionMs)) : 0;
+  return (
+    <div className="player-timeline">
+      <time>{formatTimeMs(clamped)}</time>
+      <PlayerRange max={max} value={clamped} step={100} aria-label="Playback position" bouncy
+        aria-valuetext={`${formatTimeMs(clamped)} of ${formatTimeMs(max)}`} onChange={e => onSeek(e.currentTarget.valueAsNumber)} />
+      <time>{formatTimeMs(max)}</time>
+    </div>
+  );
+}
+
+export function formatSignalBadge(track: LocalTrackEntry, signalPath: SignalPathDto): string {
+  if (track.isPreview) return "MP3 preview";
+  const mode = signalPath.mode === "bit_perfect" ? "Bit-perfect" : "Shared";
+  const depth = signalPath.bitDepth ?? track.bitDepth, hz = signalPath.sampleRate ?? track.sampleRate;
+  const rate = hz ? `${Number((hz / 1000).toFixed(1))} kHz` : null;
+  return `${[depth ? `${depth}-bit` : null, rate].filter(Boolean).join(" / ") || "MP3"} · ${mode}`;
+}
+
+export function Signal({ track, signalPath }: { track: LocalTrackEntry; signalPath: SignalPathDto }) {
+  const depth = signalPath.bitDepth ?? track.bitDepth, hz = signalPath.sampleRate ?? track.sampleRate;
+  const rateLabel = hz ? `${Number((hz / 1000).toFixed(1))} kHz` : "—";
+  const kbps = signalPath.pcmBitrateKbps ?? (depth && hz ? Math.round((hz / 1000) * depth * 2) : null);
+  const modeLabel = signalPath.mode === "bit_perfect" ? "Bit-perfect" : "Shared";
+  const rows: [string, string][] = track.isPreview ? [["Format", "MP3 preview"]]
+    : depth ? [["PCM bitrate", kbps ? `${new Intl.NumberFormat().format(kbps)} kbps` : "—"], ["Bit depth", `${depth}-bit`], ["Sample rate", rateLabel], ["Output", modeLabel]]
+      : [["Format", "MP3"], ["Sample rate", rateLabel], ["Output", modeLabel]];
+  return (
+    <dl className="player-signal" aria-label="Audio format">
+      {rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+    </dl>
+  );
+}

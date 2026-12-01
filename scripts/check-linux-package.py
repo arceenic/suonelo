@@ -24,7 +24,7 @@ def verify(package):
     for key, expected in {"Package": "suonelo", "Version": version, "Architecture": "amd64"}.items():
         require(output("dpkg-deb", "-f", package, key) == expected, f"Unexpected Debian {key}")
     dependencies = output("dpkg-deb", "-f", package, "Depends")
-    for library in ["libc6", "libdbus-1-3", "libwebkit2gtk-4.1-0", "libgtk-3-0"]:
+    for library in ["libc6", "libdbus-1-3", "libasound2", "libwebkit2gtk-4.1-0", "libgtk-3-0"]:
         require(library in dependencies, f"Missing Debian dependency: {library}")
 
     with tempfile.TemporaryDirectory(prefix="suonelo-deb-") as directory:

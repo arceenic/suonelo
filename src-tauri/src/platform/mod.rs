@@ -1,3 +1,4 @@
+pub mod fs_kind;
 pub mod paths;
 pub mod shell;
 

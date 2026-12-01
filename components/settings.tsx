@@ -1,30 +1,28 @@
-import { automaticSetupRetry, isMac } from "@/lib/platform";
-import { Monitor, Moon, Sun } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { CircleCheck, Monitor, Moon, Sun, UserRound } from "lucide-react";
+import { useId, useState, type ReactNode } from "react";
 import {
-  automaticSetupFailure, type Account, type Credentials, type MetadataField, type Mode,
+  type Account, type AuthPhase, type Credentials, type MetadataField, type Mode,
   type Settings, type SettingsPatch, type Theme,
 } from "@/lib/desktop";
 import { OutputSettings } from "./output-settings";
 import type { Notify } from "./toast";
-import { Button, Field, SettingSwitch, ValidationButton } from "./ui/primitives";
+import { Button, Field, SettingSwitch } from "./ui/primitives";
 import { AnimatedSelect } from "./ui/animated-select";
 import { MovingChoices } from "./ui/moving-choices";
 import { ConnectionSlider } from "./connection-controls";
-import { SecretField } from "./dialogs";
+import { AccountConnectForm } from "./account-connect-form";
 import { About } from "./about";
 import { PrivacyPolicy } from "./privacy-policy";
 import { AdvancedMetadata } from "./advanced-metadata";
 import { animateAppearance } from "@/lib/appearance";
 
-const sections = ["Account", "Download", "Output", "Artwork & Metadata", "Appearance", "About", "Privacy"] as const;
+const sections = ["General", "Account", "Download", "Output", "Artwork & Metadata", "Appearance", "About", "Privacy"] as const;
 export type Section = typeof sections[number];
 type Edit = (changes: SettingsPatch) => void;
 
 const descriptions: Partial<Record<Section, string>> = {
   Download: "Choose the audio format and how quickly links start.",
   Output: "Click a badge to insert it into the focused field, or drag it into either template.",
-  Account: "Switching Qobuz accounts clears Downloads after confirmation. Saved files, bookmarks, and profile ranking history are kept.",
   Appearance: "Follow the system appearance or choose a mode and theme.",
 };
 
@@ -167,106 +165,57 @@ export const accountLabels: Record<Account["state"], string> = {
   rejected: "Qobuz rejected the saved token",
 };
 
-function AccountSettings({ account, validate, signIn, remove, cancel, clearMessage, retryKeyring, busy, validating, message, errorCode, commitRevision }: AccountActions & { account: Account }) {
-  const [method, setMethod] = useState<"token" | "email">("token");
-  const [token, setToken] = useState("");
-  const [appId, setAppId] = useState("");
-  const [secret, setSecret] = useState("");
-  const [maskRevision, resetMask] = useState(0);
-  const [manual, setManual] = useState(false);
-  const [tokenFeedback, setTokenFeedback] = useState<{ message: string; code: string }>();
-  const disabled = busy || account.state === "validating";
-  const byEmail = method === "email";
-  const enteredId = manual ? appId.trim() : "";
-  const enteredSecret = manual ? secret.trim() : "";
-  const entered = Boolean(token.trim() || enteredId || enteredSecret);
-  const restoredFeedback = isMac && !byEmail && !message ? tokenFeedback : undefined;
-  const feedback = message || restoredFeedback?.message || account.reason;
-  const canRetry = automaticSetupFailure(errorCode ?? restoredFeedback?.code) && (Boolean(token.trim()) || account.hasToken);
-  const valid = entered
-    ? Boolean(token.trim()) && Boolean(enteredId) === Boolean(enteredSecret)
-    : account.hasToken || account.state === "unvalidated";
-  const windowsMessage = isMac ? "" : message;
-  useEffect(() => {
-    if (account.state === "missing" || (account.state === "ready" && (isMac || windowsMessage.startsWith("Signed in")))) {
-      setToken("");
-      setAppId("");
-      setSecret("");
-      resetMask(revision => revision + 1);
-      setManual(false);
-      if (isMac) setTokenFeedback(undefined);
-    }
-  }, [account.state, commitRevision, windowsMessage]);
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (disabled) return;
-    if (byEmail) {
-      signIn();
-      return;
-    }
-    const input = entered ? { token: token.trim(), appId: enteredId, secret: enteredSecret } : undefined;
-    if (!valid) return;
-    const saved = await validate(input);
-    if (!isMac && saved) { setToken(""); setAppId(""); setSecret(""); }
-  }
+function AccountSettings({ account, ...actions }: AccountActions & { account: Account }) {
+  const [switchingAccount, setSwitchingAccount] = useState<Account | null>(null);
+  const formId = useId();
+  const connected = account.state === "ready";
+  const open = switchingAccount === account;
+  const Icon = connected ? CircleCheck : UserRound;
+  const tier = account.tierLabel ?? (account.accessMode === "preview" ? "MP3 previews" : "Studio");
+  const method = account.authMethod === "email" ? "Email sign-in" : account.authMethod === "token" ? "Token sign-in" : null;
+  const stateHeading = account.state === "missing" ? "Qobuz account" : accountLabels[account.state];
+  const details = [account.maskedHint, tier, method].filter(Boolean).join(" · ");
 
   return (
-    <>
-      <MovingChoices className="mode-picker account-method" role="group" aria-label="Qobuz sign-in method" value={method}>
-        {(["token", "email"] as const).map(choice => (
-          <Button key={choice} data-choice={choice} aria-pressed={method === choice} disabled={disabled}
-            onClick={() => {
-              if (choice === method) return;
-              if (isMac && !byEmail && message) setTokenFeedback(errorCode ? { message, code: errorCode } : undefined);
-              setMethod(choice);
-              clearMessage();
-            }}>
-            {choice === "token" ? "Token" : "Email & password"}
+    <div className="preview-account-settings">
+      <div className="account-summary">
+        <div className="account-summary-main">
+          <span className="account-summary-mark" data-connected={connected || undefined}><Icon className="icon" aria-hidden /></span>
+          <div>
+            <h3>{connected ? "Connected to Qobuz" : stateHeading}</h3>
+            <p className="dim">{connected ? details : "Connect to search the catalog and add music to Downloads."}</p>
+          </div>
+        </div>
+        {connected && (
+          <Button aria-expanded={open} aria-controls={formId} disabled={actions.busy}
+            onClick={() => { setSwitchingAccount(open ? null : account); actions.clearMessage(); }}>
+            {open ? "Cancel switch" : "Switch account"}
           </Button>
-        ))}
-      </MovingChoices>
-      <form onSubmit={submit}>
-        {byEmail ? <p className="dim">Enter your email and password on the Qobuz page in the sign-in window.</p> : (
+        )}
+      </div>
+      <div id={formId} hidden={connected && !open} className="account-settings-form">
+        {(!connected || open) && (
           <>
-            <SecretField key={`token-${maskRevision}`} label="Qobuz token" value={token}
-              change={setToken} disabled={disabled} placeholder={account.hasToken ? "••••••••" : undefined} />
-            <Button className="ghost" aria-expanded={manual} disabled={disabled} onClick={() => setManual(open => !open)}>
-              Enter app credentials manually
-            </Button>
-            {manual && <div className="app-credentials">
-              <Field label="App ID">
-                <input autoComplete="off" disabled={disabled} value={appId}
-                  placeholder={account.hasAppId ? "Saved" : undefined} onChange={event => setAppId(event.target.value)} />
-              </Field>
-              <SecretField key={`secret-${maskRevision}`} label="App secret" value={secret}
-                change={setSecret} disabled={disabled} placeholder={account.hasSecret ? "••••••••" : undefined} />
-              {isMac && <p className="dim">suonelo saves a validated manual pair for future token sign-ins on this profile.</p>}
-              {entered && !valid && <p className={isMac ? "notice error" : "notice"} role={isMac ? "status" : undefined}>Enter the token and both app fields, or clear both app fields.</p>}
-            </div>}
-            {isMac && account.hasRememberedAppPair && <p className="dim">Saved app credentials are available if Qobuz rejects the Web Player App ID.</p>}
+            {connected && (
+              <p className="dim account-switch-note">
+                Switching accounts clears the Downloads queue after you confirm. Saved files, bookmarks, and search history stay with this profile.
+              </p>
+            )}
+            <AccountConnectForm key={actions.commitRevision} {...actions} reason={account.reason}
+              accountState={account.state} hasSavedToken={account.hasToken} hasAppId={account.hasAppId}
+              hasSecret={account.hasSecret} hasRememberedAppPair={account.hasRememberedAppPair}
+              canRememberSavedAppPair={account.canRememberSavedAppPair} allowSavedSubmit
+              finish={input => void actions.validate(input)} />
           </>
         )}
-        <div className="actions">
-          {retryKeyring && <Button disabled={disabled} onClick={retryKeyring}>Retry keyring access</Button>}
-          {isMac && !byEmail && !entered && account.canRememberSavedAppPair && <Button disabled={disabled}
-            onClick={() => void validate({ token: "", rememberSavedAppPair: true })}>Remember saved app credentials</Button>}
-          {!byEmail && canRetry && <Button disabled={disabled}
-            onClick={() => void validate(automaticSetupRetry(token.trim()))}>Retry automatic setup</Button>}
-          <ValidationButton className="primary" type="submit"
-            disabled={disabled || (!byEmail && (!valid || (!entered && account.state === "rejected")))}
-            label={byEmail ? "Sign in" : !entered && account.state === "unvalidated" ? "Retry validation" : "Validate"}
-            validating={validating} />
-          <Button className="danger" disabled={disabled || !(account.hasSavedCredentials ?? account.hasToken)} onClick={remove}>
-            Remove credentials
-          </Button>
+      </div>
+      {(account.hasSavedCredentials ?? account.hasToken) && (
+        <div className="account-sign-out">
+          <p className="dim">Sign out to remove your saved Qobuz sign-in details from this computer.</p>
+          <Button className="danger" disabled={actions.busy} onClick={actions.remove}>Sign out</Button>
         </div>
-        {busy && <Button className="ghost" onClick={cancel}>{byEmail ? "Cancel sign-in" : "Cancel validation"}</Button>}
-        <p className={feedback ? "notice" : "dim account-state"} role="status">
-          {feedback || (account.state === "ready" && account.accessMode === "preview" ? "Signed in for MP3 previews." : accountLabels[account.state])}
-        </p>
-      </form>
-    </>
+      )}
+    </div>
   );
 }
 
@@ -277,32 +226,42 @@ interface AccountActions {
   cancel: () => void;
   clearMessage: () => void;
   retryKeyring?: () => void;
+  focusHosted?: () => void;
   busy: boolean;
   validating: boolean;
+  signingIn?: boolean;
+  authPhase?: AuthPhase | null;
   message: string;
   errorCode?: string | null;
   commitRevision: number;
 }
 
 export function SettingsPage({
-  section, select, settings, patch, theme, retryTheme, metadata, account, accountActions, pending, apply, notify, modePending,
+  section, select, settings, patch, theme, retryTheme, metadata, account, accountActions, pending, apply, notify, modePending, general,
 }: {
   section: Section; select: (section: Section) => void; settings: Settings; patch: Edit; theme: Theme; retryTheme?: () => void;
   metadata: MetadataField[]; account: Account;
   accountActions: AccountActions; pending: boolean; apply: () => void; notify: Notify; modePending: boolean;
+  general?: ReactNode;
 }) {
   return (
     <div className="settings">
       <nav aria-label="Settings sections">
         {sections.map(name => <Button key={name} aria-current={section === name} onClick={() => select(name)}>{name}</Button>)}
       </nav>
-      <section className={section === "Privacy" ? "config panel privacy-panel" : "config panel"} aria-labelledby="section-title">
+      <section key={section} data-motion-surface className={section === "Privacy" ? "config panel privacy-panel" : "config panel"} aria-labelledby="section-title">
         <h2 id="section-title">{section === "Privacy" ? "Privacy Policy" : section}</h2>
+        {section === "General" && general}
         {section === "Privacy" && <PrivacyPolicy notify={notify} />}
         {descriptions[section] && <p>{descriptions[section]}</p>}
         {section === "Download" && <DownloadSettings settings={settings} patch={patch} pending={pending} apply={apply} modePending={modePending} />}
         {section === "Output" && <OutputSettings settings={settings} patch={patch} notify={notify} />}
-        {section === "Artwork & Metadata" && <ArtworkMetadata settings={settings} patch={patch} metadata={metadata} />}
+        {section === "Artwork & Metadata" && (
+          <>
+            <ArtworkMetadata settings={settings} patch={patch} metadata={metadata} />
+            <p className="dim">When artwork is too large for a FLAC file, suonelo fits a smaller copy inside it. The separate cover image keeps its selected size.</p>
+          </>
+        )}
         {section === "Account" && <AccountSettings account={account} {...accountActions} />}
         {section === "Appearance" && (
           <>

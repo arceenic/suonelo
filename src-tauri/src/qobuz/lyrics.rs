@@ -2,9 +2,11 @@ use super::{
     Credentials, QobuzClient, QobuzError, ResolvedTrack, bounded_body, media_url, nonempty,
     signed_params, u32_value,
 };
+use regex::{Captures, Regex};
 use reqwest::StatusCode;
+use serde::Serialize;
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
 const LRCLIB: &str = "https://lrclib.net/api/get";
 const LYRICS_TIMEOUT: Duration = Duration::from_secs(12);
@@ -12,10 +14,23 @@ const LYRICS_LIMIT: usize = 1024 * 1024;
 // Keep the adapter gated until an entitled Qobuz account verifies this endpoint.
 const QOBUZ_LYRICS_VERIFIED: bool = false;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+static LRC_TIMESTAMP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[(\d+):(\d{2})(?:\.(\d{1,3}))?\]").expect("valid lrc regex"));
+static LRC_META_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[([A-Za-z]+):([^\]]*)\]$").expect("valid lrc metadata regex"));
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LyricsSource {
     Qobuz,
     Lrclib,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsLine {
+    pub start_ms: Option<u32>,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -223,6 +238,104 @@ fn qobuz_document(document: &Value) -> Option<Lyrics> {
     })
 }
 
+fn parse_timestamp_caps(caps: &Captures<'_>) -> Option<i64> {
+    let mins: i64 = caps.get(1)?.as_str().parse().ok()?;
+    let secs: i64 = caps.get(2)?.as_str().parse().ok()?;
+    if secs >= 60 {
+        return None;
+    }
+    let frac_ms: i64 = match caps.get(3) {
+        Some(frac) => {
+            let text = frac.as_str();
+            let val: i64 = text.parse().ok()?;
+            match text.len() {
+                1 => val * 100,
+                2 => val * 10,
+                3 => val,
+                _ => return None,
+            }
+        }
+        None => 0,
+    };
+    mins.checked_mul(60)?
+        .checked_add(secs)?
+        .checked_mul(1_000)?
+        .checked_add(frac_ms)
+}
+
+pub fn parse_lrc(text: &str) -> (bool, Vec<LyricsLine>) {
+    let normalized = text
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut offset_ms: i64 = 0;
+    let mut timed_lines: Vec<(i64, String)> = Vec::new();
+    let mut plain_lines: Vec<String> = Vec::new();
+
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut rest = trimmed;
+        let mut timestamps = Vec::new();
+        loop {
+            let candidate = rest.trim_start();
+            let Some(caps) = LRC_TIMESTAMP_RE.captures(candidate) else {
+                break;
+            };
+            let whole = caps.get(0).expect("full match");
+            if whole.start() != 0 {
+                break;
+            }
+            if let Some(ms) = parse_timestamp_caps(&caps) {
+                timestamps.push(ms);
+            }
+            rest = &candidate[whole.end()..];
+        }
+        if !timestamps.is_empty() {
+            let body = rest.trim();
+            if !body.is_empty() {
+                for ms in timestamps {
+                    timed_lines.push((ms, body.to_owned()));
+                }
+            }
+            continue;
+        }
+        if let Some(caps) = LRC_META_RE.captures(trimmed) {
+            if caps[1].eq_ignore_ascii_case("offset")
+                && let Ok(parsed) = caps[2].trim().parse::<i64>()
+            {
+                offset_ms = parsed;
+            }
+            continue;
+        }
+        plain_lines.push(trimmed.to_owned());
+    }
+
+    if !timed_lines.is_empty() {
+        let mut lines: Vec<LyricsLine> = timed_lines
+            .into_iter()
+            .map(|(ms, text)| LyricsLine {
+                start_ms: Some(ms.saturating_add(offset_ms).clamp(0, i64::from(u32::MAX)) as u32),
+                text,
+            })
+            .collect();
+        lines.sort_by_key(|line| line.start_ms);
+        (true, lines)
+    } else {
+        let lines = plain_lines
+            .into_iter()
+            .map(|text| LyricsLine {
+                start_ms: None,
+                text,
+            })
+            .collect();
+        (false, lines)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +378,42 @@ mod tests {
         .unwrap();
         assert!(!lyrics.timed);
         assert_eq!(lyrics.text, "Here");
+    }
+
+    #[test]
+    fn parse_lrc_supports_bom_crlf_formats_multi_tags_and_offset() {
+        let input = "\u{FEFF}[ar:Artist]\r\n[ti:Title]\r\n[offset:+250]\r\n[00:12.34]First\r\n[01:02.345]Second\r\n[02:00]Third\r\n[00:30.00][01:30.00]Chorus\r\n";
+        let (timed, lines) = parse_lrc(input);
+        assert!(timed);
+        assert_eq!(
+            lines,
+            vec![
+                LyricsLine { start_ms: Some(12_590), text: "First".into() },
+                LyricsLine { start_ms: Some(30_250), text: "Chorus".into() },
+                LyricsLine { start_ms: Some(62_595), text: "Second".into() },
+                LyricsLine { start_ms: Some(90_250), text: "Chorus".into() },
+                LyricsLine { start_ms: Some(120_250), text: "Third".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_lrc_clamps_negative_offset_and_falls_back_to_untimed() {
+        let (timed, lines) = parse_lrc("[offset:-5000]\n[00:02.00]Intro\n[00:10.00]");
+        assert!(timed);
+        assert_eq!(lines, vec![LyricsLine { start_ms: Some(0), text: "Intro".into() }]);
+
+        let (timed, lines) = parse_lrc("[ar:Artist]\r\n\r\n[Chorus]\r\nLine one\r\nLine two\r\n");
+        assert!(!timed);
+        assert_eq!(
+            lines,
+            vec![
+                LyricsLine { start_ms: None, text: "[Chorus]".into() },
+                LyricsLine { start_ms: None, text: "Line one".into() },
+                LyricsLine { start_ms: None, text: "Line two".into() },
+            ]
+        );
+
+        assert_eq!(parse_lrc("[ar:OnlyMetadata]\n   \n"), (false, Vec::new()));
     }
 }

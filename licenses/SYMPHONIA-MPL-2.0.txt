@@ -1,0 +1,5 @@
+Symphonia — https://github.com/pdeljanov/Symphonia
+Copyright (c) Philip Deljanov and contributors
+
+Licensed under the Mozilla Public License Version 2.0 (MPL-2.0).
+Full text: https://www.mozilla.org/en-US/MPL/2.0/

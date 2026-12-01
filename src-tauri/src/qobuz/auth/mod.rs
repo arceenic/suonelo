@@ -1,16 +1,20 @@
 mod discovery;
+mod probe;
 #[cfg(test)]
 mod tests;
+pub mod token_extract;
 
-pub(super) use discovery::{exchange_key, parse_player_bundle};
 use discovery::discovery_unavailable;
-
-use super::{
-    ApiError, QobuzClient, QobuzError, TokenTransport,
-    parse_positive_id,
-    stream::{MP3_FORMAT, read_mp3_preview, read_offer},
-    zeroize_replace,
+pub(super) use discovery::{exchange_key, parse_player_bundle};
+#[cfg(test)]
+use probe::{PROBE_TRACK, SIGNING_PROBE_LIMIT};
+use probe::{
+    SigningProbe, SigningProbes, alternate_track_ids, probe_candidate, signing_inconclusive,
+    validation_interrupted, verify_discovered_offer,
 };
+pub use token_extract::extract_token_input;
+
+use super::{QobuzClient, QobuzError, TokenTransport, parse_positive_id, zeroize_replace};
 use crate::recovery::RetryBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,9 +22,6 @@ use std::{future::Future, time::Duration};
 use zeroize::Zeroize;
 #[cfg(target_os = "macos")]
 use zeroize::ZeroizeOnDrop;
-
-const PROBE_TRACK: &str = "5966783";
-const SIGNING_PROBE_LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +47,25 @@ impl AccessMode {
             self.is_preview()
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthPhase {
+    DiscoveringBundle,
+    PreparingOauth,
+    WaitingForBrowser,
+    ExchangingCode,
+    VerifyingIdentity,
+    ProbingStream,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub tier_label: Option<String>,
+    pub masked_hint: Option<String>,
+    pub auth_method: Option<&'static str>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,26 +150,30 @@ impl QobuzClient {
         &self,
         input: &Credentials,
     ) -> Result<(Credentials, String), QobuzError> {
-        self.validate_account_with_reuse(input, false).await
+        let (credentials, id, _) = self.validate_account_with_phase(input, false, |_| {}).await?;
+        Ok((credentials, id))
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(crate) async fn validate_account_with_reuse(
+    pub(crate) async fn validate_account_with_phase(
         &self,
         input: &Credentials,
         retry_reused_pair: bool,
-    ) -> Result<(Credentials, String), QobuzError> {
+        on_phase: impl FnMut(AuthPhase) + Send,
+    ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
         if input.transport == TokenTransport::HeaderOnly {
-            return self.validate_with_candidates(input, None).await;
+            return self.validate_with_candidates_with_phase(input, None, on_phase).await;
         }
         validation_deadline(validate_token(
             input.clone(),
             retry_reused_pair,
+            on_phase,
             || self.discover_app_credentials(),
             |credentials| async move { self.account_identity(&credentials).await },
         ))
         .await
     }
+
     #[cfg(target_os = "macos")]
     pub(crate) async fn validate_account(
         &self,
@@ -157,45 +181,74 @@ impl QobuzClient {
         retry_reused_pair: bool,
         remembered_pair: Option<&AppPair>,
     ) -> Result<(Credentials, String), QobuzError> {
+        let (credentials, id, _) = self
+            .validate_account_with_phase(input, retry_reused_pair, remembered_pair, |_| {})
+            .await?;
+        Ok((credentials, id))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn validate_account_with_phase(
+        &self,
+        input: &Credentials,
+        retry_reused_pair: bool,
+        remembered_pair: Option<&AppPair>,
+        on_phase: impl FnMut(AuthPhase) + Send,
+    ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
         if input.transport == TokenTransport::HeaderOnly {
-            return self.validate_with_candidates(input, None).await;
+            return self.validate_with_candidates_with_phase(input, None, on_phase).await;
         }
         validation_deadline(validate_token(
             input.clone(),
             retry_reused_pair,
             remembered_pair,
+            on_phase,
             || self.discover_app_credentials(),
             |credentials| async move { self.account_identity(&credentials).await },
         ))
         .await
     }
 
+    #[cfg(all(target_os = "macos", test))]
     pub(super) async fn validate_with_candidates(
         &self,
         input: &Credentials,
         discovered: Option<Candidates>,
     ) -> Result<(Credentials, String), QobuzError> {
-        validation_deadline(self.validate_hosted(input, discovered)).await
+        let (credentials, id, _) = self
+            .validate_with_candidates_with_phase(input, discovered, |_| {})
+            .await?;
+        Ok((credentials, id))
     }
 
-    async fn account_identity(&self, credentials: &Credentials) -> Result<String, QobuzError> {
+    pub(super) async fn validate_with_candidates_with_phase(
+        &self,
+        input: &Credentials,
+        discovered: Option<Candidates>,
+        on_phase: impl FnMut(AuthPhase) + Send,
+    ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
+        validation_deadline(self.validate_hosted(input, discovered, on_phase)).await
+    }
+
+    async fn account_identity(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<(String, SessionSummary), QobuzError> {
         let body = self
-            .request_with_budget(
-                "user/get",
-                Vec::new,
-                credentials,
-                &RetryBudget::validation(),
-            )
+            .request_with_budget("user/get", Vec::new, credentials, &RetryBudget::validation())
             .await
             .map_err(|failure| validation_error(failure.error))?;
-        verified_account_id(&body)
+        let id = verified_account_id(&body)?;
+        let summary = parse_session_summary(&body, credentials.transport, credentials.access_mode);
+        Ok((id, summary))
     }
 
     async fn validate_hosted(
         &self,
         input: &Credentials,
         discovered: Option<Candidates>,
-    ) -> Result<(Credentials, String), QobuzError> {
+        mut on_phase: impl FnMut(AuthPhase) + Send,
+    ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
         let mut effective = normalized_credentials(input.clone())?;
         if effective.transport != TokenTransport::HeaderOnly {
             return Err(app_pair_rejected());
@@ -211,7 +264,9 @@ impl QobuzClient {
             return Err(app_pair_rejected());
         };
         zeroize_replace(&mut effective.app_id, &candidates.app_id);
-        let account_id = self.account_identity(&effective).await?;
+        on_phase(AuthPhase::VerifyingIdentity);
+        let (account_id, mut summary) = self.account_identity(&effective).await?;
+        on_phase(AuthPhase::ProbingStream);
         let budget = RetryBudget::validation();
         let mut probes = SigningProbes::new();
         let mut inconclusive = false;
@@ -227,12 +282,7 @@ impl QobuzClient {
                 &mut probes,
                 |track_id: String, format_id| async move {
                     let offer = self
-                        .signed_stream_request_with_budget(
-                            &track_id,
-                            format_id,
-                            credentials,
-                            budget,
-                        )
+                        .signed_stream_request_with_budget(&track_id, format_id, credentials, budget)
                         .await;
                     verify_discovered_offer(offer, format_id)
                 },
@@ -242,7 +292,10 @@ impl QobuzClient {
             match outcome {
                 SigningProbe::Verified => {
                     effective.access_mode = AccessMode::Full;
-                    return Ok((effective, account_id));
+                    if summary.tier_label.is_none() {
+                        summary.tier_label = Some("Studio".to_owned());
+                    }
+                    return Ok((effective, account_id, summary));
                 }
                 SigningProbe::Preview => {
                     preview_secret.get_or_insert(secret);
@@ -254,7 +307,8 @@ impl QobuzClient {
         if let Some(secret) = preview_secret {
             zeroize_replace(&mut effective.app_secret, secret);
             effective.access_mode = AccessMode::Preview;
-            return Ok((effective, account_id));
+            summary.tier_label = Some("MP3 previews".to_owned());
+            return Ok((effective, account_id, summary));
         }
         if inconclusive {
             Err(signing_inconclusive())
@@ -327,14 +381,14 @@ fn normalized_credentials(mut credentials: Credentials) -> Result<Credentials, Q
 async fn validate_token<Discover, Verify>(
     input: Credentials,
     retry_reused_pair: bool,
-    #[cfg(target_os = "macos")]
-    remembered_pair: Option<&AppPair>,
+    #[cfg(target_os = "macos")] remembered_pair: Option<&AppPair>,
+    mut on_phase: impl FnMut(AuthPhase) + Send,
     discover: impl FnOnce() -> Discover,
     verify: impl Fn(Credentials) -> Verify,
-) -> Result<(Credentials, String), QobuzError>
+) -> Result<(Credentials, String, SessionSummary), QobuzError>
 where
     Discover: Future<Output = Result<Candidates, QobuzError>>,
-    Verify: Future<Output = Result<String, QobuzError>>,
+    Verify: Future<Output = Result<(String, SessionSummary), QobuzError>>,
 {
     let mut effective = normalized_credentials(input)?;
     // Repeating an App ID with another secret cannot change identity verification.
@@ -343,18 +397,15 @@ where
     match (effective.app_id.is_empty(), effective.app_secret.is_empty()) {
         (true, true) => (),
         (false, false) if valid_app_id(&effective.app_id) => {
+            on_phase(AuthPhase::VerifyingIdentity);
             match verify(effective.clone()).await {
-                Ok(id) => return Ok((effective, id)),
+                Ok((id, summary)) => return Ok((effective, id, summary)),
                 Err(error) if retry_reused_pair && app_id_may_be_rejected(&error) => (),
                 Err(error) => return Err(error),
             }
         }
         (false, false) => {
-            return Err(QobuzError::new(
-                "invalid_app_id",
-                "Enter a nine-digit Qobuz App ID.",
-                false,
-            ));
+            return Err(QobuzError::new("invalid_app_id", "Enter a nine-digit Qobuz App ID.", false));
         }
         _ => {
             return Err(QobuzError::new(
@@ -364,6 +415,7 @@ where
             ));
         }
     }
+    on_phase(AuthPhase::DiscoveringBundle);
     let mut candidates = discover().await?;
     #[cfg(target_os = "macos")]
     {
@@ -379,158 +431,26 @@ where
             .first_mut()
             .ok_or_else(discovery_unavailable)?,
     );
+    on_phase(AuthPhase::VerifyingIdentity);
     #[cfg(target_os = "macos")]
-    let id = match verify(effective.clone()).await {
+    let (id, summary) = match verify(effective.clone()).await {
         Err(error) if app_id_may_be_rejected(&error) => {
             let Some(pair) = remembered_pair.filter(|pair| pair.app_id != effective.app_id) else {
                 return Err(error);
             };
             pair.apply_to(&mut effective);
+            on_phase(AuthPhase::VerifyingIdentity);
             verify(effective.clone()).await?
         }
         result => result?,
     };
     #[cfg(not(target_os = "macos"))]
-    let id = verify(effective.clone()).await?;
-    Ok((effective, id))
+    let (id, summary) = verify(effective.clone()).await?;
+    Ok((effective, id, summary))
 }
 
 fn app_id_may_be_rejected(error: &QobuzError) -> bool {
     matches!(error.code, "invalid_app_id" | "account_rejected")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SigningProbe {
-    Verified,
-    Rejected,
-    Unavailable,
-    Preview,
-}
-
-struct SigningProbes {
-    remaining: usize,
-    alternatives: Option<Vec<String>>,
-}
-
-impl SigningProbes {
-    fn new() -> Self {
-        Self {
-            remaining: SIGNING_PROBE_LIMIT,
-            alternatives: None,
-        }
-    }
-}
-
-async fn probe_candidate<Offer, Tracks>(
-    probes: &mut SigningProbes,
-    probe: impl Fn(String, u32) -> Offer,
-    load_tracks: impl FnOnce() -> Tracks,
-) -> Result<SigningProbe, QobuzError>
-where
-    Offer: std::future::Future<Output = Result<SigningProbe, QobuzError>>,
-    Tracks: std::future::Future<Output = Result<Vec<String>, QobuzError>>,
-{
-    let probe_formats = async |track: &str, remaining: &mut usize, saw_preview: &mut bool| {
-        for format_id in [MP3_FORMAT, 6] {
-            let Some(next) = remaining.checked_sub(1) else {
-                break;
-            };
-            *remaining = next;
-            match probe(track.to_owned(), format_id).await? {
-                SigningProbe::Preview => *saw_preview = true,
-                SigningProbe::Rejected if *saw_preview => return Ok(SigningProbe::Preview),
-                SigningProbe::Unavailable => (),
-                outcome => return Ok(outcome),
-            }
-        }
-        Ok(SigningProbe::Unavailable)
-    };
-    let mut saw_preview = false;
-    let initial = probe_formats(PROBE_TRACK, &mut probes.remaining, &mut saw_preview).await?;
-    if initial != SigningProbe::Unavailable {
-        return Ok(initial);
-    }
-    if probes.alternatives.is_none() && probes.remaining > 0 {
-        probes.alternatives = Some(load_tracks().await?);
-    }
-    for track in probes.alternatives.as_deref().unwrap_or_default() {
-        let outcome = probe_formats(track, &mut probes.remaining, &mut saw_preview).await?;
-        if outcome != SigningProbe::Unavailable {
-            return Ok(outcome);
-        }
-    }
-    Ok(if saw_preview {
-        SigningProbe::Preview
-    } else {
-        SigningProbe::Unavailable
-    })
-}
-
-fn alternate_track_ids(body: &Value) -> Vec<String> {
-    let mut ids = Vec::new();
-    let tracks = body["tracks"]["items"].as_array().into_iter().flatten();
-    let preferred = |track: &&Value| track["streamable"].as_bool() == Some(true);
-    for track in tracks
-        .clone()
-        .filter(preferred)
-        .chain(tracks.filter(|track| !preferred(track)))
-    {
-        if let Some(id) = parse_positive_id(&track["id"]) {
-            if id != PROBE_TRACK && !ids.contains(&id) {
-                ids.push(id);
-                if ids.len() == 2 {
-                    break;
-                }
-            }
-        }
-    }
-    ids
-}
-
-fn verify_discovered_offer(
-    offer: Result<Value, ApiError>,
-    format_id: u32,
-) -> Result<SigningProbe, QobuzError> {
-    match offer {
-        Ok(body)
-            if body["sample"].as_bool() == Some(false)
-                && read_offer(&body, 1, 2).is_ok_and(|offer| offer.format_id == format_id) =>
-        {
-            Ok(SigningProbe::Verified)
-        }
-        Ok(body) if format_id == MP3_FORMAT && read_mp3_preview(&body).is_some() => {
-            Ok(SigningProbe::Preview)
-        }
-        Ok(_) => Ok(SigningProbe::Unavailable),
-        Err(failure) if failure.error.code == "invalid_app_pair" => Ok(SigningProbe::Rejected),
-        Err(failure) if validation_interrupted(failure.error.code) => {
-            Err(validation_error(failure.error))
-        }
-        Err(failure)
-            if matches!(
-                failure.error.code,
-                "resource_unavailable" | "quality_unavailable" | "invalid_response"
-            ) =>
-        {
-            Ok(SigningProbe::Unavailable)
-        }
-        Err(_) => Err(signing_inconclusive()),
-    }
-}
-
-fn validation_interrupted(code: &str) -> bool {
-    matches!(
-        code,
-        "rate_limit" | "api_timeout" | "network" | "invalid_token" | "missing_entitlement"
-    )
-}
-
-pub(super) fn signing_inconclusive() -> QobuzError {
-    QobuzError::new(
-        "signing_inconclusive",
-        "Your account was recognized, but Suonelo could not verify streaming access. Try signing in again shortly.",
-        true,
-    )
 }
 
 fn app_pair_rejected() -> QobuzError {
@@ -574,7 +494,9 @@ pub(super) fn validation_error(error: QobuzError) -> QobuzError {
 }
 
 pub(crate) fn valid_token(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_whitespace)
+    !value.is_empty()
+        && value.len() <= 4096
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 pub(crate) fn valid_app_id(value: &str) -> bool {
@@ -587,6 +509,74 @@ fn verified_account_id(account: &Value) -> Result<String, QobuzError> {
         .or_else(|| account.get("id"))
         .and_then(parse_positive_id)
         .ok_or_else(|| QobuzError::invalid_response("Qobuz did not return a verified account ID."))
+}
+
+pub(crate) fn parse_session_summary(
+    account: &Value,
+    transport: TokenTransport,
+    access_mode: AccessMode,
+) -> SessionSummary {
+    let user = account.get("user").filter(|v| v.is_object()).unwrap_or(account);
+    let auth_method = Some(match transport {
+        TokenTransport::HeaderOnly => "email",
+        TokenTransport::Query => "token",
+    });
+    let masked_hint = ["email", "login", "display_name"]
+        .iter()
+        .filter_map(|field| user.get(*field).and_then(Value::as_str))
+        .find_map(mask_identity_hint);
+    let tier_label = parse_tier_label(user, access_mode);
+    SessionSummary { tier_label, masked_hint, auth_method }
+}
+
+fn mask_identity_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        let (local, domain) = (local.trim(), domain.trim());
+        if let Some(first) = local.chars().next()
+            && !domain.is_empty()
+        {
+            return Some(format!("{first}•••@{domain}"));
+        }
+        return None;
+    }
+    trimmed.chars().next().map(|first| format!("{first}•••"))
+}
+
+fn parse_tier_label(user: &Value, access_mode: AccessMode) -> Option<String> {
+    if access_mode == AccessMode::Preview {
+        return Some("MP3 previews".to_owned());
+    }
+    let labels = [
+        "/subscription/offer",
+        "/credential/label",
+        "/credential/parameters/short_label",
+        "/credential/parameters/label",
+    ]
+    .into_iter()
+    .filter_map(|ptr| user.pointer(ptr).and_then(Value::as_str))
+    .map(|text| text.trim().to_ascii_lowercase())
+    .collect::<Vec<_>>();
+    if labels.iter().any(|text| text.contains("sublime")) {
+        return Some("Sublime".to_owned());
+    }
+    if labels.iter().any(|text| text.contains("studio")) {
+        return Some("Studio".to_owned());
+    }
+    let hires = user.pointer("/credential/parameters/hires_streaming").and_then(Value::as_bool);
+    let lossless = user.pointer("/credential/parameters/lossless_streaming").and_then(Value::as_bool);
+    if hires == Some(true) || lossless == Some(true) {
+        return Some("Studio".to_owned());
+    }
+    if (hires == Some(false) && lossless == Some(false))
+        || labels.iter().any(|text| text.contains("mp3") || text.contains("preview") || text.contains("free"))
+    {
+        return Some("MP3 previews".to_owned());
+    }
+    (access_mode == AccessMode::Full).then(|| "Studio".to_owned())
 }
 
 

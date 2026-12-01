@@ -201,7 +201,7 @@ async fn selective_clear_discards_only_removed_owners_retained_stages() {
 }
 
 #[tokio::test]
-async fn repairs_unknown_checksum_and_preserves_pcm_and_disabled_tags() {
+async fn encodes_flac_always_and_preserves_pcm_and_disabled_tags() {
     let root = tempfile::tempdir().unwrap();
     let root_path = std::fs::canonicalize(root.path()).unwrap();
     let database = root_path.join("index.sqlite3");
@@ -288,13 +288,16 @@ async fn repairs_unknown_checksum_and_preserves_pcm_and_disabled_tags() {
         file: known_stage,
         tier: 2,
     };
-    assert!(
-        media
-            .repair_flac(&known_source, &root_path, &cancel)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let encoded_stage = media
+        .encode_flac(&known_source, &root_path, &cancel)
+        .await
+        .unwrap()
+        .expect("always-on FLAC encoding must run even when STREAMINFO MD5 is already known");
+    assert_eq!(read_flac(encoded_stage.path()).unwrap(), original_info);
+    super::super::codec::verify(encoded_stage.path(), &cancel)
+        .await
+        .unwrap();
+    media.store.discard(encoded_stage).await;
     media.store.discard(known_source.file).await;
 
     // Retain a valid STREAMINFO header but truncate the audio frame.
@@ -361,9 +364,13 @@ async fn repairs_unknown_checksum_and_preserves_pcm_and_disabled_tags() {
     assert_eq!(tag.get("ALBUM"), Some("Test album"));
     let receipt = audio_receipt(request, &output.quality, false, false, None).unwrap();
     let mut variant: serde_json::Value = serde_json::from_str(&receipt.variant).unwrap();
-    assert_eq!(variant["reencode_flac"], false);
-    // Reuse a receipt from a profile that previously enabled recompression.
-    variant["reencode_flac"] = json!(true);
+    assert_eq!(variant["reencode_flac"], true);
+    let mp3_receipt =
+        audio_receipt(request, &DeliveredQuality::requested(1), false, false, None).unwrap();
+    let mp3_variant: serde_json::Value = serde_json::from_str(&mp3_receipt.variant).unwrap();
+    assert_eq!(mp3_variant["reencode_flac"], false);
+    // Reuse a legacy v1.0.11 receipt recorded with `reencode_flac: false`.
+    variant["reencode_flac"] = json!(false);
     let connection = rusqlite::Connection::open(&database).unwrap();
     assert_eq!(
         connection
@@ -593,7 +600,7 @@ async fn repairs_unknown_checksum_and_preserves_pcm_and_disabled_tags() {
             .download_offered_audio(retry_request, offer(), key(), &budget, &cancel, &|_| {})
             .await
             .err()
-            .expect("the locked repair source should cause a retryable disk error");
+            .expect("the locked encode source should cause a retryable disk error");
         assert_eq!(error.code, "disk");
         assert!(error.retryable);
         assert_eq!(media.retained.lock().unwrap()[&key()].file.path(), source_path);

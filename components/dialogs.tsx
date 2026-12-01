@@ -1,13 +1,15 @@
-import { automaticSetupRetry, isLinux, isMac } from "@/lib/platform";
+import { isMac } from "@/lib/platform";
 import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import { Bookmark, Check, Clipboard, Eye, EyeOff, FileText, Plus, Upload, X } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  automaticSetupFailure, desktop, errorMessage, type Credentials, type Destination, type SubmissionReport,
+  desktop, errorMessage, type Destination, type SubmissionReport,
 } from "@/lib/desktop";
+import { AccountConnectForm, type AccountConnectFormProps } from "./account-connect-form";
 import { Button, Field, ValidationButton } from "./ui/primitives";
 import { QualityPicker } from "./quality-picker";
 import { useLinkImport } from "@/lib/use-link-import";
+import { dialogExitMs, prepareDialogExit } from "@/lib/motion";
 
 export function Modal({ title, description, children, cancel, busy, dialogRef, className, motion, heading }: {
   title: string; description?: string; children: ReactNode; cancel: () => void; busy?: boolean;
@@ -32,7 +34,7 @@ export function Modal({ title, description, children, cancel, busy, dialogRef, c
   }, []);
 
   return (
-    <dialog ref={dialog} className={className} data-motion={motion} inert={motion === "exit"}
+    <dialog ref={dialog} className={className} data-motion={motion ?? "enter"} inert={motion === "exit"}
       aria-labelledby={`${id}-title`} aria-describedby={description ? `${id}-description` : undefined}
       onCancel={event => { event.preventDefault(); if (!busy) cancel(); }}>
       {heading ? heading(`${id}-title`) : <h2 id={`${id}-title`}>{title}</h2>}
@@ -71,14 +73,9 @@ export function AddLinks({ close, onSuccess, beforeQueue, initialQuality, allowF
       close();
       return;
     }
-    const element = dialog.current;
-    if (element) {
-      const frame = getComputedStyle(element);
-      element.style.setProperty("--add-exit-transform", frame.transform);
-      element.style.setProperty("--add-exit-opacity", frame.opacity);
-    }
+    prepareDialogExit(dialog.current);
     setLeaving(true);
-    exit.current = setTimeout(close, 210);
+    exit.current = setTimeout(close, dialogExitMs);
   }
 
   useEffect(() => {
@@ -200,9 +197,11 @@ export function AddLinks({ close, onSuccess, beforeQueue, initialQuality, allowF
   );
 }
 
-export function Confirmation({ title, description, label, confirm, close, validateAccount = false }: {
+export function Confirmation({
+  title, description, label, confirm, close, validateAccount = false, cancelLabel = "Cancel", destructive = false,
+}: {
   title: string; description: string; label: string; confirm: () => Promise<void>; close: () => Promise<void> | void;
-  validateAccount?: boolean;
+  validateAccount?: boolean; cancelLabel?: string; destructive?: boolean;
 }) {
   const [busy, setBusy] = useState<"confirm" | "cancel" | null>(null);
   const [error, setError] = useState("");
@@ -218,29 +217,43 @@ export function Confirmation({ title, description, label, confirm, close, valida
     <Modal title={title} description={description} cancel={() => void act(close, "cancel")} busy={!!busy}>
       {error && <p className="notice error" role="alert">{error}</p>}
       <div className="actions">
-        <Button data-initial-focus disabled={!!busy} onClick={() => act(close, "cancel")}>Cancel</Button>
+        <Button data-initial-focus disabled={!!busy} onClick={() => act(close, "cancel")}>{cancelLabel}</Button>
         {validateAccount
           ? <ValidationButton className="primary" label={label} validating={busy === "confirm"} disabled={!!busy} onClick={() => act(confirm, "confirm")} />
-          : <Button className="primary" disabled={!!busy} onClick={() => act(confirm, "confirm")}>{label}</Button>}
+          : <Button className={destructive ? "danger" : "primary"} disabled={!!busy} onClick={() => act(confirm, "confirm")}>{label}</Button>}
       </div>
     </Modal>
   );
 }
 
-export function SecretField({ label, value, change, disabled, initialFocus, placeholder }: {
-  label: string; value: string; change: (value: string) => void; disabled: boolean; initialFocus?: boolean; placeholder?: string;
+export function SecretField({ label, value, change, disabled, initialFocus, placeholder, paste }: {
+  label: string; value: string; change: (value: string) => void; disabled: boolean;
+  initialFocus?: boolean; placeholder?: string; paste?: boolean | ((text: string) => void);
 }) {
   const id = useId();
   const [visible, setVisible] = useState(false);
   const Icon = visible ? EyeOff : Eye;
+  const applyPaste = typeof paste === "function" ? paste : change;
   return (
-    <div className="field setup-password">
+    <div className={`field setup-password${paste ? " preview-paste-field" : ""}`}>
       <label htmlFor={id}>{label}</label>
       <input id={id} data-initial-focus={initialFocus} type={visible ? "text" : "password"}
         autoComplete="off" spellCheck={false} disabled={disabled} value={value} placeholder={placeholder}
-        onChange={event => change(event.target.value)} />
+        onChange={event => change(event.target.value)}
+        onPaste={event => {
+          if (!paste) return;
+          event.preventDefault();
+          applyPaste(event.clipboardData.getData("text"));
+        }} />
+      {paste && (
+        <Button className="ghost setup-password-eye preview-paste-icon" disabled={disabled}
+          aria-label={`Paste ${label} from clipboard`} title="Paste from clipboard"
+          onClick={() => void readText().then(applyPaste).catch(() => document.getElementById(id)?.focus())}>
+          <Clipboard className="icon" aria-hidden />
+        </Button>
+      )}
       <Button type="button" className="ghost setup-password-eye" disabled={disabled}
-        aria-label={`${visible ? "Hide" : "Show"} ${label === "App secret" ? "app secret" : label}`}
+        aria-label={`${visible ? "Hide" : "Show"} ${label}`}
         onClick={() => setVisible(current => !current)}>
         <Icon className="icon" aria-hidden />
       </Button>
@@ -248,63 +261,23 @@ export function SecretField({ label, value, change, disabled, initialFocus, plac
   );
 }
 
-export function AccountSetupDialog({ close, finish, signIn, cancel, reason, busy, validating, signingIn, message, errorCode, hasSavedToken, retryKeyring }: {
+export function AccountSetupDialog({ close, ...props }: Omit<AccountConnectFormProps, "initialFocus"> & {
   close: () => void;
-  finish: (input: Credentials) => void;
-  signIn: () => void;
-  cancel: () => void;
-  reason?: string | null;
-  busy: boolean;
-  validating: boolean;
-  signingIn: boolean;
-  message: string;
-  errorCode?: string | null;
-  hasSavedToken?: boolean;
-  retryKeyring?: () => void;
 }) {
-  const [token, setToken] = useState("");
-  const [appId, setAppId] = useState("");
-  const [secret, setSecret] = useState("");
-  const [manual, setManual] = useState(false);
-  const enteredId = manual ? appId.trim() : "";
-  const enteredSecret = manual ? secret.trim() : "";
-  const canRetry = automaticSetupFailure(errorCode) && (Boolean(token.trim()) || hasSavedToken);
-  const appPairComplete = Boolean(enteredId) === Boolean(enteredSecret);
-  const canSubmit = Boolean(token.trim()) && appPairComplete;
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!canSubmit || busy) return;
-    finish({ token: token.trim(), appId: enteredId, secret: enteredSecret });
-  }
-
   return (
-    <Modal title="Set up your Qobuz account"
-      description={`Use a Qobuz token or sign in with your email and password. ${isMac ? "macOS Keychain" : isLinux ? "Your Linux keyring" : "Windows"} protects your saved session.`}
-      cancel={close}>
-      <form onSubmit={submit}>
-        <SecretField label="Qobuz token" value={token} change={setToken} disabled={busy} initialFocus />
-        <Button className="ghost" aria-expanded={manual} disabled={busy} onClick={() => setManual(open => !open)}>
-          Enter app credentials manually
-        </Button>
-        {manual && <div className="app-credentials">
-          <Field label="App ID"><input autoComplete="off" disabled={busy} value={appId} onChange={event => setAppId(event.target.value)} /></Field>
-          <SecretField label="App secret" value={secret} change={setSecret} disabled={busy} />
-          {isMac && <p className="dim">suonelo saves a validated manual pair for future token sign-ins on this profile.</p>}
-        </div>}
-        {!appPairComplete && <p className="notice error" role={isMac ? "status" : undefined}>Enter both app fields or leave both empty.</p>}
-        {(message || reason) && <p className="notice" role="status">{message || reason}</p>}
-        <div className="actions">
-          <Button onClick={busy ? cancel : close}>{busy ? (signingIn ? "Cancel sign-in" : "Cancel validation") : "Set up later"}</Button>
-          {retryKeyring && <Button disabled={busy} onClick={retryKeyring}>Retry keyring access</Button>}
-          {canRetry && <Button disabled={busy} onClick={() => finish(automaticSetupRetry(token.trim()))}>Retry automatic setup</Button>}
-          <ValidationButton type="submit" className="primary" label="Validate" validating={validating && !signingIn} disabled={busy || !canSubmit} />
+    <Modal
+      className="setup-frame account-setup-dialog"
+      title="Connect to Qobuz"
+      description="Connect your Qobuz account to browse the catalog and add music to Downloads."
+      cancel={props.busy ? props.cancel : close}
+      heading={id => (
+        <div className="preview-dialog-head">
+          <h2 id={id}>Connect to Qobuz</h2>
+          {!props.busy && <Button className="ghost" onClick={close}>Skip</Button>}
         </div>
-        <div className="account-alternative">
-          <ValidationButton className="ghost" label="Sign in with email and password" validating={validating && signingIn}
-            disabled={busy} onClick={signIn} />
-        </div>
-      </form>
+      )}
+    >
+      <AccountConnectForm {...props} initialFocus />
     </Modal>
   );
 }

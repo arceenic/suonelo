@@ -1,3 +1,18 @@
+:root {
+  --motion-out: cubic-bezier(.23, 1, .32, 1);
+  --motion-soft: cubic-bezier(.215, .61, .355, 1);
+  --motion-away: cubic-bezier(.33, .17, .67, .5);
+  --motion-control: 140ms;
+  --motion-panel: 195ms;
+  --motion-dialog: 240ms;
+  --motion-exit: 160ms;
+  --motion-panel-travel: 4px;
+  --motion-dialog-travel: 8px;
+  --motion-dialog-start: .985;
+  --motion-menu-start: .97;
+  --motion-press-scale: .97;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -54,6 +69,26 @@ button:hover {
 button:disabled {
   opacity: .45;
   cursor: default;
+}
+
+#app :is(button, .switch-track) {
+  transition: background-color var(--motion-control) ease, border-color var(--motion-control) ease, color var(--motion-control) ease, scale var(--motion-control) var(--motion-out);
+}
+
+#app button:active:not(:disabled) {
+  scale: var(--motion-press-scale);
+}
+
+#app .search-result-main:active:not(:disabled) {
+  scale: max(.985, var(--motion-press-scale));
+}
+
+#app .settings .dropdown-trigger {
+  transition: background-color var(--motion-control) ease, border-color var(--motion-control) ease, color var(--motion-control) ease;
+}
+
+#app .settings .dropdown-trigger:active:not(:disabled) {
+  scale: none;
 }
 
 button:focus-visible,
@@ -270,7 +305,7 @@ button[data-action=add] kbd {
 }
 
 .choice-highlight[data-ready=true] {
-  transition: transform 240ms cubic-bezier(.2, .8, .2, 1), width 240ms ease, height 240ms ease;
+  transition: transform var(--motion-panel) var(--motion-out), width var(--motion-panel) var(--motion-soft), height var(--motion-panel) var(--motion-soft);
 }
 
 .dropdown-trigger {
@@ -355,11 +390,11 @@ button[data-action=add] kbd {
 
 :is(.dropdown-popup, .search-filter-menu, .connections-popup) {
   transform-origin: var(--transform-origin);
-  transition: transform 220ms cubic-bezier(.2, .78, .23, 1), opacity 220ms ease;
+  transition: transform var(--motion-panel) var(--motion-soft), opacity var(--motion-control) var(--motion-out);
 }
 
 :is(.dropdown-popup, .search-filter-menu, .connections-popup):is([data-starting-style], [data-ending-style]) {
-  transform: scale(.9);
+  transform: scale(var(--motion-menu-start));
   opacity: 0;
 }
 
@@ -389,8 +424,41 @@ button.validation-button {
 .validation-spinner { animation: validation-spin 1s linear infinite; }
 @keyframes validation-spin { to { transform: rotate(360deg); } }
 
+#app [data-motion-surface], #app .toast:not(:empty) {
+  animation: suonelo-surface var(--motion-panel) var(--motion-out);
+}
+@keyframes suonelo-surface {
+  from { opacity: .48; translate: 0 var(--motion-panel-travel); }
+  to { opacity: 1; translate: none; }
+}
+
+#app dialog[data-motion=enter] { animation: suonelo-dialog-in var(--motion-dialog) var(--motion-out); }
+#app dialog[data-motion=exit] { animation: suonelo-dialog-out var(--motion-exit) var(--motion-away) both; pointer-events: none; }
+#app dialog[data-motion=enter]::backdrop { animation: catalog-shade var(--motion-panel) var(--motion-soft); }
+#app dialog[data-motion=exit]::backdrop { animation: suonelo-shade-out var(--motion-exit) var(--motion-away) both; }
+@keyframes catalog-shade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes suonelo-shade-out { from { opacity: var(--dialog-exit-shade, 1); } to { opacity: 0; } }
+@keyframes suonelo-dialog-in {
+  from { opacity: .36; transform: translateY(var(--motion-dialog-travel)) scale(var(--motion-dialog-start)); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes suonelo-dialog-out {
+  from { opacity: var(--dialog-exit-opacity, 1); transform: var(--dialog-exit-transform, none); }
+  to { opacity: 0; transform: translateY(var(--motion-dialog-travel)) scale(var(--motion-dialog-start)); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .choice-highlight[data-ready=true] { transition: none; }
+  :root {
+    --motion-panel-travel: 0px;
+    --motion-dialog-travel: 0px;
+    --motion-dialog-start: 1;
+    --motion-menu-start: 1;
+    --motion-press-scale: 1;
+    --motion-panel: 100ms;
+    --motion-dialog: 110ms;
+  }
+  .choice-highlight[data-ready=true],
+  #app .switch-track { transition: none; }
   .validation-spinner { animation: none; }
   :is(.dropdown-popup, .search-filter-menu, .connections-popup) { transition: opacity 120ms ease; }
   :is(.dropdown-popup, .search-filter-menu, .connections-popup):is([data-starting-style], [data-ending-style]) { transform: none; }
