@@ -124,7 +124,16 @@ jobs:
             exit 1
           fi
           hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$dmg"
-          trap 'hdiutil detach -quiet "$mount"' EXIT
+          detach_mount() {
+            for _ in 1 2 3 4 5; do
+              if hdiutil detach -quiet "$mount" 2>/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            hdiutil detach -quiet -force "$mount" 2>/dev/null || true
+          }
+          trap detach_mount EXIT
 
           mounted_app="$mount/suonelo.app"
           codesign --verify --deep --strict "$mounted_app"
