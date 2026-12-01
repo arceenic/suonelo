@@ -74,13 +74,32 @@ pub(super) fn locate_frame_for_sample(
     let (mut lo, mut hi) = (meta.audio_start, meta.file_len);
     let idx = meta.seektable.partition_point(|&(s, _)| s <= target);
     if idx > 0 {
-        best = (meta.audio_start + meta.seektable[idx - 1].1, meta.seektable[idx - 1].0);
-        lo = best.0;
+        let (st_sample, st_off) = meta.seektable[idx - 1];
+        let cand_pos = meta.audio_start.saturating_add(st_off);
+        if cand_pos < meta.file_len
+            && let Some((verified_pos, verified_sample)) = verify_exact_frame(file, meta, cand_pos)?
+            && verified_sample <= target
+        {
+            best = (verified_pos, verified_sample);
+            lo = verified_pos;
+            if verified_sample == target {
+                return Ok(best);
+            }
+        } else if st_sample == 0 && st_off == 0 {
+            best = (meta.audio_start, 0);
+        }
     }
-    if let Some(&(_, off)) = meta.seektable.get(idx) {
-        hi = hi.min(meta.audio_start + off);
+    if let Some(&(next_sample, next_off)) = meta.seektable.get(idx) {
+        let cand_hi = meta.audio_start.saturating_add(next_off);
+        if cand_hi > lo
+            && cand_hi < meta.file_len
+            && verify_exact_frame(file, meta, cand_hi)?
+                .is_some_and(|(_, s)| s >= next_sample && s > target)
+        {
+            hi = hi.min(cand_hi);
+        }
     }
-    while hi.saturating_sub(lo) > 32_768 {
+    while hi.saturating_sub(lo) > 16_384 {
         let mid = lo + (hi - lo) / 2;
         match probe_verified_frame(file, meta, mid, hi)? {
             Some((pos, s)) if s <= target => {
@@ -95,13 +114,33 @@ pub(super) fn locate_frame_for_sample(
     Ok(best)
 }
 
+fn verify_exact_frame(
+    file: &mut File,
+    meta: &FlacMetadata,
+    pos: u64,
+) -> Result<Option<(u64, u64)>, String> {
+    let win_len = meta.file_len.saturating_sub(pos).min(16) as usize;
+    if win_len < 7 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(pos)).map_err(|e| format!("FLAC seek error: {e}"))?;
+    let mut hdr = [0_u8; 16];
+    let mut read = 0_usize;
+    while read < win_len {
+        let n = file.read(&mut hdr[read..win_len]).map_err(|e| format!("FLAC read error: {e}"))?;
+        if n == 0 { break; }
+        read += n;
+    }
+    Ok(parse_frame_start(meta, &hdr[..read]).map(|s| (pos, s)))
+}
+
 fn probe_verified_frame(
     file: &mut File,
     meta: &FlacMetadata,
     from: u64,
     limit: u64,
 ) -> Result<Option<(u64, u64)>, String> {
-    let win_len = limit.saturating_sub(from).min(65_536) as usize;
+    let win_len = limit.saturating_sub(from).min(131_072) as usize;
     if win_len < 7 { return Ok(None); }
     file.seek(SeekFrom::Start(from)).map_err(|e| format!("FLAC seek error: {e}"))?;
     let mut buf = vec![0_u8; win_len];
@@ -137,15 +176,46 @@ fn parse_frame_start(meta: &FlacMetadata, slice: &[u8]) -> Option<u64> {
     if bs_code == 0 || sr_code == 15 || ch_code > 10 || matches!(bps_code, 3 | 7) { return None; }
     let ch = if ch_code <= 7 { u16::from(ch_code) + 1 } else { 2 };
     if ch != meta.info.spec.channels { return None; }
+    let frame_bps = match bps_code {
+        0 => meta.info.bits_per_sample,
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        _ => return None,
+    };
+    if frame_bps != meta.info.bits_per_sample { return None; }
     let (num, nbytes) = read_utf8_varint(&slice[4..])?;
-    let idx = 4 + nbytes + match bs_code { 6 => 1, 7 => 2, _ => 0 } + match sr_code { 12 => 1, 13 | 14 => 2, _ => 0 };
+    let bs_extra = match bs_code { 6 => 1, 7 => 2, _ => 0 };
+    let sr_off = 4 + nbytes + bs_extra;
+    let sr_extra = match sr_code { 12 => 1, 13 | 14 => 2, _ => 0 };
+    let idx = sr_off + sr_extra;
     if idx >= slice.len() || crc8(&slice[..idx]) != slice[idx] { return None; }
-    let min_bs = u16::from_be_bytes([meta.streaminfo_bytes[0], meta.streaminfo_bytes[1]]);
+    let frame_sr = match sr_code {
+        0 => meta.info.spec.sample_rate,
+        1 => 88_200,
+        2 => 176_400,
+        3 => 192_000,
+        4 => 8_000,
+        5 => 16_000,
+        6 => 22_050,
+        7 => 24_000,
+        8 => 32_000,
+        9 => 44_100,
+        10 => 48_000,
+        11 => 96_000,
+        12 => u32::from(slice[sr_off]) * 1_000,
+        13 => u32::from(u16::from_be_bytes([slice[sr_off], slice[sr_off + 1]])),
+        14 => u32::from(u16::from_be_bytes([slice[sr_off], slice[sr_off + 1]])) * 10,
+        _ => return None,
+    };
+    if frame_sr != meta.info.spec.sample_rate { return None; }
     let max_bs = u16::from_be_bytes([meta.streaminfo_bytes[2], meta.streaminfo_bytes[3]]);
     if (slice[1] & 1) == 1 {
         Some(num)
-    } else if min_bs == max_bs && min_bs > 0 {
-        Some(num.saturating_mul(u64::from(min_bs)))
+    } else if max_bs > 0 {
+        Some(num.saturating_mul(u64::from(max_bs)))
     } else {
         None
     }

@@ -1,13 +1,15 @@
 use super::{
     Credentials, Params, QobuzClient, QobuzError, f64_value, nonempty,
     resources::{album_version, identity, thumbnail_source},
-    search::{Kind, Row, row, sanitize_query},
+    search::{Kind, Row, row_including_undisplayable, sanitize_query},
     u32_value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub const EXPLORE_PAGE_SIZE: usize = 24;
+const ALBUM_TRACK_LIMIT: usize = 200;
 const PLAYLIST_TRACK_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,12 +52,15 @@ pub struct ExploreItem {
     pub description: Option<String>,
     #[serde(skip)]
     pub artwork: Option<String>,
+    #[serde(skip)]
+    pub detail_artwork: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ExplorePage {
     pub items: Vec<ExploreItem>,
     pub total: Option<usize>,
+    pub raw_count: usize,
 }
 
 pub fn build_explore_params(
@@ -153,8 +158,8 @@ fn clean_text(value: &Value) -> Option<String> {
     nonempty(value).and_then(sanitize_query)
 }
 
-fn playlist_artwork(value: &Value) -> Option<String> {
-    for field in ["image_rectangle", "image_rectangle_mini", "images300", "images150", "images"] {
+fn playlist_artwork_fields(value: &Value, fields: &[&str]) -> Option<String> {
+    for &field in fields {
         if let Some(arr) = value[field].as_array() {
             if let Some(url) = arr.iter().filter_map(Value::as_str).find_map(validate_qobuz_artwork_url) {
                 return Some(url);
@@ -166,11 +171,37 @@ fn playlist_artwork(value: &Value) -> Option<String> {
     thumbnail_source(value).and_then(|s| validate_qobuz_artwork_url(&s))
 }
 
-fn parse_album_item(value: &Value) -> Option<ExploreItem> {
-    if value["displayable"].as_bool() == Some(false) { return None; }
+fn playlist_card_artwork(value: &Value) -> Option<String> {
+    playlist_artwork_fields(
+        value,
+        &["image_rectangle_mini", "images300", "images150", "image_rectangle", "images"],
+    )
+}
+
+fn playlist_hires_artwork(value: &Value) -> Option<String> {
+    playlist_artwork_fields(
+        value,
+        &["image_rectangle", "image_rectangle_mini", "images300", "images", "images150"],
+    )
+}
+
+fn album_hires_artwork(value: &Value) -> Option<String> {
+    let image = value.get("image").or_else(|| value.get("picture"))?;
+    ["large", "medium", "small", "thumbnail"]
+        .into_iter()
+        .filter_map(|key| image.get(key))
+        .chain(std::iter::once(image))
+        .filter_map(Value::as_str)
+        .find_map(validate_qobuz_artwork_url)
+}
+
+fn parse_album_item_inner(value: &Value, allow_undisplayable: bool) -> Option<ExploreItem> {
+    if !allow_undisplayable && value["displayable"].as_bool() == Some(false) { return None; }
     let award = value["awards"].as_array().and_then(|awards| {
         awards.iter().find_map(|e| clean_text(&e["name"]).or_else(|| clean_text(&e["award"]["name"])).or_else(|| clean_text(e)))
     });
+    let artwork = thumbnail_source(value).and_then(|s| validate_qobuz_artwork_url(&s));
+    let detail_artwork = album_hires_artwork(value).or_else(|| artwork.clone());
     Some(ExploreItem {
         id: identity(&value["id"])?, kind: ExploreItemKind::Album, title: clean_text(&value["title"])?,
         byline: clean_text(&value["artist"]["name"]), date: clean_text(&value["release_date_original"]),
@@ -180,12 +211,19 @@ fn parse_album_item(value: &Value) -> Option<ExploreItem> {
         sample_rate: f64_value(&value["maximum_sampling_rate"]), hires: value["hires"].as_bool(),
         explicit: value["parental_warning"].as_bool(), streamable: value["streamable"].as_bool(),
         description: nonempty(&value["description"]).and_then(strip_html),
-        artwork: thumbnail_source(value).and_then(|s| validate_qobuz_artwork_url(&s)),
+        artwork,
+        detail_artwork,
     })
+}
+
+fn parse_album_item(value: &Value) -> Option<ExploreItem> {
+    parse_album_item_inner(value, false)
 }
 
 fn parse_playlist_item(value: &Value) -> Option<ExploreItem> {
     let first_genre = value["genres"].as_array().and_then(|g| g.first());
+    let artwork = playlist_card_artwork(value);
+    let detail_artwork = playlist_hires_artwork(value).or_else(|| artwork.clone());
     Some(ExploreItem {
         id: identity(&value["id"])?, kind: ExploreItemKind::Playlist,
         title: clean_text(&value["name"]).or_else(|| clean_text(&value["title"]))?,
@@ -194,7 +232,9 @@ fn parse_playlist_item(value: &Value) -> Option<ExploreItem> {
         genre: clean_text(&value["genre"]["name"]).or_else(|| first_genre.and_then(|g| clean_text(&g["name"]))),
         track_count: u32_value(&value["tracks_count"]), duration: u32_value(&value["duration"]),
         bit_depth: None, sample_rate: None, hires: None, explicit: None, streamable: None,
-        description: nonempty(&value["description"]).and_then(strip_html), artwork: playlist_artwork(value),
+        description: nonempty(&value["description"]).and_then(strip_html),
+        artwork,
+        detail_artwork,
     })
 }
 
@@ -204,26 +244,53 @@ fn parse_featured_page(response: &Value, category: ExploreCategory) -> Result<Ex
     let items_json = container["items"]
         .as_array()
         .ok_or_else(|| QobuzError::invalid_response("Qobuz omitted featured catalog items."))?;
+    let raw_count = items_json.len();
     let total = container["total"].as_u64().and_then(|n| usize::try_from(n).ok());
     let items = items_json
         .iter()
         .filter_map(|e| if category == ExploreCategory::Playlists { parse_playlist_item(e) } else { parse_album_item(e) })
         .collect();
-    Ok(ExplorePage { items, total })
+    Ok(ExplorePage { items, total, raw_count })
 }
 
-pub(crate) fn parse_playlist_detail(response: &Value) -> Result<(ExploreItem, Vec<Row>, Option<usize>), QobuzError> {
+pub(crate) fn parse_playlist_detail(
+    response: &Value,
+) -> Result<(ExploreItem, Vec<Row>, Option<usize>, usize), QobuzError> {
     let item = parse_playlist_item(response)
         .ok_or_else(|| QobuzError::invalid_response("Qobuz did not return the requested playlist."))?;
     let total = response["tracks"]["total"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .or_else(|| item.track_count.map(|c| c as usize));
-    let tracks = response["tracks"]["items"]
-        .as_array()
-        .map(|items| items.iter().filter_map(|e| row(Kind::Track, e, None)).collect())
+    let items_json = response["tracks"]["items"].as_array();
+    let raw_count = items_json.map_or(0, Vec::len);
+    let tracks = items_json
+        .map(|items| items.iter().filter_map(|e| row_including_undisplayable(Kind::Track, e, None)).collect())
         .unwrap_or_default();
-    Ok((item, tracks, total))
+    Ok((item, tracks, total, raw_count))
+}
+
+pub(crate) fn parse_album_detail(
+    response: &Value,
+) -> Result<(ExploreItem, Vec<Row>, Option<usize>, usize), QobuzError> {
+    let item = parse_album_item_inner(response, true)
+        .ok_or_else(|| QobuzError::invalid_response("Qobuz did not return the requested release."))?;
+    let parent = row_including_undisplayable(Kind::Album, response, None).map(Arc::new);
+    let total = response["tracks"]["total"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .or_else(|| item.track_count.map(|c| c as usize));
+    let items_json = response["tracks"]["items"].as_array();
+    let raw_count = items_json.map_or(0, Vec::len);
+    let tracks = items_json
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|e| row_including_undisplayable(Kind::Track, e, parent.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((item, tracks, total, raw_count))
 }
 
 impl QobuzClient {
@@ -267,7 +334,7 @@ impl QobuzClient {
         playlist_id: &str,
         offset: usize,
         account: &Credentials,
-    ) -> Result<(ExploreItem, Vec<Row>, Option<usize>), QobuzError> {
+    ) -> Result<(ExploreItem, Vec<Row>, Option<usize>, usize), QobuzError> {
         let params = vec![
             ("playlist_id", playlist_id.to_owned()),
             ("extra", "tracks".to_owned()),
@@ -275,6 +342,20 @@ impl QobuzClient {
             ("offset", offset.to_string()),
         ];
         parse_playlist_detail(&self.metadata("playlist/get", params, account).await?)
+    }
+
+    pub async fn fetch_album_detail(
+        &self,
+        album_id: &str,
+        offset: usize,
+        account: &Credentials,
+    ) -> Result<(ExploreItem, Vec<Row>, Option<usize>, usize), QobuzError> {
+        let params = vec![
+            ("album_id", album_id.to_owned()),
+            ("limit", ALBUM_TRACK_LIMIT.to_string()),
+            ("offset", offset.to_string()),
+        ];
+        parse_album_detail(&self.metadata("album/get", params, account).await?)
     }
 }
 
@@ -337,7 +418,8 @@ mod tests {
                         "id": 98765, "name": "Late Night Jazz", "owner": {"name": "Qobuz Editorial"},
                         "genres": [{"id": 80, "name": "Jazz"}], "tracks_count": 30, "duration": 7200,
                         "description": "<div>Smooth <i>evening</i> picks &amp; ballads.</div>",
-                        "image_rectangle": ["https://static.qobuz.com/img/rect.jpg?token=leak"]
+                        "image_rectangle": ["https://static.qobuz.com/img/rect-hires.jpg?token=leak"],
+                        "image_rectangle_mini": ["https://static.qobuz.com/img/rect-mini.jpg?token=leak"]
                     },
                     {
                         "id": 98766, "name": "Evil Art",
@@ -351,10 +433,31 @@ mod tests {
         assert_eq!(pl_page.items[0].kind, ExploreItemKind::Playlist);
         assert_eq!(pl_page.items[0].genre.as_deref(), Some("Jazz"));
         assert_eq!(pl_page.items[0].description.as_deref(), Some("Smooth evening picks & ballads."));
-        assert_eq!(pl_page.items[0].artwork.as_deref(), Some("https://static.qobuz.com/img/rect.jpg"));
+        assert_eq!(pl_page.items[0].artwork.as_deref(), Some("https://static.qobuz.com/img/rect-mini.jpg"));
+        assert_eq!(pl_page.items[0].detail_artwork.as_deref(), Some("https://static.qobuz.com/img/rect-hires.jpg"));
         assert!(pl_page.items[1].artwork.is_none());
         assert!(validate_qobuz_artwork_url("https://user:pass@static.qobuz.com/a.jpg").is_none());
         assert!(validate_qobuz_artwork_url("https://notqobuz.com/a.jpg").is_none());
         assert!(validate_qobuz_artwork_url("http://static.qobuz.com/a.jpg").is_none());
+
+        let compilation_resp = json!({
+            "id": "nowxmas01", "title": "NOW That's What I Call Christmas",
+            "artist": {"id": 145383, "name": "Various Artists"},
+            "tracks_count": 2, "displayable": true, "streamable": true,
+            "tracks": {
+                "total": 2,
+                "items": [
+                    {"id": 1001, "title": "Last Christmas", "track_number": 1, "displayable": false, "streamable": true},
+                    {"id": 1002, "title": "White Christmas", "track_number": 2, "displayable": false, "streamable": false}
+                ]
+            }
+        });
+        let (comp_item, comp_tracks, comp_total, comp_raw) = parse_album_detail(&compilation_resp).unwrap();
+        assert_eq!(comp_item.title, "NOW That's What I Call Christmas");
+        assert_eq!(comp_total, Some(2));
+        assert_eq!(comp_raw, 2);
+        assert_eq!(comp_tracks.len(), 2);
+        assert_eq!(comp_tracks[0].title, "Last Christmas");
+        assert_eq!(comp_tracks[1].streamable, Some(false));
     }
 }

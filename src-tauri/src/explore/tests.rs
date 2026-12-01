@@ -1,5 +1,5 @@
 use super::*;
-use crate::{app::Destination, qobuz::search::row};
+use crate::{app::Destination, qobuz::search::{Kind, row}};
 use serde_json::json;
 
 fn sample_album(id: &str, title: &str) -> ExploreItem {
@@ -22,6 +22,7 @@ fn sample_album(id: &str, title: &str) -> ExploreItem {
         streamable: Some(true),
         description: Some("Editorial pick".into()),
         artwork: Some("https://static.qobuz.com/images/cover.jpg".into()),
+        detail_artwork: Some("https://static.qobuz.com/images/cover-hires.jpg".into()),
     }
 }
 
@@ -39,7 +40,9 @@ fn session_caches_within_ttl_expires_and_clears_on_account_switch() {
         ExploreCategory::NewReleases,
         genres.clone(),
         vec![sample_album("001", "First Light")],
-        Some(1),
+        Some(2),
+        1,
+        true,
         now,
     );
     let hit = session
@@ -47,10 +50,32 @@ fn session_caches_within_ttl_expires_and_clears_on_account_switch() {
         .unwrap();
     assert!(hit.cached);
     assert_eq!(hit.items.len(), 1);
+    assert_eq!(hit.next_offset, 1);
+    assert!(hit.has_more);
     assert_eq!(
-        session.artwork_url(ExploreItemKind::Album, "001").as_deref(),
+        session.artwork_url(ExploreItemKind::Album, "001", false).as_deref(),
         Some("https://static.qobuz.com/images/cover.jpg")
     );
+    assert_eq!(
+        session.artwork_url(ExploreItemKind::Album, "001", true).as_deref(),
+        Some("https://static.qobuz.com/images/cover-hires.jpg")
+    );
+
+    session.append_feed(
+        ExploreCategory::NewReleases,
+        genres.clone(),
+        &[sample_album("001", "First Light"), sample_album("003", "Second Light")],
+        Some(2),
+        2,
+        false,
+        now,
+    );
+    let appended = session
+        .cached_feed(ExploreCategory::NewReleases, &[80, 112], now + Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(appended.items.len(), 2);
+    assert_eq!(appended.next_offset, 2);
+    assert!(!appended.has_more);
 
     assert!(
         session
@@ -63,12 +88,14 @@ fn session_caches_within_ttl_expires_and_clears_on_account_switch() {
         vec![],
         vec![sample_album("002", "Awarded")],
         Some(1),
+        1,
+        false,
         now,
     );
     session.clear();
     assert!(stop.is_cancelled());
     assert!(session.cached_feed(ExploreCategory::Awards, &[], now).is_none());
-    assert!(session.artwork_url(ExploreItemKind::Album, "002").is_none());
+    assert!(session.artwork_url(ExploreItemKind::Album, "002", false).is_none());
 }
 
 #[tokio::test]

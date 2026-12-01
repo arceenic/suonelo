@@ -381,6 +381,7 @@ export interface ExploreFeedRequest {
   sequence: number;
   category: ExploreCategory;
   genres?: number[];
+  offset?: number;
   refresh?: boolean;
 }
 
@@ -389,6 +390,8 @@ export interface ExploreFeed {
   genres: number[];
   items: ExploreItem[];
   total: number | null;
+  nextOffset: number;
+  hasMore: boolean;
   cached: boolean;
 }
 

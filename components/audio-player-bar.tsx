@@ -47,7 +47,7 @@ interface AudioPlayerBarProps {
   snapshot: PlayerSnapshot; open: boolean; launchFocus: HTMLElement | null;
   devices: AudioDeviceDto[]; refreshDevices: () => void;
   onTogglePause: () => void; onSeek: (ms: number) => void; onNext: () => void; onPrevious: () => void;
-  onStop: () => void; onSetVolume: (vol: number) => void; onToggleMute: () => void;
+  onStop: () => void; onSetVolume: (vol: number, persist?: boolean) => void; onToggleMute: () => void;
   onSetOutput: (device: string | null, bitPerfect: boolean) => void; onBackToDownloads?: () => void;
 }
 

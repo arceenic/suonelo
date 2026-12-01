@@ -87,8 +87,8 @@ export const desktop = {
   // Explore catalog
   exploreFeed: (request: ExploreFeedRequest) => invoke<ExploreFeed>("explore_feed", { request }),
   exploreDetail: (request: ExploreDetailRequest) => invoke<ExploreDetail>("explore_detail", { request }),
-  exploreArtwork: (kind: ExploreItemKind, id: string) =>
-    invoke<string | null>("explore_artwork", { kind, id }),
+  exploreArtwork: (kind: ExploreItemKind, id: string, hires = false) =>
+    invoke<string | null>("explore_artwork", { kind, id, hires }),
   exploreSubmit: (request: ExploreSubmissionRequest) =>
     invoke<ExploreSubmissionReport>("explore_submit", { request }),
 
@@ -126,7 +126,10 @@ export const desktop = {
   playerNext: () => invoke<PlayerSnapshot>("player_next"),
   playerPrevious: () => invoke<PlayerSnapshot>("player_previous"),
   playerStop: () => invoke<PlayerSnapshot>("player_stop"),
-  playerSetVolume: (volume: number) => invoke<PlayerSnapshot>("player_set_volume", { volume }),
+  playerSetVolume: (volume: number, persist = true) =>
+    invoke<PlayerSnapshot>("player_set_volume", { volume, persist }),
+  playerTrackArtwork: (jobId: number, fileId: number) =>
+    invoke<string | null>("player_track_artwork", { jobId, fileId }),
   playerSetOutput: (device: string | null, bitPerfect: boolean) =>
     invoke<PlayerSnapshot>("player_set_output", { device, bitPerfect }),
   subscribePlayer: (receive: (event: PlayerEvent) => void) =>

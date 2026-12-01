@@ -7,22 +7,26 @@ const rowKey = ({ kind, id }: SearchId) => `${kind}:${id}`;
 
 export function Artwork({ row, generation }: { row: SearchRow; generation: number }) {
   const ref = useRef<HTMLSpanElement>(null);
-  const [image, setImage] = useState<string | null>(null);
+  const [image, setImage] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     let current = true;
+    setImage(undefined);
     const observer = new IntersectionObserver(entries => {
       if (!entries.some(entry => entry.isIntersecting)) return;
       observer.disconnect();
       void desktop.searchArtwork(generation, row.key).then(url => {
         if (current) setImage(url);
-      }).catch(() => undefined);
-    }, { rootMargin: "80px" });
+      }).catch(() => {
+        if (current) setImage(null);
+      });
+    }, { rootMargin: "160px" });
     if (ref.current) observer.observe(ref.current);
     return () => { current = false; observer.disconnect(); };
   }, [generation, row.key.kind, row.key.id]);
+  const loading = image === undefined;
   return (
-    <span className="search-art" ref={ref} aria-hidden>
-      {image ? <img src={image} alt="" /> : row.key.kind === "artist"
+    <span className="search-art" data-loading={loading || undefined} ref={ref} aria-hidden>
+      {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : loading ? null : row.key.kind === "artist"
         ? <span className="search-initials">{row.title.split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("")}</span>
         : <Disc3 />}
     </span>
@@ -102,7 +106,7 @@ export function CatalogDetailHeader({
 }: {
   row?: SearchRow; generation: number; label: string; back: () => void; backDisabled?: boolean;
   actions?: ReactNode; trailingActions?: ReactNode; artwork?: ReactNode;
-  supportingText?: string | null; titleRef?: RefObject<HTMLHeadingElement | null>;
+  supportingText?: ReactNode; titleRef?: RefObject<HTMLHeadingElement | null>;
 }) {
   return (
     <div className="search-detail" data-motion-surface>
@@ -118,7 +122,7 @@ export function CatalogDetailHeader({
             <span className="search-meta">{label}</span>
             <h3 ref={titleRef} tabIndex={titleRef ? -1 : undefined}>{row.title}</h3>
             {row.byline && <p>{row.byline}</p>}
-            {supportingText && <p>{supportingText}</p>}
+            {typeof supportingText === "string" ? <p>{supportingText}</p> : supportingText}
             <Quality row={row} />
           </div>
         </div>

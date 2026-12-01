@@ -1,9 +1,28 @@
 import { Disc3 } from "lucide-react";
-import { useEffect, useMemo, type RefObject } from "react";
+import { useEffect, useMemo, useState, type RefObject } from "react";
 import type { Destination, ExploreDetail, ExploreItem, ExploreItemKind, SearchRow } from "@/lib/desktop";
 import { CatalogDetailHeader, CatalogTableHeading, ResultRow } from "./catalog-shared";
 import { CoverArt } from "./explore";
 import { Button } from "./ui/primitives";
+
+function countWords(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+function ExploreDescription({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const collapsible = useMemo(() => countWords(text) > 40, [text]);
+  if (!collapsible) return <p>{text}</p>;
+  return (
+    <div className="explore-description">
+      <p className={expanded ? undefined : "explore-description-clamped"}>{text}</p>
+      <button type="button" className="explore-description-toggle" aria-expanded={expanded}
+        onClick={() => setExpanded(prev => !prev)}>
+        {expanded ? "Show less" : "Read more"}
+      </button>
+    </div>
+  );
+}
 
 function toCatalogRow(item: ExploreItem): SearchRow {
   return {
@@ -28,7 +47,7 @@ function toCatalogRow(item: ExploreItem): SearchRow {
 }
 
 export function ExploreTracks({
-  item, detail, loading, error, retry, back, titleRef, artworkUrl, loadArtwork, genreLabels,
+  item, detail, loading, error, retry, back, titleRef, cardArtworkUrl, hiresArtworkUrl, loadArtwork, genreLabels,
   previewEligible, previewOnly, submitting, selectedTracks, wholeItem,
   onToggleWhole, onToggleTrack, onToggleAllTracks, onSubmit,
 }: {
@@ -39,8 +58,9 @@ export function ExploreTracks({
   retry: () => void;
   back: () => void;
   titleRef: RefObject<HTMLHeadingElement | null>;
-  artworkUrl?: string | null;
-  loadArtwork: (kind: ExploreItemKind, id: string) => void;
+  cardArtworkUrl?: string | null;
+  hiresArtworkUrl?: string | null;
+  loadArtwork: (kind: ExploreItemKind, id: string, hires?: boolean) => void;
   genreLabels: Map<number, string>;
   previewEligible: boolean;
   previewOnly: boolean;
@@ -53,9 +73,10 @@ export function ExploreTracks({
   onSubmit: (destination: Destination) => void;
 }) {
   useEffect(() => {
-    if (artworkUrl === undefined) loadArtwork(item.kind, item.id);
-  }, [artworkUrl, item.id, item.kind, loadArtwork]);
+    if (hiresArtworkUrl === undefined) loadArtwork(item.kind, item.id, true);
+  }, [hiresArtworkUrl, item.id, item.kind, loadArtwork]);
 
+  const displayArtwork = hiresArtworkUrl ?? cardArtworkUrl;
   const label = item.kind === "playlist" ? "Playlist" : "Release";
   const tracks = detail?.tracks ?? [];
   const eligibleTrackIds = useMemo(
@@ -64,14 +85,15 @@ export function ExploreTracks({
   );
   const canSubmit = (wholeItem || selectedTracks.length > 0) && !submitting;
   const wholeDisabled = submitting || (item.kind === "album" && !previewEligible && item.streamable === false);
+  const artworkLoading = displayArtwork === undefined;
 
   const artwork = item.kind === "playlist" ? (
     <span className="search-art explore-detail-playlist-art">
-      <CoverArt item={item} artwork={artworkUrl} loadArtwork={loadArtwork} />
+      <CoverArt item={item} artwork={displayArtwork} loadArtwork={loadArtwork} hires />
     </span>
   ) : (
-    <span className="search-art" aria-hidden>
-      {artworkUrl ? <img src={artworkUrl} alt="" /> : <Disc3 />}
+    <span className="search-art" data-loading={artworkLoading || undefined} aria-hidden>
+      {displayArtwork ? <img src={displayArtwork} alt="" loading="lazy" decoding="async" /> : !artworkLoading ? <Disc3 /> : null}
     </span>
   );
 
@@ -84,7 +106,7 @@ export function ExploreTracks({
         titleRef={titleRef}
         back={back}
         backDisabled={submitting}
-        supportingText={item.description}
+        supportingText={item.description ? <ExploreDescription text={item.description} /> : null}
         artwork={artwork}
         actions={
           <Button aria-pressed={wholeItem} disabled={wholeDisabled} onClick={onToggleWhole}>

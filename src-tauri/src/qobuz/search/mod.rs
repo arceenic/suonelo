@@ -145,7 +145,24 @@ fn main_credit(value: &Value) -> bool {
 }
 
 pub fn row(kind: Kind, value: &Value, parent: Option<Arc<Row>>) -> Option<Row> {
-    if value["displayable"].as_bool() == Some(false) {
+    row_inner(kind, value, parent, false)
+}
+
+pub(crate) fn row_including_undisplayable(
+    kind: Kind,
+    value: &Value,
+    parent: Option<Arc<Row>>,
+) -> Option<Row> {
+    row_inner(kind, value, parent, true)
+}
+
+fn row_inner(
+    kind: Kind,
+    value: &Value,
+    parent: Option<Arc<Row>>,
+    allow_undisplayable: bool,
+) -> Option<Row> {
+    if !allow_undisplayable && parent.is_none() && value["displayable"].as_bool() == Some(false) {
         return None;
     }
     let key = Id {

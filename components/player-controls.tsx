@@ -40,12 +40,17 @@ function PlayerRange({ value, max, bouncy, onChange, onPointerDown, ...props }: 
 }
 
 export function PlayerVolume({ volume, setVolume, mute, locked }: {
-  volume: number; setVolume: (percent: number) => void; mute: () => void; locked: boolean;
+  volume: number; setVolume: (percent: number, persist?: boolean) => void; mute: () => void; locked: boolean;
 }) {
   const id = useId(), control = useRef<HTMLDivElement>(null), speaker = useRef<HTMLButtonElement>(null), hoverDismissed = useRef(false);
+  const draggingRef = useRef(false), latestPercent = useRef(volume);
   const [hovered, setHovered] = useState(false), [activated, setActivated] = useState(false), [dragging, setDragging] = useState(false);
   const open = !locked && (hovered || activated || dragging);
   const label = locked ? "Volume locked in bit-perfect mode" : !open ? "Volume" : volume ? "Mute" : "Unmute";
+
+  useEffect(() => {
+    if (!draggingRef.current) latestPercent.current = volume;
+  }, [volume]);
 
   useEffect(() => {
     if (!activated) return;
@@ -53,6 +58,13 @@ export function PlayerVolume({ volume, setVolume, mute, locked }: {
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [activated]);
+
+  function finishDrag() {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    setDragging(false);
+    setVolume(latestPercent.current, true);
+  }
 
   return (
     <div className="player-volume" ref={control} data-open={open || undefined} title={locked ? label : undefined}
@@ -71,13 +83,17 @@ export function PlayerVolume({ volume, setVolume, mute, locked }: {
       </Button>
       <div className="player-volume-track" id={id} inert={!open} aria-hidden={!open}>
         <PlayerRange max={100} step={1} value={volume} aria-label="Playback volume" aria-valuetext={`${volume}%`}
-          onChange={e => setVolume(e.currentTarget.valueAsNumber)}
-          onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); setDragging(true); }}
+          onChange={e => {
+            const pct = e.currentTarget.valueAsNumber;
+            latestPercent.current = pct;
+            setVolume(pct, !draggingRef.current);
+          }}
+          onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); draggingRef.current = true; setDragging(true); }}
           onPointerUp={e => {
             if (e.pointerType === "mouse") setHovered(Boolean(control.current?.contains(document.elementFromPoint(e.clientX, e.clientY))));
-            setDragging(false);
+            finishDrag();
           }}
-          onLostPointerCapture={() => setDragging(false)}
+          onLostPointerCapture={finishDrag}
           onKeyDown={e => { if (e.key !== "Escape" && e.key !== "Tab") setActivated(true); }} />
       </div>
     </div>
@@ -87,7 +103,7 @@ export function PlayerVolume({ volume, setVolume, mute, locked }: {
 interface PlayerToolsProps {
   host: HTMLElement | null; devices: AudioDeviceDto[]; refreshDevices: () => void;
   device: string | null; bitPerfectRequested: boolean; signalPath: SignalPathDto;
-  volume: number; setVolume: (vol: number) => void; toggleMute: () => void;
+  volume: number; setVolume: (vol: number, persist?: boolean) => void; toggleMute: () => void;
   setOutput: (device: string | null, bitPerfect: boolean) => void;
 }
 
@@ -129,7 +145,7 @@ export function PlayerTools({
           </Popover.Portal>
         )}
       </Popover.Root>
-      <PlayerVolume volume={Math.round(volume * 100)} setVolume={pct => setVolume(pct / 100)} mute={toggleMute} locked={bitPerfectActive} />
+      <PlayerVolume volume={Math.round(volume * 100)} setVolume={(pct, persist) => setVolume(pct / 100, persist)} mute={toggleMute} locked={bitPerfectActive} />
     </>
   );
 }
@@ -158,12 +174,42 @@ export function Transport({ playing, index, queueLength, onPrevious, onTogglePau
 
 export function Timeline({ durationMs, onSeek }: { durationMs: number; onSeek: (ms: number) => void }) {
   const positionMs = usePositionMs();
-  const max = Math.max(0, durationMs), clamped = max > 0 ? Math.min(max, Math.max(0, positionMs)) : 0;
+  const [draftMs, setDraftMs] = useState<number | null>(null);
+  const draggingRef = useRef(false);
+  const draftRef = useRef<number | null>(null);
+  const max = Math.max(0, durationMs);
+  const shown = draftMs ?? positionMs;
+  const clamped = max > 0 ? Math.min(max, Math.max(0, shown)) : 0;
+
+  function commitDrag() {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    const target = draftRef.current;
+    draftRef.current = null;
+    setDraftMs(null);
+    if (target !== null) onSeek(target);
+  }
+
   return (
     <div className="player-timeline">
       <time>{formatTimeMs(clamped)}</time>
       <PlayerRange max={max} value={clamped} step={100} aria-label="Playback position" bouncy
-        aria-valuetext={`${formatTimeMs(clamped)} of ${formatTimeMs(max)}`} onChange={e => onSeek(e.currentTarget.valueAsNumber)} />
+        aria-valuetext={`${formatTimeMs(clamped)} of ${formatTimeMs(max)}`}
+        onPointerDown={e => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          draggingRef.current = true;
+        }}
+        onChange={e => {
+          const next = e.currentTarget.valueAsNumber;
+          if (draggingRef.current) {
+            draftRef.current = next;
+            setDraftMs(next);
+          } else {
+            onSeek(next);
+          }
+        }}
+        onPointerUp={commitDrag}
+        onLostPointerCapture={commitDrag} />
       <time>{formatTimeMs(max)}</time>
     </div>
   );

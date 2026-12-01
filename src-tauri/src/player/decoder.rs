@@ -93,6 +93,8 @@ pub struct FlacTrack {
     discard_frames: usize,
     current_sample: u64,
     read_buf: Vec<u8>,
+    read_pos: usize,
+    read_len: usize,
     eof: bool,
 }
 
@@ -102,12 +104,15 @@ impl FlacTrack {
         let decoder = FlacStreamDecoder::frames_with_stream_info(meta.info);
         Ok(Self {
             file, meta, decoder, pending_f32: Vec::new(), pcm_i32: Vec::new(),
-            discard_frames: 0, current_sample: 0, read_buf: vec![0_u8; 32_768], eof: false,
+            discard_frames: 0, current_sample: 0, read_buf: vec![0_u8; 32_768],
+            read_pos: 0, read_len: 0, eof: false,
         })
     }
 
     fn seek_to_sample(&mut self, target: u64) -> Result<(), String> {
         let target = target.min(self.meta.info.total_samples.unwrap_or(u64::MAX));
+        self.read_pos = 0;
+        self.read_len = 0;
         if target == 0 {
             self.file.seek(SeekFrom::Start(self.meta.audio_start)).map_err(|e| format!("FLAC seek error: {e}"))?;
             self.decoder = FlacStreamDecoder::frames_with_stream_info(self.meta.info);
@@ -119,7 +124,7 @@ impl FlacTrack {
         let (pos, start_sample) = locate_frame_for_sample(&mut self.file, &self.meta, target)?;
         self.file.seek(SeekFrom::Start(pos)).map_err(|e| format!("FLAC seek error: {e}"))?;
         self.decoder = FlacStreamDecoder::frames_with_stream_info(post_seek_info(&self.meta.streaminfo_bytes));
-        self.discard_frames = (target - start_sample) as usize;
+        self.discard_frames = target.saturating_sub(start_sample) as usize;
         self.current_sample = target;
         self.eof = false;
         Ok(())
@@ -133,20 +138,31 @@ impl FlacTrack {
             let got = if self.eof {
                 self.decoder.finish(&mut self.pending_f32).map_err(|e| format!("FLAC decode finish failed: {e}"))?
             } else {
-                let n = self.decoder.pull(&mut self.pending_f32, max_frames).map_err(|e| format!("FLAC decode pull failed: {e}"))?;
-                if n > 0 { n } else {
-                    let read = self.file.read(&mut self.read_buf).map_err(|e| format!("FLAC file read failed: {e}"))?;
-                    if read == 0 {
+                let pull_want = if self.discard_frames > 0 { self.discard_frames.min(4096) } else { max_frames };
+                let n = self.decoder.pull(&mut self.pending_f32, pull_want).map_err(|e| format!("FLAC decode pull failed: {e}"))?;
+                if n > 0 {
+                    n
+                } else {
+                    if self.read_pos >= self.read_len {
+                        let read = self.file.read(&mut self.read_buf).map_err(|e| format!("FLAC file read failed: {e}"))?;
+                        self.read_pos = 0;
+                        self.read_len = read;
+                    }
+                    if self.read_len == 0 {
                         self.eof = true;
                         self.decoder.finish(&mut self.pending_f32).map_err(|e| format!("FLAC decode finish failed: {e}"))?
                     } else {
-                        let mut off = 0_usize;
-                        while off < read {
-                            let used = self.decoder.push(&self.read_buf[off..read]).map_err(|e| format!("FLAC decode error: {e}"))?;
-                            if used == 0 { break; }
-                            off += used;
+                        let used = self.decoder.push(&self.read_buf[self.read_pos..self.read_len]).map_err(|e| format!("FLAC decode error: {e}"))?;
+                        if used > 0 {
+                            self.read_pos += used;
+                            continue;
                         }
-                        continue;
+                        let drained = self.decoder.pull(&mut self.pending_f32, pull_want).map_err(|e| format!("FLAC decode pull failed: {e}"))?;
+                        if drained > 0 {
+                            drained
+                        } else {
+                            return Err("FLAC stream decoder stalled on buffered input.".into());
+                        }
                     }
                 }
             };

@@ -127,6 +127,7 @@ fn open_exclusive(dev: &str, req: &OutputRequest) -> Result<OpenedOutput, String
             return Ok(OpenedOutput {
                 sink: Box::new(AlsaSink { pcm, channels: req.channels, sample_rate: req.sample_rate, target: target_for_format(fmt), can_pause, paused: false, staging: Vec::new() }),
                 signal_path: signal_path(req, SignalPathMode::BitPerfect, None),
+                volume_control: None,
             });
         }
     }
@@ -157,6 +158,7 @@ fn open_shared(req: &OutputRequest, mode: SignalPathMode, reason: Option<String>
                     return Ok(OpenedOutput {
                         sink: Box::new(AlsaSink { pcm, channels: req.channels, sample_rate: req.sample_rate, target: target_for_format(fmt), can_pause, paused: false, staging: Vec::new() }),
                         signal_path: signal_path(req, mode, reason),
+                        volume_control: None,
                     });
                 }
                 Err(err) => last_err = err,

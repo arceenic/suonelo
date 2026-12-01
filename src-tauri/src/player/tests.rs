@@ -70,6 +70,7 @@ fn mock_opener(rig: Arc<MockRig>) -> SinkOpener {
         Ok(OpenedOutput {
             sink: Box::new(MockSink { rig: rig.clone(), has_lock: locked }),
             signal_path: signal_path(req, mode, reason),
+            volume_control: None,
         })
     })
 }
@@ -114,6 +115,78 @@ fn list_devices_and_bit_perfect_zero_dbfs_invariant() {
     write_pcm_bytes(&mut sh_full, frames, 0, 1, 2, PcmTarget::F32Le, &vol_full);
     write_pcm_bytes(&mut sh_low, frames, 0, 1, 2, PcmTarget::F32Le, &vol_low);
     assert_ne!(sh_full, sh_low, "shared float path must apply software volume");
+
+    // 16-bit PCM zero-padded into 24-bit packed container must shift left by 8 bits
+    let s16 = [0x1234_i32, -0x0100_i32];
+    let frames16 = AudioFrames::I32 { samples: &s16, bits_per_sample: 16 };
+    let mut packed24 = vec![0_u8; 6];
+    write_pcm_bytes(&mut packed24, frames16, 0, 1, 2, PcmTarget::S24PackedLe, &vol_low);
+    assert_eq!(&packed24[0..3], &[0x00, 0x34, 0x12]);
+    assert_eq!(&packed24[3..6], &[0x00, 0x00, 0xff]);
+}
+
+#[tokio::test]
+async fn live_volume_skips_disk_persist_and_track_artwork_reads_embedded_cover() {
+    use lofty::config::WriteOptions;
+    use lofty::file::AudioFile as _;
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::prelude::TaggedFileExt as _;
+    use lofty::tag::Tag;
+
+    let dir = tempfile::tempdir().unwrap();
+    let flac = dir.path().join("art.flac");
+    write_test_flac(&flac, 1);
+
+    // Embed a valid 1x1 PNG cover into the FLAC file
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let mut tagged = lofty::read_from_path(&flac).unwrap();
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(Tag::new(tagged.primary_tag_type()));
+    }
+    let tag = tagged.primary_tag_mut().unwrap();
+    tag.push_picture(Picture::unchecked(png_bytes.to_vec()).pic_type(PictureType::CoverFront).mime_type(MimeType::Png).build());
+    tagged.save_to_path(&flac, WriteOptions::default()).unwrap();
+
+    let app = App::initialize_root(dir.path().join("data")).unwrap();
+    let live_calls = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let live_calls_c = live_calls.clone();
+    let rig = Arc::new(MockRig::default());
+    let rig_c = rig.clone();
+    let opener: SinkOpener = Arc::new(move |req: &OutputRequest| {
+        let mut out = mock_opener(rig_c.clone())(req)?;
+        let sink_calls = live_calls_c.clone();
+        out.volume_control = Some(Arc::new(move |v| sink_calls.lock().unwrap().push(v)));
+        Ok(out)
+    });
+    let player = Player::with_opener(opener);
+    let entry = LocalTrackEntry {
+        job_id: 7, file_id: 9, path: flac.to_string_lossy().into_owned(),
+        title: "Art".into(), artist: "Artist".into(), album: "Album".into(),
+        thumbnail: None, duration_secs: 1, bit_depth: Some(24), sample_rate: Some(48_000.0), is_preview: false,
+    };
+    let _ = player.play_queue(vec![entry], 0).unwrap();
+
+    let initial_saved = app.state().settings.player_volume;
+    let snap = player.set_volume_with_persist(Some(&app), 0.22, false).unwrap();
+    assert!((snap.volume - 0.22).abs() < 1e-6);
+    assert!((app.state().settings.player_volume - initial_saved).abs() < 1e-6, "live drag must skip SQLite persist");
+    assert!(live_calls.lock().unwrap().iter().any(|&v| (v - 0.22).abs() < 1e-6));
+
+    let _ = player.set_volume_with_persist(Some(&app), 0.44, true).unwrap();
+    assert!((app.state().settings.player_volume - 0.44).abs() < 1e-6);
+
+    let embedded = player.track_artwork(&app, 7, 9).unwrap().expect("embedded PNG artwork");
+    assert!(embedded.starts_with("data:image/png;base64,"));
+
+    player.shutdown().await;
+    app.shutdown().await;
 }
 
 #[tokio::test]

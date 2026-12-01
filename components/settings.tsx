@@ -120,7 +120,7 @@ function ArtworkMetadata({ settings, patch, metadata }: { settings: Settings; pa
           }} />
         <fieldset className="artwork-options" aria-label="Artwork options" disabled={!settings.downloadCoverArt}>
           <SettingSwitch name="embedArt" label="Embed cover art" checked={settings.embedCoverArt}
-            description="Put the cover image inside each downloaded audio file."
+            description="Put the cover image inside each downloaded audio file. When artwork is too large for a FLAC file, suonelo fits a smaller copy inside it. The separate cover image keeps its selected size."
             change={embedCoverArt => patch({ embedCoverArt })} />
           <AnimatedSelect label="Artwork resolution" value={settings.artwork} items={artworkOptions}
             disabled={!settings.downloadCoverArt} change={artwork => patch({ artwork })} />
@@ -257,10 +257,7 @@ export function SettingsPage({
         {section === "Download" && <DownloadSettings settings={settings} patch={patch} pending={pending} apply={apply} modePending={modePending} />}
         {section === "Output" && <OutputSettings settings={settings} patch={patch} notify={notify} />}
         {section === "Artwork & Metadata" && (
-          <>
-            <ArtworkMetadata settings={settings} patch={patch} metadata={metadata} />
-            <p className="dim">When artwork is too large for a FLAC file, suonelo fits a smaller copy inside it. The separate cover image keeps its selected size.</p>
-          </>
+          <ArtworkMetadata settings={settings} patch={patch} metadata={metadata} />
         )}
         {section === "Account" && <AccountSettings account={account} {...accountActions} />}
         {section === "Appearance" && (

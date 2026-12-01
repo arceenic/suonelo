@@ -50,9 +50,23 @@ pub async fn player_stop(app: Managed<'_>) -> Result<PlayerSnapshot> {
 }
 
 #[tauri::command]
-pub async fn player_set_volume(app: Managed<'_>, volume: f32) -> Result<PlayerSnapshot> {
+pub async fn player_set_volume(
+    app: Managed<'_>,
+    volume: f32,
+    persist: Option<bool>,
+) -> Result<PlayerSnapshot> {
     let app = app.inner().clone();
-    blocking(move || app.player.set_volume(Some(&app), volume)).await
+    blocking(move || app.player.set_volume_with_persist(Some(&app), volume, persist.unwrap_or(true))).await
+}
+
+#[tauri::command]
+pub async fn player_track_artwork(
+    app: Managed<'_>,
+    job_id: u64,
+    file_id: u64,
+) -> Result<Option<String>> {
+    let app = app.inner().clone();
+    blocking(move || app.player.track_artwork(&app, job_id, file_id)).await
 }
 
 #[tauri::command]

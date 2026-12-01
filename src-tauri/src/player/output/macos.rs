@@ -236,7 +236,7 @@ fn open_unit(dev: Option<ca::AudioObjectID>, asbd: cat::AudioStreamBasicDescript
         unsafe { at::AudioUnitUninitialize(unit); at::AudioComponentInstanceDispose(unit); drop(Box::from_raw(ring)); }
         return Err("Failed to configure CoreAudio AudioUnit.".into());
     }
-    Ok(OpenedOutput { sink: Box::new(CoreAudioSink { unit, ring, _hog: hog, channels: req.channels, sample_rate: req.sample_rate, target, staging: Vec::new(), running: true }), signal_path: path })
+    Ok(OpenedOutput { sink: Box::new(CoreAudioSink { unit, ring, _hog: hog, channels: req.channels, sample_rate: req.sample_rate, target, staging: Vec::new(), running: true }), signal_path: path, volume_control: None })
 }
 
 pub fn open_output(req: &OutputRequest) -> Result<OpenedOutput, String> {

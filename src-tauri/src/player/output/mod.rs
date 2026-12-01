@@ -6,6 +6,7 @@ mod macos;
 mod windows;
 
 use crate::player::dto::{AudioDeviceDto, SignalPathDto, SignalPathMode};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const EXCLUSIVE_FALLBACK_REASON: &str =
@@ -75,8 +76,9 @@ pub fn write_pcm_bytes(
             let shift = 16_u8.saturating_sub(bits_per_sample);
             encode_chunks(dst, &samples[start..end], |s| ((s << shift) as i16).to_le_bytes());
         }
-        (AudioFrames::I32 { samples, .. }, PcmTarget::S24PackedLe) => {
-            encode_chunks(dst, &samples[start..end], |s| { let b = s.to_le_bytes(); [b[0], b[1], b[2]] });
+        (AudioFrames::I32 { samples, bits_per_sample }, PcmTarget::S24PackedLe) => {
+            let shift = 24_u8.saturating_sub(bits_per_sample);
+            encode_chunks(dst, &samples[start..end], |s| { let b = (s << shift).to_le_bytes(); [b[0], b[1], b[2]] });
         }
         (AudioFrames::I32 { samples, bits_per_sample }, PcmTarget::S24In32MsbLe) => {
             let shift = 32_u8.saturating_sub(bits_per_sample);
@@ -130,9 +132,12 @@ pub struct OutputRequest {
     pub is_preview: bool,
 }
 
+pub type VolumeControl = Arc<dyn Fn(f32) + Send + Sync>;
+
 pub struct OpenedOutput {
     pub sink: Box<dyn AudioSink>,
     pub signal_path: SignalPathDto,
+    pub volume_control: Option<VolumeControl>,
 }
 
 pub fn load_volume(volume_bits: &AtomicU32) -> f32 {

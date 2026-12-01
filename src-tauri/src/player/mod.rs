@@ -1,3 +1,4 @@
+mod artwork;
 mod decoder;
 pub mod dto;
 mod flac_seek;
@@ -12,9 +13,10 @@ use crate::error::{AppError, Result};
 use crate::platform::paths::is_reparse_or_symlink;
 use crate::queue::{FileKind, JobDto, Status};
 use crate::storage::SettingsPatch;
+use artwork::read_embedded_artwork;
 use decoder::probe_audio_summary;
 use dto::{AudioDeviceDto, LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot};
-use output::{OpenedOutput, OutputRequest, open_output};
+use output::{OpenedOutput, OutputRequest, VolumeControl, open_output};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -37,6 +39,7 @@ pub(super) struct Shared {
     pub opener: SinkOpener,
     pub snapshot: Mutex<PlayerSnapshot>,
     pub channels: Mutex<Vec<Channel<PlayerEvent>>>,
+    pub live_volume: Mutex<Option<VolumeControl>>,
     pub volume_bits: AtomicU32,
     pub position_ms: AtomicU64,
     pub cancel_write: AtomicBool,
@@ -66,6 +69,7 @@ impl Player {
                 opener,
                 snapshot: Mutex::new(PlayerSnapshot::default()),
                 channels: Mutex::new(Vec::new()),
+                live_volume: Mutex::new(None),
                 volume_bits: AtomicU32::new(0.7_f32.to_bits()),
                 position_ms: AtomicU64::new(0),
                 cancel_write: AtomicBool::new(false),
@@ -158,22 +162,55 @@ impl Player {
         }
     }
 
+    #[cfg(test)]
     pub fn set_volume(&self, app: Option<&App>, volume: f32) -> Result<PlayerSnapshot> {
+        self.set_volume_with_persist(app, volume, true)
+    }
+
+    pub fn set_volume_with_persist(&self, app: Option<&App>, volume: f32, persist: bool) -> Result<PlayerSnapshot> {
         if !volume.is_finite() {
             return Err(AppError::invalid("player", "Enter a finite volume level."));
         }
         let clamped = volume.clamp(0.0, 1.0);
-        if let Some(app) = app {
-            persist_settings(app, None, None, Some(clamped))?;
+        self.shared.volume_bits.store(clamped.to_bits(), Ordering::Release);
+        let live = self.shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(apply) = live {
+            apply(clamped);
         }
-        self.shared.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
         let snap = {
             let mut g = self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             g.volume = clamped;
             g.clone()
         };
-        emit_event(&self.shared, PlayerEvent::Snapshot(snap.clone()));
+        if persist {
+            if let Some(app) = app {
+                persist_settings(app, None, None, Some(clamped))?;
+            }
+            emit_event(&self.shared, PlayerEvent::Snapshot(snap.clone()));
+        }
         Ok(snap)
+    }
+
+    pub fn track_artwork(&self, app: &App, job_id: u64, file_id: u64) -> Result<Option<String>> {
+        let from_player = {
+            let g = self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            g.queue.iter()
+                .find(|t| t.job_id == job_id && t.file_id == file_id)
+                .map(|t| std::path::PathBuf::from(&t.path))
+        };
+        let path = match from_player {
+            Some(path) => path,
+            None => {
+                let state = app.state();
+                state.ensure_open()?;
+                state.queue.snapshot().jobs.into_iter()
+                    .find(|j| j.id == job_id)
+                    .and_then(|j| j.files.into_iter().find(|f| f.id == file_id && f.kind == FileKind::Audio && f.status == Status::Completed))
+                    .and_then(|f| f.path)
+                    .ok_or_else(|| AppError::invalid("player", "Track audio file is unavailable."))?
+            }
+        };
+        read_embedded_artwork(&path).map_err(|m| AppError::new("player_artwork_failed", "player", m, false))
     }
 
     pub fn set_output(&self, app: Option<&App>, device: Option<String>, bit_perfect: bool) -> Result<PlayerSnapshot> {

@@ -15,6 +15,8 @@ export const exploreCategories: readonly { id: ExploreCategory; label: string }[
 ];
 
 export const exploreKey = (kind: ExploreItemKind, id: string) => `${kind}:${id}`;
+export const exploreArtworkKey = (kind: ExploreItemKind, id: string, hires = false) =>
+  hires ? `${kind}:${id}:hires` : `${kind}:${id}`;
 
 export function useExplore({
   account, scrollPane, notify, beforeQueue, initialCategory = "new_releases",
@@ -28,6 +30,8 @@ export function useExplore({
   const [genresOpen, setGenresOpen] = useState(false);
   const [feed, setFeed] = useState<ExploreFeed>();
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [openingItem, setOpeningItem] = useState<ExploreItem>();
@@ -44,11 +48,14 @@ export function useExplore({
   const shelf = useRef<HTMLElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const shelfScroll = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const feedRef = useRef<ExploreFeed | undefined>(undefined);
   const artworkRef = useRef<Record<string, string | null>>({});
   const artworkInFlight = useRef(new Set<string>());
   const accountReady = account === undefined || account.state === "ready";
   const accountEpoch = account?.epoch ?? 0;
 
+  feedRef.current = feed;
   const nextSeq = () => (seq.current = Math.max(Date.now() * 1000, seq.current + 1));
 
   const resetDetail = useCallback((item?: ExploreItem) => {
@@ -57,10 +64,15 @@ export function useExplore({
 
   const fetchFeed = useCallback(async (cat: ExploreCategory, genreIds: number[], isRefresh = false) => {
     const request = nextSeq();
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    setLoadMoreError("");
     if (isRefresh) setRefreshing(true); else setLoading(true);
     setError("");
     try {
-      const result = await desktop.exploreFeed({ sequence: request, category: cat, genres: genreIds, refresh: isRefresh });
+      const result = await desktop.exploreFeed({
+        sequence: request, category: cat, genres: genreIds, offset: 0, refresh: isRefresh,
+      });
       if (seq.current === request) setFeed(result);
     } catch (err) {
       if (seq.current === request && errorCode(err) !== "explore_cancelled") setError(errorMessage(err));
@@ -68,6 +80,44 @@ export function useExplore({
       if (seq.current === request) { setLoading(false); setRefreshing(false); }
     }
   }, []);
+
+  const loadMore = useCallback(async () => {
+    const current = feedRef.current;
+    if (!current || current.category !== category || !current.hasMore || loadingMoreRef.current || loading || refreshing) return;
+    const request = nextSeq();
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError("");
+    try {
+      const page = await desktop.exploreFeed({
+        sequence: request, category, genres: selectedGenres, offset: current.nextOffset, refresh: false,
+      });
+      if (seq.current !== request) return;
+      setFeed(prev => {
+        if (!prev || prev.category !== page.category) return page;
+        const seen = new Set(prev.items.map(item => exploreKey(item.kind, item.id)));
+        const merged = [...prev.items];
+        for (const item of page.items) {
+          const key = exploreKey(item.kind, item.id);
+          if (!seen.has(key)) { seen.add(key); merged.push(item); }
+        }
+        return {
+          ...prev,
+          items: merged,
+          total: page.total ?? prev.total,
+          nextOffset: page.nextOffset,
+          hasMore: page.hasMore,
+        };
+      });
+    } catch (err) {
+      if (seq.current === request && errorCode(err) !== "explore_cancelled") setLoadMoreError(errorMessage(err));
+    } finally {
+      if (seq.current === request) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [category, selectedGenres, loading, refreshing]);
 
   const loadDetail = useCallback(async (item: ExploreItem) => {
     const request = nextSeq();
@@ -82,12 +132,12 @@ export function useExplore({
     }
   }, []);
 
-  const loadArtwork = useCallback((kind: ExploreItemKind, id: string) => {
-    const key = exploreKey(kind, id);
+  const loadArtwork = useCallback((kind: ExploreItemKind, id: string, hires = false) => {
+    const key = exploreArtworkKey(kind, id, hires);
     if (key in artworkRef.current || artworkInFlight.current.has(key)) return;
     artworkInFlight.current.add(key);
     const epoch = accountEpoch;
-    void desktop.exploreArtwork(kind, id).then(url => {
+    void desktop.exploreArtwork(kind, id, hires).then(url => {
       if (epoch !== accountEpoch) return;
       artworkRef.current[key] = url;
       setArtwork(prev => (prev[key] === url ? prev : { ...prev, [key]: url }));
@@ -101,7 +151,7 @@ export function useExplore({
   useEffect(() => {
     artworkRef.current = {}; artworkInFlight.current.clear(); setArtwork({}); resetDetail();
     if (!accountReady) {
-      nextSeq(); setFeed(undefined); setError(""); setGenresOpen(false);
+      nextSeq(); setFeed(undefined); setError(""); setLoadMoreError(""); setLoadingMore(false); setGenresOpen(false);
       return;
     }
     let mounted = true;
@@ -123,11 +173,15 @@ export function useExplore({
 
   const selectCategory = (next: ExploreCategory) => {
     setCategory(next); setGenresOpen(false); opener.current = undefined; resetDetail();
+    setFeed(undefined); setLoadMoreError(""); setLoadingMore(false);
     scrollPane.current?.scrollTo({ top: 0, behavior: "instant" });
     void fetchFeed(next, selectedGenres);
   };
 
-  const changeGenres = (ids: number[]) => { setSelectedGenres(ids); void fetchFeed(category, ids); };
+  const changeGenres = (ids: number[]) => {
+    setSelectedGenres(ids); setFeed(undefined); setLoadMoreError(""); setLoadingMore(false);
+    void fetchFeed(category, ids);
+  };
 
   const openItem = (item: ExploreItem) => {
     shelfScroll.current = scrollPane.current?.scrollTop ?? 0; opener.current = item.id;
@@ -159,13 +213,14 @@ export function useExplore({
     }
   };
 
+  const visibleFeed = feed?.category === category ? feed : undefined;
   const genreLabels = useMemo(() => new Map(genres.map(genre => [genre.id, genre.label])), [genres]);
   return {
     accountReady, category, genres, genreLabels, selectedGenres, genresOpen, setGenresOpen,
-    feed, loading, refreshing, error, openingItem, detail, detailLoading, detailError,
+    feed: visibleFeed, loading, loadingMore, loadMoreError, refreshing, error, openingItem, detail, detailLoading, detailError,
     selectedTracks, setSelectedTracks, wholeItem, setWholeItem, submitting, artwork,
     previewEligible: isPreviewEligible(account), shelf, titleRef,
-    selectCategory, changeGenres, openItem, back, loadArtwork, submit,
+    selectCategory, changeGenres, openItem, back, loadArtwork, loadMore, submit,
     refresh: () => void fetchFeed(category, selectedGenres, true),
     retryDetail: () => { if (openingItem) void loadDetail(openingItem); },
   };

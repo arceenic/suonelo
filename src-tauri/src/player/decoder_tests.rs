@@ -96,6 +96,32 @@ fn flac_seek_to_sample_is_bit_exact() {
         }
         assert_eq!(&got[..], &m_all[target as usize * usize::from(m_ch)..], "multi-frame FLAC seek {target}");
     }
+
+    // Non-multiple-of-blocksize FLAC where STREAMINFO min_blocksize != max_blocksize
+    let uneven_path = dir.path().join("uneven.flac");
+    let uneven_frames = 35_123_usize;
+    let mut uneven_floats = Vec::with_capacity(uneven_frames * ch);
+    for i in 0..uneven_frames {
+        let l = ((((i * 6151) % 16384) as i32 - 8192) << 9) as f32 / scale;
+        let r = ((((i * 2971) % 16384) as i32 - 8192) << 9) as f32 / scale;
+        uneven_floats.push(l);
+        uneven_floats.push(r);
+    }
+    let mut uneven_bytes = FlacWriter::new(AudioSpec::new(48_000, 2), 24).with_level(0).to_bytes(&uneven_floats).unwrap();
+    // Explicitly simulate STREAMINFO min_blocksize (16) != max_blocksize (4096) as written by common encoders
+    uneven_bytes[8..10].copy_from_slice(&16_u16.to_be_bytes());
+    std::fs::write(&uneven_path, uneven_bytes).unwrap();
+
+    let (u_ch, u_all) = decode_all_flac(&uneven_path);
+    for target in [0_u64, 1500, 8192, 19_999, 34_500] {
+        let mut dec = PlayerDecoder::open(&uneven_path).unwrap();
+        dec.seek_to_sample(target).unwrap();
+        let mut got = Vec::new();
+        while let Some(AudioFrames::I32 { samples, .. }) = dec.next_chunk(480).unwrap() {
+            got.extend_from_slice(samples);
+        }
+        assert_eq!(&got[..], &u_all[target as usize * usize::from(u_ch)..], "uneven min_bs!=max_bs FLAC seek {target}");
+    }
 }
 
 fn push_bits(buf: &mut [u8], bit_pos: &mut usize, val: u32, bits: usize) {

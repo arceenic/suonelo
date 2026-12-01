@@ -1,7 +1,7 @@
 import { ArrowRight, Disc3, Download, RotateCw } from "lucide-react";
 import { useEffect, useRef, type RefObject } from "react";
 import type { Account, ExploreCategory, ExploreItem, ExploreItemKind } from "@/lib/desktop";
-import { exploreCategories, exploreKey, useExplore } from "@/lib/use-explore";
+import { exploreArtworkKey, exploreCategories, exploreKey, useExplore } from "@/lib/use-explore";
 import { ExploreTracks } from "./explore-detail";
 import type { Notify } from "./toast";
 import { GenreFilter } from "./ui/genre-filter";
@@ -9,11 +9,12 @@ import { MovingChoices } from "./ui/moving-choices";
 import { Button } from "./ui/primitives";
 
 export function CoverArt({
-  item, artwork, loadArtwork,
+  item, artwork, loadArtwork, hires = false,
 }: {
   item: ExploreItem;
   artwork?: string | null;
-  loadArtwork: (kind: ExploreItemKind, id: string) => void;
+  loadArtwork: (kind: ExploreItemKind, id: string, hires?: boolean) => void;
+  hires?: boolean;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -21,23 +22,16 @@ export function CoverArt({
     const observer = new IntersectionObserver(entries => {
       if (!entries.some(entry => entry.isIntersecting)) return;
       observer.disconnect();
-      loadArtwork(item.kind, item.id);
-    }, { rootMargin: "80px" });
+      loadArtwork(item.kind, item.id, hires);
+    }, { rootMargin: "160px" });
     if (ref.current) observer.observe(ref.current);
     return () => observer.disconnect();
-  }, [artwork, item.id, item.kind, loadArtwork]);
+  }, [artwork, hires, item.id, item.kind, loadArtwork]);
 
+  const isLoading = artwork === undefined;
   return (
-    <span ref={ref} className="explore-cover-art" aria-hidden>
-      {artwork ? <img src={artwork} alt="" loading="lazy" /> : <Disc3 />}
-      {item.kind === "playlist" && (
-        <>
-          <span className="playlist-source"><Disc3 className="icon" /></span>
-          <span className="playlist-cover-title">
-            {item.title.split(/\s+/).filter(Boolean).map((word, index) => <span key={index}>{word}</span>)}
-          </span>
-        </>
-      )}
+    <span ref={ref} className="explore-cover-art" data-loading={isLoading || undefined} aria-hidden>
+      {artwork ? <img src={artwork} alt="" loading="lazy" decoding="async" /> : !isLoading ? <Disc3 /> : null}
     </span>
   );
 }
@@ -45,7 +39,7 @@ export function CoverArt({
 function CoverDownload({
   item, artwork, loadArtwork, disabled, download,
 }: {
-  item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string) => void;
+  item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string, hires?: boolean) => void;
   disabled: boolean; download: () => void;
 }) {
   return (
@@ -60,7 +54,7 @@ function CoverDownload({
 function ExploreCard({
   item, artwork, loadArtwork, open, download, award, submitting,
 }: {
-  item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string) => void;
+  item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string, hires?: boolean) => void;
   open: () => void; download: () => void; award: boolean; submitting: boolean;
 }) {
   const count = item.trackCount == null ? "" : `${item.trackCount} ${item.trackCount === 1 ? "track" : "tracks"}`;
@@ -104,6 +98,30 @@ function ExploreCard({
   );
 }
 
+function ExploreSkeletonGrid({ category, label }: { category: ExploreCategory; label: string }) {
+  const playlist = category === "playlists";
+  return (
+    <>
+      <span className="sr-only" role="status">{label}</span>
+      <div className={playlist ? "playlist-shelf" : "search-results cards preview-release-shelf"} aria-hidden="true">
+        {Array.from({ length: playlist ? 6 : 12 }, (_, idx) => (
+          playlist ? (
+            <div key={idx} className="playlist-card panel explore-skeleton-card">
+              <span className="explore-cover playlist-art"><span className="explore-cover-art" data-loading="true" /></span>
+              <span className="explore-skeleton-copy"><span /><span /></span>
+            </div>
+          ) : (
+            <div key={idx} className="search-row panel preview-release explore-skeleton-card">
+              <span className="explore-cover search-art"><span className="explore-cover-art" data-loading="true" /></span>
+              <span className="explore-skeleton-copy"><span /><span /></span>
+            </div>
+          )
+        ))}
+      </div>
+    </>
+  );
+}
+
 export function Explore({
   account, notify, scrollPane, portal, beforeQueue, onSetupAccount, initialCategory = "new_releases",
 }: {
@@ -116,6 +134,20 @@ export function Explore({
   initialCategory?: ExploreCategory;
 }) {
   const explore = useExplore({ account, scrollPane, notify, beforeQueue, initialCategory });
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const hasMore = Boolean(explore.feed?.hasMore);
+
+  useEffect(() => {
+    if (!hasMore || explore.openingItem || explore.loading || explore.refreshing || explore.loadingMore || explore.loadMoreError) return;
+    const node = sentinelRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      void explore.loadMore();
+    }, { root: scrollPane.current, rootMargin: "320px" });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, explore.openingItem, explore.loading, explore.refreshing, explore.loadingMore, explore.loadMoreError, explore.loadMore, scrollPane]);
 
   if (!explore.accountReady) {
     return (
@@ -129,10 +161,13 @@ export function Explore({
 
   if (explore.openingItem) {
     const item = explore.detail?.item ?? explore.openingItem;
+    const cardArtwork = explore.artwork[exploreArtworkKey(item.kind, item.id, false)];
+    const hiresArtwork = explore.artwork[exploreArtworkKey(item.kind, item.id, true)];
     return (
       <ExploreTracks key={exploreKey(item.kind, item.id)} item={item} detail={explore.detail}
         loading={explore.detailLoading} error={explore.detailError} retry={explore.retryDetail}
-        back={explore.back} titleRef={explore.titleRef} artworkUrl={explore.artwork[exploreKey(item.kind, item.id)]}
+        back={explore.back} titleRef={explore.titleRef}
+        cardArtworkUrl={cardArtwork} hiresArtworkUrl={hiresArtwork}
         loadArtwork={explore.loadArtwork} genreLabels={explore.genreLabels}
         previewEligible={explore.previewEligible} previewOnly={account?.accessMode === "preview"}
         submitting={explore.submitting} selectedTracks={explore.selectedTracks} wholeItem={explore.wholeItem}
@@ -172,17 +207,30 @@ export function Explore({
           <Button onClick={explore.refresh}>Retry</Button>
         </div>
       ) : explore.refreshing || (explore.loading && !explore.feed) ? (
-        <p className="empty" role="status">{explore.refreshing ? "Refreshing featured music…" : "Loading featured music…"}</p>
+        <ExploreSkeletonGrid category={explore.category}
+          label={explore.refreshing ? "Refreshing featured music…" : "Loading featured music…"} />
       ) : items.length ? (
-        <div key={explore.category} data-motion-surface
-          className={explore.category === "playlists" ? "playlist-shelf" : "search-results cards preview-release-shelf"}>
-          {items.map(item => (
-            <ExploreCard key={exploreKey(item.kind, item.id)} item={item}
-              artwork={explore.artwork[exploreKey(item.kind, item.id)]} loadArtwork={explore.loadArtwork}
-              open={() => explore.openItem(item)} award={explore.category === "awards"} submitting={explore.submitting}
-              download={() => void explore.submit(item, "downloads", undefined, true)} />
-          ))}
-        </div>
+        <>
+          <div key={explore.category} data-motion-surface
+            className={explore.category === "playlists" ? "playlist-shelf" : "search-results cards preview-release-shelf"}>
+            {items.map(item => (
+              <ExploreCard key={exploreKey(item.kind, item.id)} item={item}
+                artwork={explore.artwork[exploreArtworkKey(item.kind, item.id, false)]}
+                loadArtwork={explore.loadArtwork}
+                open={() => explore.openItem(item)} award={explore.category === "awards"} submitting={explore.submitting}
+                download={() => void explore.submit(item, "downloads", undefined, true)} />
+            ))}
+          </div>
+          {hasMore && !explore.loadMoreError && (
+            <div ref={sentinelRef} className="explore-load-sentinel" aria-hidden="true" />
+          )}
+          {explore.loadingMore && <p className="explore-more-status" role="status">Loading more…</p>}
+          {explore.loadMoreError && (
+            <p className="notice error explore-more-error" role="alert">
+              {explore.loadMoreError} <Button onClick={() => void explore.loadMore()}>Retry</Button>
+            </p>
+          )}
+        </>
       ) : (
         <div className="empty panel">
           <p>{explore.selectedGenres.length ? `No ${activeLabel.toLowerCase()} match the selected genres.` : `No ${activeLabel.toLowerCase()} available right now.`}</p>

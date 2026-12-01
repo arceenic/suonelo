@@ -12,7 +12,8 @@ use url::Url;
 use super::{Media, assets::image_data_info};
 
 const MAX_IMAGE_BYTES: usize = 512 * 1024;
-const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HIRES_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ENTRIES: usize = 256;
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -37,7 +38,7 @@ impl Default for ThumbnailCache {
     fn default() -> Self {
         Self {
             entries: Mutex::new(CacheEntries::default()),
-            requests: Semaphore::new(2),
+            requests: Semaphore::new(6),
         }
     }
 }
@@ -107,14 +108,14 @@ fn source_url(source: &str) -> Option<Url> {
         .flatten()
 }
 
-fn data_uri(bytes: &[u8]) -> Option<Arc<str>> {
-    if bytes.len() > MAX_IMAGE_BYTES {
+fn data_uri_bounded(bytes: &[u8], max_bytes: usize, max_dim: u32) -> Option<Arc<str>> {
+    if bytes.len() > max_bytes {
         return None;
     }
     let image = image_data_info(bytes).ok()?;
     if image
         .dimensions
-        .is_none_or(|(width, height)| width.max(height) > 1_200)
+        .is_none_or(|(width, height)| width.max(height) > max_dim)
     {
         return None;
     }
@@ -131,6 +132,11 @@ fn data_uri(bytes: &[u8]) -> Option<Arc<str>> {
     )))
 }
 
+#[cfg(test)]
+fn data_uri(bytes: &[u8]) -> Option<Arc<str>> {
+    data_uri_bounded(bytes, MAX_IMAGE_BYTES, 1_200)
+}
+
 enum LookupResult {
     Cached(Option<Arc<str>>),
     Fetched(Option<Arc<str>>),
@@ -139,8 +145,25 @@ enum LookupResult {
 impl Media {
     /// The webview only receives a bounded image data URI, never its source URL.
     pub async fn thumbnail(&self, source: &str) -> Option<Arc<str>> {
+        self.thumbnail_bounded(source, b"", MAX_IMAGE_BYTES, 1_200).await
+    }
+
+    pub async fn hires_thumbnail(&self, source: &str) -> Option<Arc<str>> {
+        self.thumbnail_bounded(source, b"hires:", MAX_HIRES_IMAGE_BYTES, 2_400).await
+    }
+
+    async fn thumbnail_bounded(
+        &self,
+        source: &str,
+        key_prefix: &[u8],
+        max_bytes: usize,
+        max_dim: u32,
+    ) -> Option<Arc<str>> {
         let url = source_url(source)?;
-        let key: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+        let mut hasher = Sha256::new();
+        hasher.update(key_prefix);
+        hasher.update(source.as_bytes());
+        let key: [u8; 32] = hasher.finalize().into();
         if let Some(image) = self.thumbnails.get(&key) {
             return image;
         }
@@ -149,7 +172,9 @@ impl Media {
             if let Some(image) = self.thumbnails.get(&key) {
                 return Some(LookupResult::Cached(image));
             }
-            Some(LookupResult::Fetched(self.fetch_thumbnail(url).await))
+            Some(LookupResult::Fetched(
+                self.fetch_thumbnail(url, max_bytes, max_dim).await,
+            ))
         })
         .await
         .ok()
@@ -167,7 +192,7 @@ impl Media {
         }
     }
 
-    async fn fetch_thumbnail(&self, mut url: Url) -> Option<Arc<str>> {
+    async fn fetch_thumbnail(&self, mut url: Url, max_bytes: usize, max_dim: u32) -> Option<Arc<str>> {
         for _ in 0..=5 {
             let mut response = self
                 .client
@@ -189,21 +214,21 @@ impl Media {
             if response.status() != reqwest::StatusCode::OK
                 || response
                     .content_length()
-                    .is_some_and(|size| size == 0 || size > MAX_IMAGE_BYTES as u64)
+                    .is_some_and(|size| size == 0 || size > max_bytes as u64)
             {
                 return None;
             }
             let capacity = response
                 .content_length()
-                .map_or(0, |size| (size as usize).min(MAX_IMAGE_BYTES));
+                .map_or(0, |size| (size as usize).min(max_bytes));
             let mut body = Vec::with_capacity(capacity);
             while let Some(chunk) = response.chunk().await.ok()? {
-                if body.len() + chunk.len() > MAX_IMAGE_BYTES {
+                if body.len() + chunk.len() > max_bytes {
                     return None;
                 }
                 body.extend_from_slice(&chunk);
             }
-            return data_uri(&body);
+            return data_uri_bounded(&body, max_bytes, max_dim);
         }
         None
     }

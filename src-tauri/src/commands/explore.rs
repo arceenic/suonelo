@@ -29,8 +29,9 @@ pub async fn explore_artwork(
     app: Managed<'_>,
     kind: ExploreItemKind,
     id: String,
+    hires: Option<bool>,
 ) -> Result<Option<String>> {
-    crate::explore::artwork(&app, kind, id).await
+    crate::explore::artwork(&app, kind, id, hires.unwrap_or(false)).await
 }
 
 #[tauri::command]

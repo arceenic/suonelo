@@ -8,12 +8,15 @@ import { PlayerTools, Signal, Timeline, Transport } from "./player-controls";
 import { Button } from "./ui/primitives";
 import { VeilBackground } from "./ui/veil-background";
 
+const embeddedArtworkCache = new Map<string, string | null>();
+const MAX_EMBEDDED_CACHE = 48;
+
 interface FullPlayerProps {
   track: LocalTrackEntry; durationMs: number; playing: boolean; index: number; queueLength: number;
   signalPath: SignalPathDto; volume: number; device: string | null; bitPerfectRequested: boolean;
   devices: AudioDeviceDto[]; reading: boolean; setReading: (value: boolean) => void;
   onTogglePause: () => void; onSeek: (ms: number) => void; onNext: () => void; onPrevious: () => void;
-  onSetVolume: (vol: number) => void; onToggleMute: () => void;
+  onSetVolume: (vol: number, persist?: boolean) => void; onToggleMute: () => void;
   onSetOutput: (device: string | null, bitPerfect: boolean) => void;
   refreshDevices: () => void; close: () => void; returnFocus: RefObject<HTMLElement | null>;
 }
@@ -27,6 +30,10 @@ export function FullPlayer({
   const closeButton = useRef<HTMLButtonElement>(null);
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [failedImage, setFailedImage] = useState<string | null>(null);
+  const trackKey = `${track.jobId}:${track.fileId}`;
+  const [embeddedArt, setEmbeddedArt] = useState<{ key: string; url: string | null } | null>(() => (
+    embeddedArtworkCache.has(trackKey) ? { key: trackKey, url: embeddedArtworkCache.get(trackKey) ?? null } : null
+  ));
   const [lyrics, setLyrics] = useState<LyricsPreview | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [lyricsError, setLyricsError] = useState("");
@@ -43,6 +50,26 @@ export function FullPlayer({
       if (returnFocus.current?.isConnected) returnFocus.current.focus({ preventScroll: true });
     };
   }, [returnFocus]);
+
+  useEffect(() => {
+    const key = `${track.jobId}:${track.fileId}`;
+    if (embeddedArtworkCache.has(key)) {
+      setEmbeddedArt({ key, url: embeddedArtworkCache.get(key) ?? null });
+      return;
+    }
+    let active = true;
+    void desktop.playerTrackArtwork(track.jobId, track.fileId).then(url => {
+      if (embeddedArtworkCache.size >= MAX_EMBEDDED_CACHE) {
+        const oldest = embeddedArtworkCache.keys().next().value;
+        if (oldest !== undefined) embeddedArtworkCache.delete(oldest);
+      }
+      embeddedArtworkCache.set(key, url);
+      if (active) setEmbeddedArt({ key, url });
+    }).catch(() => {
+      if (active) setEmbeddedArt({ key, url: null });
+    });
+    return () => { active = false; };
+  }, [track.jobId, track.fileId]);
 
   useEffect(() => {
     if (!reading) return;
@@ -62,7 +89,8 @@ export function FullPlayer({
     return () => { active = false; };
   }, [reading, track.jobId, track.fileId]);
 
-  const artwork = track.thumbnail && track.thumbnail !== failedImage ? track.thumbnail : null;
+  const preferredArtwork = embeddedArt?.key === trackKey && embeddedArt.url ? embeddedArt.url : track.thumbnail;
+  const artwork = preferredArtwork && preferredArtwork !== failedImage ? preferredArtwork : null;
 
   return (
     <dialog className="full-player" aria-labelledby={titleId} ref={dialog} data-reading={reading}

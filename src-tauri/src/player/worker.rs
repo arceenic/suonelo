@@ -1,6 +1,6 @@
 use super::decoder::PlayerDecoder;
 use super::dto::{LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot, PlayerTick, SignalPathDto};
-use super::output::{OpenedOutput, OutputRequest};
+use super::output::{OpenedOutput, OutputRequest, load_volume};
 use super::{Cmd, Shared, emit_event};
 use std::path::Path;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
                 }
             };
             if matches!(cmd, Cmd::Shutdown) {
-                drop(active);
+                clear_active(&shared, &mut active);
                 set_idle(&shared);
                 return;
             }
@@ -44,11 +44,26 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
     }
 }
 
+fn clear_active(shared: &Shared, active: &mut Option<Active>) {
+    *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *active = None;
+}
+
+fn install_live_volume(shared: &Shared, opened: &OpenedOutput) {
+    let vc = opened.volume_control.clone();
+    if let Some(apply) = &vc {
+        apply(load_volume(&shared.volume_bits));
+    }
+    *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = vc;
+}
+
 fn step_audio(shared: &Shared, active: &mut Option<Active>, last_tick: &mut Instant) {
     enum Step { Done, Eof, Err(String) }
     let res = match active.as_mut() {
         None => return,
-        Some(cur) => match cur.dec.next_chunk(1024) {
+        Some(cur) => {
+            let chunk_frames = (cur.dec.sample_rate() / 100).clamp(256, 2048) as usize;
+            match cur.dec.next_chunk(chunk_frames) {
             Ok(None) => Step::Eof,
             Err(e) => Step::Err(e),
             Ok(Some(frames)) => match cur.opened.sink.write(frames, &shared.volume_bits, &shared.cancel_write) {
@@ -58,7 +73,7 @@ fn step_audio(shared: &Shared, active: &mut Option<Active>, last_tick: &mut Inst
                         let pos_ms = sample_to_ms(cur.dec.current_sample(), cur.dec.sample_rate());
                         shared.position_ms.store(pos_ms, Ordering::Relaxed);
                         shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).position_ms = pos_ms;
-                        if last_tick.elapsed() >= Duration::from_millis(100) {
+                        if last_tick.elapsed() >= Duration::from_millis(60) {
                             emit_event(shared, PlayerEvent::Tick(PlayerTick { position_ms: pos_ms }));
                             *last_tick = Instant::now();
                         }
@@ -66,12 +81,12 @@ fn step_audio(shared: &Shared, active: &mut Option<Active>, last_tick: &mut Inst
                     Step::Done
                 }
             },
-        },
+        }},
     };
     match res {
         Step::Done => {}
         Step::Eof => finish_or_advance(shared, active, last_tick),
-        Step::Err(err) => { *active = None; set_error(shared, err); }
+        Step::Err(err) => { clear_active(shared, active); set_error(shared, err); }
     }
 }
 
@@ -83,7 +98,7 @@ fn finish_or_advance(shared: &Shared, active: &mut Option<Active>, last_tick: &m
     if next_idx >= queue.len() {
         if let Some(cur) = active.as_mut() { let _ = cur.opened.sink.drain(&shared.cancel_write); }
         if !shared.cancel_write.load(Ordering::Relaxed) {
-            *active = None;
+            clear_active(shared, active);
             set_idle(shared);
         }
         return;
@@ -101,13 +116,16 @@ fn finish_or_advance(shared: &Shared, active: &mut Option<Active>, last_tick: &m
                 *last_tick = Instant::now();
                 emit_event(shared, PlayerEvent::Snapshot(snap));
             } else {
-                if let Some(mut old) = active.take() { let _ = old.opened.sink.drain(&shared.cancel_write); }
+                if let Some(mut old) = active.take() {
+                    *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let _ = old.opened.sink.drain(&shared.cancel_write);
+                }
                 if !shared.cancel_write.load(Ordering::Relaxed) {
                     open_and_set(shared, active, track, next_idx, device, bit_perfect, last_tick);
                 }
             }
         }
-        Err(err) => { *active = None; set_error(shared, err); }
+        Err(err) => { clear_active(shared, active); set_error(shared, err); }
     }
 }
 
@@ -115,7 +133,7 @@ fn handle_cmd(shared: &Shared, active: &mut Option<Active>, cmd: Cmd, last_tick:
     match cmd {
         Cmd::Shutdown => {}
         Cmd::Load { queue, index, device, bit_perfect, reply } => {
-            *active = None;
+            clear_active(shared, active);
             let loading = {
                 let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 g.state = PlayerPlaybackState::Loading;
@@ -138,7 +156,7 @@ fn handle_cmd(shared: &Shared, active: &mut Option<Active>, cmd: Cmd, last_tick:
         Cmd::TogglePause { reply } => { toggle_pause_cmd(shared, active, last_tick); reply_snapshot(shared, reply); }
         Cmd::Seek { position_ms, reply } => { seek_cmd(shared, active, position_ms); reply_snapshot(shared, reply); }
         Cmd::Step { delta, reply } => { step_cmd(shared, active, delta, last_tick); reply_snapshot(shared, reply); }
-        Cmd::Stop { reply } => { *active = None; set_idle(shared); reply_snapshot(shared, reply); }
+        Cmd::Stop { reply } => { clear_active(shared, active); set_idle(shared); reply_snapshot(shared, reply); }
         Cmd::SetOutput { device, bit_perfect, reply } => { set_output_cmd(shared, active, device, bit_perfect); reply_snapshot(shared, reply); }
     }
 }
@@ -154,16 +172,17 @@ fn open_and_set(shared: &Shared, active: &mut Option<Active>, track: &LocalTrack
             let req = req_for_decoder(&dec, device, bit_perfect, track.is_preview);
             match (shared.opener)(&req) {
                 Ok(opened) => {
+                    install_live_volume(shared, &opened);
                     let duration_ms = track_duration_ms(&dec, track);
                     let snap = commit_playing(shared, index, 0, duration_ms, opened.signal_path.clone());
                     *active = Some(Active { format_key: format_key(&dec, track.is_preview), dec, opened, duration_ms });
                     *last_tick = Instant::now();
                     emit_event(shared, PlayerEvent::Snapshot(snap));
                 }
-                Err(err) => { *active = None; set_error(shared, err); }
+                Err(err) => { clear_active(shared, active); set_error(shared, err); }
             }
         }
-        Err(err) => { *active = None; set_error(shared, err); }
+        Err(err) => { clear_active(shared, active); set_error(shared, err); }
     }
 }
 
@@ -178,7 +197,7 @@ fn toggle_pause_cmd(shared: &Shared, active: &mut Option<Active>, last_tick: &mu
         };
         emit_event(shared, PlayerEvent::Snapshot(snap));
     } else if let Some(cur) = active.as_mut() {
-        if let Err(err) = cur.opened.sink.resume() { set_error(shared, err); *active = None; return; }
+        if let Err(err) = cur.opened.sink.resume() { set_error(shared, err); clear_active(shared, active); return; }
         let snap = {
             let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             g.state = PlayerPlaybackState::Playing;
@@ -203,7 +222,7 @@ fn seek_cmd(shared: &Shared, active: &mut Option<Active>, position_ms: u64) {
         let clamped = position_ms.min(cur.duration_ms);
         let sample = (clamped * u64::from(cur.dec.sample_rate())) / 1_000;
         if let Err(err) = cur.opened.sink.flush().and_then(|()| cur.dec.seek_to_sample(sample)) {
-            *active = None;
+            clear_active(shared, active);
             set_error(shared, err);
             return;
         }
@@ -224,10 +243,10 @@ fn step_cmd(shared: &Shared, active: &mut Option<Active>, delta: isize, last_tic
     };
     let next_idx = cur_idx.checked_add_signed(delta);
     if let Some(idx) = next_idx && let Some(track) = q.get(idx) {
-        *active = None;
+        clear_active(shared, active);
         open_and_set(shared, active, track, idx, dev, bp, last_tick);
     } else if delta > 0 {
-        *active = None;
+        clear_active(shared, active);
         set_idle(shared);
     }
 }
@@ -240,10 +259,12 @@ fn set_output_cmd(shared: &Shared, active: &mut Option<Active>, device: Option<S
         (g.state == PlayerPlaybackState::Playing, g.queue.get(g.index).is_some_and(|t| t.is_preview))
     };
     if let Some(mut cur) = active.take() {
+        *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = None;
         drop(cur.opened);
         let req = req_for_decoder(&cur.dec, device, bit_perfect, is_preview);
         match (shared.opener)(&req) {
             Ok(mut opened) => {
+                install_live_volume(shared, &opened);
                 if !was_playing { let _ = opened.sink.pause(); }
                 let sp = opened.signal_path.clone();
                 cur.opened = opened;

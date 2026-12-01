@@ -534,7 +534,7 @@ export default function App() {
           onNext={() => void player.next()}
           onPrevious={() => void player.previous()}
           onStop={() => void player.stop()}
-          onSetVolume={vol => void player.setVolume(vol)}
+          onSetVolume={(vol, persist) => void player.setVolume(vol, persist)}
           onToggleMute={() => void player.toggleMute()}
           onSetOutput={(device, bitPerfect) => void player.setOutput(device, bitPerfect)}
           onBackToDownloads={() => setView("Downloads")}
