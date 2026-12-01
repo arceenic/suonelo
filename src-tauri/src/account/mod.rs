@@ -60,6 +60,7 @@ enum FinishedAttempt {
     Commit(ValidatedAccount, AccountAttempt),
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {

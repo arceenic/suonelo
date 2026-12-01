@@ -953,6 +953,7 @@ mod submission_tests {
     fn lock_path_io_error_is_storage_failure_before_database_open() {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("data");
+        crate::platform::paths::ensure_data_dir(&data, false).unwrap();
         std::fs::create_dir_all(data.join("session.lock")).unwrap();
         let error = App::initialize_root(directory.path().to_owned()).err().unwrap();
         assert_eq!(
@@ -1008,7 +1009,7 @@ mod submission_tests {
         let directory = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(directory.path()).unwrap();
         let data = root.join("data");
-        fs::create_dir_all(&data).unwrap();
+        crate::platform::paths::ensure_data_dir(&data, false).unwrap();
         let old = data.join("qbdlx.sqlite3");
         fs::write(&old, b"legacy profile must remain untouched").unwrap();
         let lock = OpenOptions::new()

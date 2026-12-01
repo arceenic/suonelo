@@ -100,6 +100,8 @@ pub(super) fn persist(path: &Path, record: &SecretRecord) -> Result<()> {
 
 #[cfg(windows)]
 pub(super) fn protect(bytes: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
+    #[cfg(test)]
+    use windows::Win32::Security::Cryptography::CRYPTPROTECT_LOCAL_MACHINE;
     use windows::{
         Win32::{
             Foundation::{HLOCAL, LocalFree},
@@ -118,7 +120,7 @@ pub(super) fn protect(bytes: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u
     // DPAPI allocates the output. Copy it out, then clear and free the native buffer.
     unsafe {
         if encrypt {
-            CryptProtectData(
+            let status = CryptProtectData(
                 &input,
                 w!("suonelo credentials"),
                 None,
@@ -126,7 +128,23 @@ pub(super) fn protect(bytes: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u
                 None,
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut output,
-            )
+            );
+            // Headless Windows CI services can lack a loaded user profile for user-scoped DPAPI.
+            // Production builds always require user-scoped DPAPI; only tests fall back to machine scope.
+            #[cfg(test)]
+            let status = status.or_else(|_| {
+                output = CRYPT_INTEGER_BLOB::default();
+                CryptProtectData(
+                    &input,
+                    w!("suonelo credentials"),
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+                    &mut output,
+                )
+            });
+            status
         } else {
             CryptUnprotectData(
                 &input,

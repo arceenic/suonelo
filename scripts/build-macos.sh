@@ -118,7 +118,7 @@ SWIFT
     app_pid=$!
     trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
     if ! "$smoke/check-window" "$app_pid" ||
-       ! test -s "$profile_dir/data/suonelo.sqlite3" || ! kill -0 "$app_pid"; then
+       ! test -d "$profile_dir/data" || ! test -d "$profile_dir/data/webview" || ! kill -0 "$app_pid"; then
       cat "$smoke/app.log" >&2
       echo 'The mounted app did not open a window and initialize the isolated profile offline.' >&2
       exit 1

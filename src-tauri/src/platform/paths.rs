@@ -181,7 +181,7 @@ pub fn ensure_data_dir(path: &Path, is_custom: bool) -> Result<()> {
             fs::create_dir_all(parent).map_err(|_| profile_error())?;
         }
         match fs::DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 use std::os::unix::fs::PermissionsExt;
                 let meta = fs::symlink_metadata(path).map_err(|_| profile_error())?;
@@ -191,9 +191,9 @@ pub fn ensure_data_dir(path: &Path, is_custom: bool) -> Result<()> {
                 {
                     return Ok(());
                 }
-                return Err(profile_error());
+                Err(profile_error())
             }
-            Err(_) => return Err(profile_error()),
+            Err(_) => Err(profile_error()),
         }
     }
     #[cfg(not(target_os = "linux"))]

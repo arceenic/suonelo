@@ -284,6 +284,45 @@ mod windows_tests {
         assert_eq!(dto_json["maskedHint"], "l•••@example.com");
         assert_eq!(dto_json["authMethod"], "token");
     }
+
+    #[test]
+    fn machine_scoped_dpapi_test_fallback_round_trips_through_unprotect() {
+        use windows::{
+            Win32::{
+                Foundation::{HLOCAL, LocalFree},
+                Security::Cryptography::{
+                    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+                    CryptProtectData,
+                },
+            },
+            core::w,
+        };
+
+        let mut plain = b"dpapi-machine-fallback-fixture".to_vec();
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: plain.len() as u32,
+            pbData: plain.as_mut_ptr(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        let mut encrypted = unsafe {
+            CryptProtectData(
+                &input,
+                w!("suonelo credentials"),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+                &mut output,
+            )
+            .unwrap();
+            let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+            let copied = slice.to_vec();
+            let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+            copied
+        };
+        let decrypted = protect(&mut encrypted, false).unwrap();
+        assert_eq!(&*decrypted, b"dpapi-machine-fallback-fixture");
+    }
 }
 
 #[cfg(target_os = "macos")]

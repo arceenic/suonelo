@@ -6,6 +6,7 @@ use super::inspect::{inspect, read_flac};
 use super::pipeline::ensure_same_offer;
 use super::receipt::audio_receipt;
 use super::super::{ArtworkCache, AudioFormat, DeliveredQuality, Media, output_store::Receipt};
+#[cfg(any(windows, target_os = "macos"))]
 use crate::qobuz::StreamOffer;
 use lofty::{config::ParseOptions, file::AudioFile};
 use serde_json::json;

@@ -67,8 +67,16 @@ fn has_output_channels(dev: ca::AudioObjectID) -> bool {
 fn hog_scope(dev: ca::AudioObjectID) -> Option<ca::AudioObjectPropertyScope> {
     [OUTPUT, GLOBAL].into_iter().find(|&scope| {
         let (a, mut settable) = (addr(ca::kAudioDevicePropertyHogMode, scope), 0_u8);
-        unsafe { ca::AudioObjectHasProperty(dev, NonNull::from(&a)) }
-            && unsafe { ca::AudioObjectIsPropertySettable(dev, NonNull::from(&a), NonNull::from(&mut settable)) } == 0 && settable != 0
+        let has_prop = unsafe { ca::AudioObjectHasProperty(dev, NonNull::from(&a)) };
+        has_prop
+            && unsafe {
+                ca::AudioObjectIsPropertySettable(
+                    dev,
+                    NonNull::from(&a),
+                    NonNull::from(&mut settable),
+                )
+            } == 0
+            && settable != 0
     })
 }
 

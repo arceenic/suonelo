@@ -2,7 +2,7 @@ use super::{
     AudioFrames, AudioSink, EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput,
     OutputRequest, PcmTarget, signal_path, write_pcm_bytes,
 };
-use crate::player::dto::{AudioDeviceDto, SignalPathDto, SignalPathMode};
+use crate::player::dto::{AudioDeviceDto, SignalPathMode};
 use alsa::ctl::{Ctl, DeviceIter};
 use alsa::device_name::HintIter;
 use alsa::pcm::{Access, Format, HwParams, PCM, State};

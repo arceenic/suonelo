@@ -210,6 +210,7 @@ fn is_lock_unsupported(err: &std::io::Error, fs_kind: FsKind) -> bool {
         return true;
     }
     #[cfg(unix)]
+    #[allow(unreachable_patterns)]
     if matches!(err.raw_os_error(), Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS | libc::ENOTSUP)) {
         return true;
     }
