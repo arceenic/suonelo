@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) const EXPLORE_CACHE_TTL_SECS: i64 = 1_800;
+pub(super) const EXPLORE_CACHE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 const MAX_ARTWORK_ROWS: i64 = 400;
 const MAX_ARTWORK_BYTES: i64 = 48 * 1024 * 1024;
 
@@ -287,12 +287,15 @@ pub(super) fn save_feed(storage: &Storage, account_fp: &str, record: &CachedFeed
 
 pub(super) fn load_artwork(storage: &Storage, url: &str, hires: bool) -> Option<String> {
     let hash = artwork_hash(url, hires);
+    let cutoff = now_secs().saturating_sub(EXPLORE_CACHE_TTL_SECS);
     storage
         .with_db(|db| {
             let mut stmt = db
-                .prepare_cached("SELECT data_uri FROM explore_artwork_cache WHERE url_hash=?1")
+                .prepare_cached(
+                    "SELECT data_uri FROM explore_artwork_cache WHERE url_hash=?1 AND fetched_at>?2",
+                )
                 .map_err(crate::error::AppError::database)?;
-            stmt.query_row([hash], |r| r.get::<_, String>(0))
+            stmt.query_row(params![hash, cutoff], |r| r.get::<_, String>(0))
                 .optional()
                 .map_err(crate::error::AppError::database)
         })
@@ -305,14 +308,15 @@ pub(super) fn existing_artwork_hashes(storage: &Storage, urls: &[String]) -> Has
         return HashSet::new();
     }
     let hashes: HashSet<String> = urls.iter().map(|u| artwork_hash(u, false)).collect();
+    let cutoff = now_secs().saturating_sub(EXPLORE_CACHE_TTL_SECS);
     storage
         .with_db(|db| {
             let mut stmt = db
-                .prepare_cached("SELECT url_hash FROM explore_artwork_cache")
+                .prepare_cached("SELECT url_hash FROM explore_artwork_cache WHERE fetched_at>?1")
                 .map_err(crate::error::AppError::database)?;
             let mut found = HashSet::new();
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([cutoff], |r| r.get::<_, String>(0))
                 .map_err(crate::error::AppError::database)?;
             for h in rows.flatten() {
                 if hashes.contains(&h) {
@@ -350,6 +354,9 @@ pub(super) fn save_artwork(storage: &Storage, url: &str, hires: bool, data_uri: 
 }
 
 fn prune_artwork(tx: &Connection) -> rusqlite::Result<()> {
+    let cutoff = now_secs().saturating_sub(EXPLORE_CACHE_TTL_SECS);
+    let mut expire = tx.prepare_cached("DELETE FROM explore_artwork_cache WHERE fetched_at<=?1")?;
+    expire.execute([cutoff])?;
     let (mut count, mut total_bytes): (i64, i64) = tx.query_row(
         "SELECT COUNT(*), COALESCE(SUM(byte_len), 0) FROM explore_artwork_cache",
         [],
