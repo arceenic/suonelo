@@ -4,6 +4,7 @@
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
+  overflow: clip;
   display: grid;
   grid-template: 72px minmax(0, 1fr) 34px / 251px minmax(0, 1fr);
   font-size: 14px;
@@ -194,6 +195,7 @@ aside button .count {
 main {
   min-width: 0;
   min-height: 0;
+  overflow-x: clip;
   overflow-y: auto;
   scrollbar-gutter: stable;
   scrollbar-width: thin;

@@ -29,7 +29,7 @@ export function AnimatedSelect<T extends string | number>({
         <Primitive.Icon render={<ChevronDown className="icon" aria-hidden />} />
       </Primitive.Trigger>
       <Primitive.Portal container={portal ?? host}>
-        <Primitive.Positioner className="dropdown-position" data-wide={wide} align="end"
+        <Primitive.Positioner className="dropdown-position" data-wide={wide} align="end" positionMethod="fixed"
           sideOffset={5} collisionPadding={8} collisionBoundary={portal?.current ?? undefined} alignItemWithTrigger={false}>
           <Primitive.Popup className="dropdown-popup">
             <Options open={open}>

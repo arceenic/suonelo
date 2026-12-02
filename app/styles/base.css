@@ -19,11 +19,15 @@
 
 html {
   color-scheme: light dark;
+  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 body {
   margin: 0;
   font: 400 14px "Space Grotesk Variable", "Segoe UI", system-ui, sans-serif;
+  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 h1, h2, h3, p {
@@ -141,6 +145,7 @@ summary:focus-visible {
   border: 1px solid var(--line);
   border-radius: 11px;
   overflow: hidden;
+  overflow: clip;
 }
 
 .empty {
