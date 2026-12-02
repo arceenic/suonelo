@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     app::{App, AppState},
-    qobuz::{Credentials, explore::ExploreCategory},
+    qobuz::{Credentials, explore::{ExploreCategory, ExploreItemKind}},
 };
 use futures_util::stream::{self, StreamExt};
 use std::{
@@ -40,13 +40,13 @@ pub(crate) fn spawn_prefetch(app: Arc<App>, state: &AppState) {
     });
 }
 
-pub(super) fn spawn_artwork_prefetch(app: Arc<App>, urls: Vec<String>, epoch: u64, cancel: CancellationToken) {
-    if app.handle.get().is_none() || urls.is_empty() {
+pub(super) fn spawn_artwork_prefetch(app: Arc<App>, targets: Vec<(String, bool)>, epoch: u64, cancel: CancellationToken) {
+    if app.handle.get().is_none() || targets.is_empty() {
         return;
     }
     let tracker = app.tasks.clone();
     tracker.spawn(async move {
-        prefetch_artwork_urls(app, urls, epoch, cancel).await;
+        prefetch_artwork_urls(app, targets, epoch, cancel).await;
     });
 }
 
@@ -65,7 +65,7 @@ async fn run_prefetch(
         .unwrap_or_default();
 
     let mut present = HashSet::new();
-    let mut artwork_urls = Vec::new();
+    let mut artwork_targets: Vec<(String, bool)> = Vec::new();
     if !hydrated.is_empty() {
         let mut state = app.state();
         if state.account_epoch != epoch || state.closing {
@@ -75,8 +75,10 @@ async fn run_prefetch(
         for record in hydrated {
             present.insert(record.category);
             for item in &record.items {
-                if let Some(url) = &item.artwork {
-                    artwork_urls.push(url.clone());
+                let is_pl = item.kind == ExploreItemKind::Playlist;
+                let url = if is_pl { item.detail_artwork.as_ref().or(item.artwork.as_ref()) } else { item.artwork.as_ref() };
+                if let Some(url) = url {
+                    artwork_targets.push((url.clone(), is_pl));
                 }
             }
             state.explore.hydrate_feed(
@@ -100,7 +102,7 @@ async fn run_prefetch(
         .collect();
 
     if !missing.is_empty() {
-        let fetched_urls = Arc::new(std::sync::Mutex::new(Vec::<(usize, Vec<String>)>::new()));
+        let fetched_urls = Arc::new(std::sync::Mutex::new(Vec::<(usize, Vec<(String, bool)>)>::new()));
         let results_urls = fetched_urls.clone();
         stream::iter(missing.into_iter().enumerate())
             .for_each_concurrent(FEED_PREFETCH_CONCURRENCY, |(idx, category)| {
@@ -122,7 +124,14 @@ async fn run_prefetch(
                     let Ok((items, total, next_offset, has_more)) = fetched else {
                         return;
                     };
-                    let urls: Vec<String> = items.iter().filter_map(|i| i.artwork.clone()).collect();
+                    let urls: Vec<(String, bool)> = items
+                        .iter()
+                        .filter_map(|i| {
+                            let is_pl = i.kind == ExploreItemKind::Playlist;
+                            let url = if is_pl { i.detail_artwork.as_ref().or(i.artwork.as_ref()) } else { i.artwork.as_ref() }?;
+                            Some((url.clone(), is_pl))
+                        })
+                        .collect();
                     let record = CachedFeedRecord {
                         category,
                         genres: Vec::new(),
@@ -162,37 +171,37 @@ async fn run_prefetch(
         if let Ok(mut batches) = fetched_urls.lock() {
             batches.sort_by_key(|(idx, _)| *idx);
             for (_, urls) in batches.drain(..) {
-                artwork_urls.extend(urls);
+                artwork_targets.extend(urls);
             }
         }
     }
 
     // Phase 3: Silently prefetch card cover art concurrently into memory + SQLite.
-    prefetch_artwork_urls(app, artwork_urls, epoch, cancel).await;
+    prefetch_artwork_urls(app, artwork_targets, epoch, cancel).await;
 }
 
 async fn prefetch_artwork_urls(
     app: Arc<App>,
-    raw_urls: Vec<String>,
+    raw_targets: Vec<(String, bool)>,
     epoch: u64,
     cancel: CancellationToken,
 ) {
-    if raw_urls.is_empty() || cancel.is_cancelled() || app.stop.is_cancelled() {
+    if raw_targets.is_empty() || cancel.is_cancelled() || app.stop.is_cancelled() {
         return;
     }
     let mut seen = HashSet::new();
-    let unique: Vec<String> = raw_urls.into_iter().filter(|u| seen.insert(u.clone())).collect();
+    let unique: Vec<(String, bool)> = raw_targets.into_iter().filter(|t| seen.insert(t.clone())).collect();
     let storage = app.storage.clone();
-    let check_urls = unique.clone();
-    let cached_hashes = tokio::task::spawn_blocking(move || cache::existing_artwork_hashes(&storage, &check_urls))
+    let check_targets = unique.clone();
+    let cached_hashes = tokio::task::spawn_blocking(move || cache::existing_artwork_hashes(&storage, &check_targets))
         .await
         .unwrap_or_default();
 
-    let to_fetch: Vec<String> = unique
+    let to_fetch: Vec<(String, bool)> = unique
         .into_iter()
-        .filter(|url| {
-            !cached_hashes.contains(&cache::artwork_hash(url, false))
-                && app.media.cached_thumbnail(url, false).is_none()
+        .filter(|(url, hires)| {
+            !cached_hashes.contains(&cache::artwork_hash(url, *hires))
+                && app.media.cached_thumbnail(url, *hires).is_none()
         })
         .collect();
 
@@ -201,7 +210,7 @@ async fn prefetch_artwork_urls(
     }
 
     stream::iter(to_fetch)
-        .for_each_concurrent(ARTWORK_PREFETCH_CONCURRENCY, |url| {
+        .for_each_concurrent(ARTWORK_PREFETCH_CONCURRENCY, |(url, hires)| {
             let app = app.clone();
             let cancel = cancel.clone();
             async move {
@@ -223,13 +232,15 @@ async fn prefetch_artwork_urls(
                     biased;
                     _ = cancel.cancelled() => return,
                     _ = app.stop.cancelled() => return,
-                    img = app.media.thumbnail(&url) => img,
+                    img = async {
+                        if hires { app.media.hires_thumbnail(&url).await } else { app.media.thumbnail(&url).await }
+                    } => img,
                 };
                 if let Some(data_uri) = image {
                     let storage = app.storage.clone();
                     let data = data_uri.as_ref().to_owned();
                     let _ = tokio::task::spawn_blocking(move || {
-                        cache::save_artwork(&storage, &url, false, &data);
+                        cache::save_artwork(&storage, &url, hires, &data);
                     })
                     .await;
                 }

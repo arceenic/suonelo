@@ -87,7 +87,7 @@
   width: 100%;
   aspect-ratio: 512 / 243;
   overflow: hidden;
-  border-radius: clamp(12px, 4.69cqi, 24px);
+  border-radius: 14px;
   background: var(--side);
   will-change: transform;
   backface-visibility: hidden;
@@ -209,6 +209,12 @@
   background: #b6b6b6;
 }
 
+.playlist-card-download {
+  pointer-events: none;
+}
+.playlist-card:is(:hover, :focus-within) .playlist-card-download {
+  pointer-events: auto;
+}
 #app .playlist-card-download {
   position: relative;
   z-index: 12;
@@ -221,11 +227,9 @@
   border-radius: 999px;
   background: transparent;
   color: #fff;
-  pointer-events: none;
   cursor: pointer;
   transition: transform 150ms ease, opacity 150ms ease;
 }
-.playlist-card:is(:hover, :focus-within) .playlist-card-download { pointer-events: auto; }
 #app .playlist-card-download:hover:not(:disabled) {
   background: transparent;
   transform: scale(1.1);

@@ -215,7 +215,11 @@ pub async fn feed(app: &Arc<App>, request: ExploreFeedRequest) -> Result<Explore
         if let Some(rec) = db_hit {
             let mut state = app.state();
             state.explore.check(request.sequence)?;
-            let urls: Vec<String> = rec.items.iter().filter_map(|i| i.artwork.clone()).collect();
+            let targets: Vec<(String, bool)> = rec.items.iter().filter_map(|i| {
+                let is_pl = i.kind == ExploreItemKind::Playlist;
+                let url = if is_pl { i.detail_artwork.as_ref().or(i.artwork.as_ref()) } else { i.artwork.as_ref() }?;
+                Some((url.clone(), is_pl))
+            }).collect();
             state.explore.store_feed(
                 rec.category,
                 rec.genres.clone(),
@@ -226,7 +230,7 @@ pub async fn feed(app: &Arc<App>, request: ExploreFeedRequest) -> Result<Explore
                 Instant::now(),
             );
             drop(state);
-            prefetch::spawn_artwork_prefetch(app.clone(), urls, epoch, acct_cancel);
+            prefetch::spawn_artwork_prefetch(app.clone(), targets, epoch, acct_cancel);
             return Ok(ExploreFeed {
                 category: rec.category,
                 genres: rec.genres,
@@ -243,7 +247,11 @@ pub async fn feed(app: &Arc<App>, request: ExploreFeedRequest) -> Result<Explore
         _ = stop.cancelled() => return Err(stale()),
         res = fetch_feed_batch(app, request.category, &genres, request.offset, &account) => res?,
     };
-    let urls: Vec<String> = items.iter().filter_map(|i| i.artwork.clone()).collect();
+    let targets: Vec<(String, bool)> = items.iter().filter_map(|i| {
+        let is_pl = i.kind == ExploreItemKind::Playlist;
+        let url = if is_pl { i.detail_artwork.as_ref().or(i.artwork.as_ref()) } else { i.artwork.as_ref() }?;
+        Some((url.clone(), is_pl))
+    }).collect();
     let db_record = {
         let mut state = app.state();
         state.explore.check(request.sequence)?;
@@ -274,8 +282,8 @@ pub async fn feed(app: &Arc<App>, request: ExploreFeedRequest) -> Result<Explore
         let storage = app.storage.clone();
         let _ = tokio::task::spawn_blocking(move || cache::save_feed(&storage, &fp, &record)).await;
     }
-    if !urls.is_empty() {
-        prefetch::spawn_artwork_prefetch(app.clone(), urls, epoch, acct_cancel);
+    if !targets.is_empty() {
+        prefetch::spawn_artwork_prefetch(app.clone(), targets, epoch, acct_cancel);
     }
     Ok(ExploreFeed {
         category: request.category,
@@ -377,36 +385,37 @@ async fn fetch_detail_uncancelled(
 }
 
 pub async fn artwork(app: &App, kind: ExploreItemKind, id: String, hires: bool) -> Result<Option<String>> {
+    let effective_hires = hires || kind == ExploreItemKind::Playlist;
     let (url, cancel) = {
         let state = app.state();
         state.ensure_open()?;
-        (state.explore.artwork_url(kind, &id, hires), state.account_cancel.clone())
+        (state.explore.artwork_url(kind, &id, effective_hires), state.account_cancel.clone())
     };
     let Some(url) = url else { return Ok(None) };
-    if let Some(hit) = app.media.cached_thumbnail(&url, hires) {
+    if let Some(hit) = app.media.cached_thumbnail(&url, effective_hires) {
         return Ok(hit.map(|v| v.as_ref().to_owned()));
     }
     let storage = app.storage.clone();
     let lookup_url = url.clone();
-    let db_hit = tokio::task::spawn_blocking(move || cache::load_artwork(&storage, &lookup_url, hires))
+    let db_hit = tokio::task::spawn_blocking(move || cache::load_artwork(&storage, &lookup_url, effective_hires))
         .await
         .ok()
         .flatten();
     if let Some(data_uri) = db_hit {
-        app.media.seed_thumbnail(&url, hires, Arc::from(data_uri.as_str()));
+        app.media.seed_thumbnail(&url, effective_hires, Arc::from(data_uri.as_str()));
         return Ok(Some(data_uri));
     }
     let image = tokio::select! {
         _ = cancel.cancelled() => return Err(stale()),
         image = async {
-            if hires { app.media.hires_thumbnail(&url).await } else { app.media.thumbnail(&url).await }
+            if effective_hires { app.media.hires_thumbnail(&url).await } else { app.media.thumbnail(&url).await }
         } => image,
     };
     if let Some(data) = &image {
         let storage = app.storage.clone();
         let save_url = url;
         let save_data = data.as_ref().to_owned();
-        let _ = tokio::task::spawn_blocking(move || cache::save_artwork(&storage, &save_url, hires, &save_data)).await;
+        let _ = tokio::task::spawn_blocking(move || cache::save_artwork(&storage, &save_url, effective_hires, &save_data)).await;
     }
     Ok(image.map(|v| v.as_ref().to_owned()))
 }

@@ -62,7 +62,7 @@ function PlaylistCard({
   const ariaLabel = [item.title, tracks, minutes].filter(Boolean).join(", ");
   return (
     <article className="playlist-card">
-      <CoverArt item={item} artwork={artwork} loadArtwork={loadArtwork} />
+      <CoverArt item={item} artwork={artwork} loadArtwork={loadArtwork} hires />
       <div className="playlist-card-scrim" aria-hidden="true" />
       <button type="button" className="playlist-card-trigger" aria-label={ariaLabel}
         data-feature-id={item.id} onClick={open} />
@@ -244,7 +244,7 @@ export function Explore({
             className={explore.category === "playlists" ? "playlist-shelf" : "search-results cards preview-release-shelf"}>
             {items.map(item => (
               <ExploreCard key={exploreKey(item.kind, item.id)} item={item}
-                artwork={explore.artwork[exploreArtworkKey(item.kind, item.id, false)]}
+                artwork={explore.artwork[exploreArtworkKey(item.kind, item.id, item.kind === "playlist")]}
                 loadArtwork={explore.loadArtwork}
                 open={() => explore.openItem(item)} award={explore.category === "awards"} submitting={explore.submitting}
                 download={() => void explore.submit(item, "downloads", undefined, true)} />

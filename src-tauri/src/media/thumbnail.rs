@@ -12,8 +12,8 @@ use url::Url;
 use super::{Media, assets::image_data_info};
 
 const MAX_IMAGE_BYTES: usize = 512 * 1024;
-const MAX_HIRES_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_CACHED_BYTES: usize = 24 * 1024 * 1024;
+const MAX_HIRES_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 256;
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -171,7 +171,7 @@ impl Media {
     }
 
     pub async fn hires_thumbnail(&self, source: &str) -> Option<Arc<str>> {
-        self.thumbnail_bounded(source, b"hires:", MAX_HIRES_IMAGE_BYTES, 2_400).await
+        self.thumbnail_bounded(source, b"hires:", MAX_HIRES_IMAGE_BYTES, 4_096).await
     }
 
     async fn thumbnail_bounded(

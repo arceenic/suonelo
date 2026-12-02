@@ -171,17 +171,10 @@ fn playlist_artwork_fields(value: &Value, fields: &[&str]) -> Option<String> {
     thumbnail_source(value).and_then(|s| validate_qobuz_artwork_url(&s))
 }
 
-fn playlist_card_artwork(value: &Value) -> Option<String> {
-    playlist_artwork_fields(
-        value,
-        &["image_rectangle_mini", "images300", "images150", "image_rectangle", "images"],
-    )
-}
-
 fn playlist_hires_artwork(value: &Value) -> Option<String> {
     playlist_artwork_fields(
         value,
-        &["image_rectangle", "image_rectangle_mini", "images300", "images", "images150"],
+        &["image_rectangle", "images", "images300", "image_rectangle_mini", "images150"],
     )
 }
 
@@ -222,8 +215,7 @@ fn parse_album_item(value: &Value) -> Option<ExploreItem> {
 
 fn parse_playlist_item(value: &Value) -> Option<ExploreItem> {
     let first_genre = value["genres"].as_array().and_then(|g| g.first());
-    let artwork = playlist_card_artwork(value);
-    let detail_artwork = playlist_hires_artwork(value).or_else(|| artwork.clone());
+    let artwork = playlist_hires_artwork(value);
     Some(ExploreItem {
         id: identity(&value["id"])?, kind: ExploreItemKind::Playlist,
         title: clean_text(&value["name"]).or_else(|| clean_text(&value["title"]))?,
@@ -233,8 +225,8 @@ fn parse_playlist_item(value: &Value) -> Option<ExploreItem> {
         track_count: u32_value(&value["tracks_count"]), duration: u32_value(&value["duration"]),
         bit_depth: None, sample_rate: None, hires: None, explicit: None, streamable: None,
         description: nonempty(&value["description"]).and_then(strip_html),
+        detail_artwork: artwork.clone(),
         artwork,
-        detail_artwork,
     })
 }
 
@@ -433,7 +425,7 @@ mod tests {
         assert_eq!(pl_page.items[0].kind, ExploreItemKind::Playlist);
         assert_eq!(pl_page.items[0].genre.as_deref(), Some("Jazz"));
         assert_eq!(pl_page.items[0].description.as_deref(), Some("Smooth evening picks & ballads."));
-        assert_eq!(pl_page.items[0].artwork.as_deref(), Some("https://static.qobuz.com/img/rect-mini.jpg"));
+        assert_eq!(pl_page.items[0].artwork.as_deref(), Some("https://static.qobuz.com/img/rect-hires.jpg"));
         assert_eq!(pl_page.items[0].detail_artwork.as_deref(), Some("https://static.qobuz.com/img/rect-hires.jpg"));
         assert!(pl_page.items[1].artwork.is_none());
         assert!(validate_qobuz_artwork_url("https://user:pass@static.qobuz.com/a.jpg").is_none());

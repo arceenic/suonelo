@@ -75,6 +75,11 @@ impl From<&ExploreItem> for StoredExploreItem {
 
 impl From<StoredExploreItem> for ExploreItem {
     fn from(s: StoredExploreItem) -> Self {
+        let artwork = if s.kind == ExploreItemKind::Playlist {
+            s.detail_artwork.clone().or(s.artwork)
+        } else {
+            s.artwork
+        };
         Self {
             id: s.id,
             kind: s.kind,
@@ -93,7 +98,7 @@ impl From<StoredExploreItem> for ExploreItem {
             explicit: s.explicit,
             streamable: s.streamable,
             description: s.description,
-            artwork: s.artwork,
+            artwork,
             detail_artwork: s.detail_artwork,
         }
     }
@@ -303,11 +308,11 @@ pub(super) fn load_artwork(storage: &Storage, url: &str, hires: bool) -> Option<
         .flatten()
 }
 
-pub(super) fn existing_artwork_hashes(storage: &Storage, urls: &[String]) -> HashSet<String> {
-    if urls.is_empty() {
+pub(super) fn existing_artwork_hashes(storage: &Storage, items: &[(String, bool)]) -> HashSet<String> {
+    if items.is_empty() {
         return HashSet::new();
     }
-    let hashes: HashSet<String> = urls.iter().map(|u| artwork_hash(u, false)).collect();
+    let hashes: HashSet<String> = items.iter().map(|(u, h)| artwork_hash(u, *h)).collect();
     let cutoff = now_secs().saturating_sub(EXPLORE_CACHE_TTL_SECS);
     storage
         .with_db(|db| {
