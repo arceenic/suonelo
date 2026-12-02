@@ -10,7 +10,7 @@ function Options({ children, open }: { children: ReactNode; open: boolean }) {
 }
 
 export function AnimatedSelect<T extends string | number>({
-  label, items, value, change, disabled, portal, wide, compact, modal,
+  label, items, value, change, disabled, portal, wide, compact, modal = false,
 }: {
   label: string; items: readonly { value: T; label: string }[]; value: T;
   change: (value: T) => void; disabled?: boolean;

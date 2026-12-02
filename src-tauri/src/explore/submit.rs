@@ -51,11 +51,7 @@ fn build_requests(state: &AppState, req: &ExploreSubmissionRequest) -> Result<Ve
         }
         return Ok(vec![entry]);
     }
-    let detail_tracks = state
-        .explore
-        .details
-        .get(&(req.kind, req.id.clone()))
-        .map(|d| &d.value.tracks);
+    let detail_tracks = state.explore.detail_tracks(req.kind, &req.id);
     req.track_ids
         .iter()
         .map(|tid| {

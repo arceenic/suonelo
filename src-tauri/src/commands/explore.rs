@@ -5,7 +5,7 @@ use crate::{
         ExploreDetail, ExploreDetailRequest, ExploreFeed, ExploreFeedRequest,
         ExploreSubmissionReport, ExploreSubmissionRequest,
     },
-    qobuz::explore::ExploreItemKind,
+    qobuz::explore::{ExploreCategory, ExploreItemKind},
 };
 
 #[tauri::command]
@@ -13,7 +13,15 @@ pub async fn explore_feed(
     app: Managed<'_>,
     request: ExploreFeedRequest,
 ) -> Result<ExploreFeed> {
-    crate::explore::feed(&app, request).await
+    crate::explore::feed(app.inner(), request).await
+}
+
+#[tauri::command]
+pub async fn explore_empty_categories(
+    app: Managed<'_>,
+    genres: Option<Vec<u32>>,
+) -> Result<Vec<ExploreCategory>> {
+    crate::explore::empty_categories(&app, genres.unwrap_or_default()).await
 }
 
 #[tauri::command]

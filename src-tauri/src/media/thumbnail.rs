@@ -143,6 +143,28 @@ enum LookupResult {
 }
 
 impl Media {
+    fn thumbnail_key(source: &str, key_prefix: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(key_prefix);
+        hasher.update(source.as_bytes());
+        hasher.finalize().into()
+    }
+
+    pub fn cached_thumbnail(&self, source: &str, hires: bool) -> Option<Option<Arc<str>>> {
+        let _url = source_url(source)?;
+        let prefix: &[u8] = if hires { b"hires:" } else { b"" };
+        self.thumbnails.get(&Self::thumbnail_key(source, prefix))
+    }
+
+    pub fn seed_thumbnail(&self, source: &str, hires: bool, data_uri: Arc<str>) {
+        if source_url(source).is_none() {
+            return;
+        }
+        let prefix: &[u8] = if hires { b"hires:" } else { b"" };
+        self.thumbnails
+            .put(Self::thumbnail_key(source, prefix), Some(data_uri));
+    }
+
     /// The webview only receives a bounded image data URI, never its source URL.
     pub async fn thumbnail(&self, source: &str) -> Option<Arc<str>> {
         self.thumbnail_bounded(source, b"", MAX_IMAGE_BYTES, 1_200).await
@@ -160,10 +182,7 @@ impl Media {
         max_dim: u32,
     ) -> Option<Arc<str>> {
         let url = source_url(source)?;
-        let mut hasher = Sha256::new();
-        hasher.update(key_prefix);
-        hasher.update(source.as_bytes());
-        let key: [u8; 32] = hasher.finalize().into();
+        let key = Self::thumbnail_key(source, key_prefix);
         if let Some(image) = self.thumbnails.get(&key) {
             return image;
         }

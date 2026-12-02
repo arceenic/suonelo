@@ -546,11 +546,12 @@ struct StorageConnection {
     db: Connection,
 }
 
+#[derive(Clone)]
 pub struct Storage {
     inner: Arc<Mutex<Option<StorageConnection>>>,
 }
 
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 impl Storage {
     pub fn pending() -> Self {
@@ -832,6 +833,7 @@ fn ensure_schema(db: &mut Connection) -> Result<()> {
         media::migrate_replacement_receipts(&tx).map_err(AppError::database)?;
         crate::search::activity::migrate(&tx, version).map_err(AppError::database)?;
         crate::search::recent::migrate(&tx).map_err(AppError::database)?;
+        crate::explore::migrate_cache(&tx).map_err(AppError::database)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(AppError::database)?;
         tx.commit().map_err(AppError::database)?;

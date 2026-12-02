@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, type ComponentProps } from "react";
 
-export function MovingChoices({ value, className, children, ref, ...group }: ComponentProps<"div"> & {
+export function MovingChoices({ value, layoutKey, className, children, ref, ...group }: ComponentProps<"div"> & {
   value: string | number;
+  layoutKey?: string | number;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const highlight = useRef<HTMLSpanElement>(null);
@@ -21,7 +22,7 @@ export function MovingChoices({ value, className, children, ref, ...group }: Com
     observer.observe(element);
     observer.observe(selected);
     return () => observer.disconnect();
-  }, [value]);
+  }, [value, layoutKey]);
   return <div ref={ref} {...group}>
     <div ref={container} className={className}>
       <span className="choice-highlight" ref={highlight} aria-hidden />

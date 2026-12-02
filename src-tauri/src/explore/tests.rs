@@ -190,3 +190,75 @@ async fn submit_delegates_through_queue_enqueue_grouped_and_bookmarks() {
     app.state().queue.clear_downloads();
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categories() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::initialize_root(dir.path().to_path_buf()).unwrap();
+    {
+        let mut state = app.state();
+        state.account = Some(Credentials::default());
+        state.fingerprint = Some("acct-fp-1".into());
+    }
+
+    let populated = cache::CachedFeedRecord {
+        category: ExploreCategory::Playlists,
+        genres: vec![],
+        items: vec![sample_album("pl1", "Warm Tape")],
+        total: Some(1),
+        next_offset: 1,
+        has_more: false,
+    };
+    let empty_awards = cache::CachedFeedRecord {
+        category: ExploreCategory::Awards,
+        genres: vec![],
+        items: vec![],
+        total: Some(0),
+        next_offset: 0,
+        has_more: false,
+    };
+    cache::save_feed(&app.storage, "acct-fp-1", &populated);
+    cache::save_feed(&app.storage, "acct-fp-1", &empty_awards);
+    cache::save_artwork(
+        &app.storage,
+        "https://static.qobuz.com/images/cover.jpg",
+        false,
+        "data:image/png;base64,iVBORw0KGgo=",
+    );
+
+    // Account isolation: another fingerprint must not see acct-fp-1 feeds.
+    assert!(cache::load_feed(&app.storage, "acct-fp-2", ExploreCategory::Playlists, &[]).is_none());
+
+    // empty_categories hydrates from SQLite and reports Awards as empty while Playlists is populated.
+    let empty = empty_categories(&app, vec![]).await.unwrap();
+    assert_eq!(empty, vec![ExploreCategory::Awards]);
+
+    // explore::feed serves directly from SQLite/memory cache without hitting Qobuz.
+    let loaded = feed(
+        &app,
+        ExploreFeedRequest {
+            sequence: 10,
+            category: ExploreCategory::Playlists,
+            genres: vec![],
+            offset: 0,
+            refresh: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(loaded.cached);
+    assert_eq!(loaded.items.len(), 1);
+    assert_eq!(loaded.items[0].id, "pl1");
+
+    // explore::artwork serves directly from SQLite artwork cache and seeds in-memory cache.
+    let art = artwork(&app, ExploreItemKind::Album, "pl1".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(art.as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
+    assert!(app.media.cached_thumbnail("https://static.qobuz.com/images/cover.jpg", false).is_some());
+
+    cache::clear_feeds(&app.storage);
+    assert!(cache::load_feed(&app.storage, "acct-fp-1", ExploreCategory::Playlists, &[]).is_none());
+
+    app.shutdown().await;
+}

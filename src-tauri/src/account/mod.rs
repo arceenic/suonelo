@@ -96,6 +96,7 @@ pub(crate) fn finish_vault_reset(app: &App, state: &mut AppState) -> Result<Acco
     let status = state.account_status();
     app.emit_account(status.clone());
     app.storage.save_bookmarks(state.bookmarks.values())?;
+    crate::explore::clear_cached_feeds(&app.storage);
     Ok(status)
 }
 
@@ -582,6 +583,7 @@ pub(crate) fn activate_candidate(
     let status = state.account_status();
     app.emit_account(status.clone());
     app.wake_scheduler();
+    crate::explore::spawn_prefetch(app.clone(), state);
     status
 }
 

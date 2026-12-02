@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { Notify } from "@/components/toast";
 import {
@@ -25,6 +26,7 @@ export function useExplore({
   beforeQueue?: () => Promise<void>; initialCategory?: ExploreCategory;
 }) {
   const [category, setCategory] = useState<ExploreCategory>(initialCategory);
+  const [emptyCategories, setEmptyCategories] = useState<ExploreCategory[]>([]);
   const [genres, setGenres] = useState<SearchGenre[]>([]);
   const [selectedGenres, setSelectedGenres] = useState<number[]>([]);
   const [genresOpen, setGenresOpen] = useState(false);
@@ -50,12 +52,19 @@ export function useExplore({
   const shelfScroll = useRef(0);
   const loadingMoreRef = useRef(false);
   const feedRef = useRef<ExploreFeed | undefined>(undefined);
+  const emptyRef = useRef<ExploreCategory[]>([]);
+  const categoryRef = useRef<ExploreCategory>(category);
+  const genresRef = useRef<number[]>(selectedGenres);
   const artworkRef = useRef<Record<string, string | null>>({});
   const artworkInFlight = useRef(new Set<string>());
   const accountReady = account === undefined || account.state === "ready";
   const accountEpoch = account?.epoch ?? 0;
 
   feedRef.current = feed;
+  emptyRef.current = emptyCategories;
+  categoryRef.current = category;
+  genresRef.current = selectedGenres;
+
   const nextSeq = () => (seq.current = Math.max(Date.now() * 1000, seq.current + 1));
 
   const resetDetail = useCallback((item?: ExploreItem) => {
@@ -73,13 +82,55 @@ export function useExplore({
       const result = await desktop.exploreFeed({
         sequence: request, category: cat, genres: genreIds, offset: 0, refresh: isRefresh,
       });
-      if (seq.current === request) setFeed(result);
+      if (seq.current !== request) return;
+      if (result.items.length === 0) {
+        const nextEmpty = emptyRef.current.includes(cat) ? emptyRef.current : [...emptyRef.current, cat];
+        emptyRef.current = nextEmpty;
+        setEmptyCategories(nextEmpty);
+        const fallback = exploreCategories.find(entry => !nextEmpty.includes(entry.id));
+        if (fallback && fallback.id !== cat) {
+          setCategory(fallback.id);
+          setFeed(undefined);
+          void fetchFeed(fallback.id, genreIds, false);
+          return;
+        }
+        setFeed(result);
+      } else {
+        if (emptyRef.current.includes(cat)) {
+          const nextEmpty = emptyRef.current.filter(id => id !== cat);
+          emptyRef.current = nextEmpty;
+          setEmptyCategories(nextEmpty);
+        }
+        setFeed(result);
+      }
     } catch (err) {
       if (seq.current === request && errorCode(err) !== "explore_cancelled") setError(errorMessage(err));
     } finally {
       if (seq.current === request) { setLoading(false); setRefreshing(false); }
     }
   }, []);
+
+  const syncEmptyCategories = useCallback(async (genreIds: number[]) => {
+    try {
+      const known = await desktop.exploreEmptyCategories(genreIds);
+      if (!Array.isArray(known)) return;
+      const merged = Array.from(new Set([...emptyRef.current, ...known]));
+      if (merged.length !== emptyRef.current.length || merged.some((id, i) => emptyRef.current[i] !== id)) {
+        emptyRef.current = merged;
+        setEmptyCategories(merged);
+      }
+      if (merged.includes(categoryRef.current)) {
+        const fallback = exploreCategories.find(entry => !merged.includes(entry.id));
+        if (fallback) {
+          setCategory(fallback.id);
+          setFeed(undefined);
+          void fetchFeed(fallback.id, genreIds, false);
+        }
+      }
+    } catch {
+      // Non-critical availability sync; individual feed fetches still hide empty tabs.
+    }
+  }, [fetchFeed]);
 
   const loadMore = useCallback(async () => {
     const current = feedRef.current;
@@ -150,14 +201,22 @@ export function useExplore({
 
   useEffect(() => {
     artworkRef.current = {}; artworkInFlight.current.clear(); setArtwork({}); resetDetail();
+    emptyRef.current = []; setEmptyCategories([]);
     if (!accountReady) {
       nextSeq(); setFeed(undefined); setError(""); setLoadMoreError(""); setLoadingMore(false); setGenresOpen(false);
       return;
     }
     let mounted = true;
     void loadSearchGenres().then(value => { if (mounted) setGenres(value); }).catch(() => undefined);
+    void syncEmptyCategories(selectedGenres);
     void fetchFeed(category, selectedGenres);
-    return () => { mounted = false; };
+    let stopListen: (() => void) | undefined;
+    void listen("explore-updated", () => {
+      if (mounted) void syncEmptyCategories(genresRef.current);
+    }).then(unlisten => {
+      if (mounted) stopListen = unlisten; else unlisten();
+    }).catch(() => undefined);
+    return () => { mounted = false; stopListen?.(); };
   }, [accountReady, accountEpoch]);
 
   useLayoutEffect(() => {
@@ -180,6 +239,8 @@ export function useExplore({
 
   const changeGenres = (ids: number[]) => {
     setSelectedGenres(ids); setFeed(undefined); setLoadMoreError(""); setLoadingMore(false);
+    emptyRef.current = []; setEmptyCategories([]);
+    void syncEmptyCategories(ids);
     void fetchFeed(category, ids);
   };
 
@@ -213,15 +274,22 @@ export function useExplore({
     }
   };
 
+  const visibleCategories = useMemo(
+    () => exploreCategories.filter(entry => !emptyCategories.includes(entry.id)),
+    [emptyCategories],
+  );
   const visibleFeed = feed?.category === category ? feed : undefined;
   const genreLabels = useMemo(() => new Map(genres.map(genre => [genre.id, genre.label])), [genres]);
   return {
-    accountReady, category, genres, genreLabels, selectedGenres, genresOpen, setGenresOpen,
+    accountReady, category, visibleCategories, genres, genreLabels, selectedGenres, genresOpen, setGenresOpen,
     feed: visibleFeed, loading, loadingMore, loadMoreError, refreshing, error, openingItem, detail, detailLoading, detailError,
     selectedTracks, setSelectedTracks, wholeItem, setWholeItem, submitting, artwork,
     previewEligible: isPreviewEligible(account), shelf, titleRef,
     selectCategory, changeGenres, openItem, back, loadArtwork, loadMore, submit,
-    refresh: () => void fetchFeed(category, selectedGenres, true),
+    refresh: () => {
+      emptyRef.current = []; setEmptyCategories([]);
+      void fetchFeed(category, selectedGenres, true);
+    },
     retryDetail: () => { if (openingItem) void loadDetail(openingItem); },
   };
 }

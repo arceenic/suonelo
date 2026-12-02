@@ -1,7 +1,13 @@
+mod cache;
+mod prefetch;
+mod session;
 mod submit;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cache::{clear_feeds as clear_cached_feeds, migrate as migrate_cache};
+pub(crate) use prefetch::spawn_prefetch;
+pub use session::ExploreSession;
 pub use submit::{ExploreSubmissionReport, ExploreSubmissionRequest, submit};
 
 use crate::{
@@ -15,188 +21,17 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     future::Future,
+    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio_util::sync::CancellationToken;
 
 const FEED_TTL: Duration = Duration::from_secs(600);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_ALBUM_TRACKS: usize = 500;
 const MAX_PLAYLIST_TRACKS: usize = 1_000;
 const MAX_EMPTY_PAGE_SKIPS: usize = 2;
-
-struct CachedEntry<T> {
-    value: T,
-    fetched_at: Instant,
-}
-
-#[derive(Clone)]
-struct CachedFeed {
-    items: Vec<ExploreItem>,
-    total: Option<usize>,
-    next_offset: usize,
-    has_more: bool,
-}
-
-#[derive(Default)]
-pub struct ExploreSession {
-    sequence: u64,
-    cancel: CancellationToken,
-    feeds: HashMap<(ExploreCategory, Vec<u32>), CachedEntry<CachedFeed>>,
-    details: HashMap<(ExploreItemKind, String), CachedEntry<ExploreDetail>>,
-    artwork: HashMap<(ExploreItemKind, String), String>,
-    detail_artwork: HashMap<(ExploreItemKind, String), String>,
-}
-
-impl ExploreSession {
-    pub fn clear(&mut self) {
-        self.cancel.cancel();
-        self.cancel = CancellationToken::new();
-        self.feeds.clear();
-        self.details.clear();
-        self.artwork.clear();
-        self.detail_artwork.clear();
-    }
-
-    fn start(&mut self, sequence: u64) -> Result<CancellationToken> {
-        if sequence <= self.sequence {
-            return Err(stale());
-        }
-        self.sequence = sequence;
-        self.cancel.cancel();
-        self.cancel = CancellationToken::new();
-        Ok(self.cancel.clone())
-    }
-
-    fn check(&self, sequence: u64) -> Result<()> {
-        (sequence == self.sequence && !self.cancel.is_cancelled()).then_some(()).ok_or_else(stale)
-    }
-
-    fn record_artwork(&mut self, item: &ExploreItem) {
-        if let Some(url) = &item.artwork {
-            self.artwork.insert((item.kind, item.id.clone()), url.clone());
-        }
-        if let Some(url) = &item.detail_artwork {
-            self.detail_artwork.insert((item.kind, item.id.clone()), url.clone());
-        }
-    }
-
-    fn cached_feed(&mut self, cat: ExploreCategory, genres: &[u32], now: Instant) -> Option<ExploreFeed> {
-        let key = (cat, genres.to_vec());
-        let entry = self.feeds.get(&key)?;
-        if now.duration_since(entry.fetched_at) >= FEED_TTL {
-            self.feeds.remove(&key);
-            return None;
-        }
-        Some(ExploreFeed {
-            category: cat,
-            genres: key.1,
-            items: entry.value.items.clone(),
-            total: entry.value.total,
-            next_offset: entry.value.next_offset,
-            has_more: entry.value.has_more,
-            cached: true,
-        })
-    }
-
-    fn store_feed(
-        &mut self,
-        cat: ExploreCategory,
-        genres: Vec<u32>,
-        items: Vec<ExploreItem>,
-        total: Option<usize>,
-        next_offset: usize,
-        has_more: bool,
-        now: Instant,
-    ) {
-        for item in &items {
-            self.record_artwork(item);
-        }
-        self.feeds.insert(
-            (cat, genres),
-            CachedEntry { value: CachedFeed { items, total, next_offset, has_more }, fetched_at: now },
-        );
-    }
-
-    fn append_feed(
-        &mut self,
-        cat: ExploreCategory,
-        genres: Vec<u32>,
-        page_items: &[ExploreItem],
-        total: Option<usize>,
-        next_offset: usize,
-        has_more: bool,
-        now: Instant,
-    ) {
-        for item in page_items {
-            self.record_artwork(item);
-        }
-        let key = (cat, genres);
-        if let Some(entry) = self.feeds.get_mut(&key) {
-            let mut seen: HashSet<(ExploreItemKind, String)> =
-                entry.value.items.iter().map(|i| (i.kind, i.id.clone())).collect();
-            for item in page_items {
-                if seen.insert((item.kind, item.id.clone())) {
-                    entry.value.items.push(item.clone());
-                }
-            }
-            entry.value.total = total.or(entry.value.total);
-            entry.value.next_offset = next_offset;
-            entry.value.has_more = has_more;
-            entry.fetched_at = now;
-        } else {
-            self.feeds.insert(
-                key,
-                CachedEntry {
-                    value: CachedFeed { items: page_items.to_vec(), total, next_offset, has_more },
-                    fetched_at: now,
-                },
-            );
-        }
-    }
-
-    fn cached_detail(&mut self, kind: ExploreItemKind, id: &str, now: Instant) -> Option<ExploreDetail> {
-        let key = (kind, id.to_owned());
-        let entry = self.details.get(&key)?;
-        if now.duration_since(entry.fetched_at) >= FEED_TTL {
-            self.details.remove(&key);
-            return None;
-        }
-        Some(entry.value.clone())
-    }
-
-    fn store_detail(&mut self, detail: ExploreDetail, now: Instant) {
-        self.record_artwork(&detail.item);
-        self.details.insert(
-            (detail.item.kind, detail.item.id.clone()),
-            CachedEntry { value: detail, fetched_at: now },
-        );
-    }
-
-    fn find_item(&self, kind: ExploreItemKind, id: &str) -> Option<&ExploreItem> {
-        self.details
-            .get(&(kind, id.to_owned()))
-            .map(|e| &e.value.item)
-            .or_else(|| self.feeds.values().flat_map(|f| f.value.items.iter()).find(|i| i.kind == kind && i.id == id))
-    }
-
-    fn artwork_url(&self, kind: ExploreItemKind, id: &str, hires: bool) -> Option<String> {
-        if hires {
-            self.detail_artwork
-                .get(&(kind, id.to_owned()))
-                .cloned()
-                .or_else(|| self.find_item(kind, id).and_then(|i| i.detail_artwork.clone()))
-                .or_else(|| self.artwork_url(kind, id, false))
-        } else {
-            self.artwork
-                .get(&(kind, id.to_owned()))
-                .cloned()
-                .or_else(|| self.find_item(kind, id).and_then(|i| i.artwork.clone()))
-        }
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -307,9 +142,47 @@ async fn fetch_feed_batch(
     Ok((Vec::new(), None, offset, false))
 }
 
-pub async fn feed(app: &App, request: ExploreFeedRequest) -> Result<ExploreFeed> {
+pub async fn empty_categories(app: &App, genres: Vec<u32>) -> Result<Vec<ExploreCategory>> {
+    let genres = canonical_genres(genres)?;
+    let (account_fp, mut empty, in_mem_count) = {
+        let state = app.state();
+        state.ensure_open()?;
+        let now = Instant::now();
+        let empty = state.explore.known_empty_categories(&genres, now);
+        let in_mem = state.explore.fresh_feed_count(&genres, now);
+        (state.fingerprint.clone(), empty, in_mem)
+    };
+    if in_mem_count < prefetch::ALL_CATEGORIES.len()
+        && let Some(fp) = account_fp
+    {
+        let storage = app.storage.clone();
+        let g = genres.clone();
+        let rows = tokio::task::spawn_blocking(move || cache::load_all_feeds_for_genres(&storage, &fp, &g))
+            .await
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            let mut state = app.state();
+            let now = Instant::now();
+            for rec in rows {
+                state.explore.hydrate_feed(
+                    rec.category,
+                    rec.genres,
+                    rec.items,
+                    rec.total,
+                    rec.next_offset,
+                    rec.has_more,
+                    now,
+                );
+            }
+            empty = state.explore.known_empty_categories(&genres, now);
+        }
+    }
+    Ok(empty)
+}
+
+pub async fn feed(app: &Arc<App>, request: ExploreFeedRequest) -> Result<ExploreFeed> {
     let genres = canonical_genres(request.genres)?;
-    let (stop, account) = {
+    let (stop, account, account_fp, epoch, acct_cancel) = {
         let mut state = app.state();
         state.ensure_open()?;
         let account = require_account(&state)?;
@@ -320,35 +193,89 @@ pub async fn feed(app: &App, request: ExploreFeedRequest) -> Result<ExploreFeed>
         {
             return Ok(cached);
         }
-        (stop, account)
+        (
+            stop,
+            account,
+            state.fingerprint.clone(),
+            state.account_epoch,
+            state.account_cancel.clone(),
+        )
     };
+    if request.offset == 0
+        && !request.refresh
+        && let Some(fp) = account_fp.clone()
+    {
+        let storage = app.storage.clone();
+        let g = genres.clone();
+        let cat = request.category;
+        let db_hit = tokio::task::spawn_blocking(move || cache::load_feed(&storage, &fp, cat, &g))
+            .await
+            .ok()
+            .flatten();
+        if let Some(rec) = db_hit {
+            let mut state = app.state();
+            state.explore.check(request.sequence)?;
+            let urls: Vec<String> = rec.items.iter().filter_map(|i| i.artwork.clone()).collect();
+            state.explore.store_feed(
+                rec.category,
+                rec.genres.clone(),
+                rec.items.clone(),
+                rec.total,
+                rec.next_offset,
+                rec.has_more,
+                Instant::now(),
+            );
+            drop(state);
+            prefetch::spawn_artwork_prefetch(app.clone(), urls, epoch, acct_cancel);
+            return Ok(ExploreFeed {
+                category: rec.category,
+                genres: rec.genres,
+                items: rec.items,
+                total: rec.total,
+                next_offset: rec.next_offset,
+                has_more: rec.has_more,
+                cached: true,
+            });
+        }
+    }
     let (items, total, next_offset, has_more) = tokio::select! {
         biased;
         _ = stop.cancelled() => return Err(stale()),
         res = fetch_feed_batch(app, request.category, &genres, request.offset, &account) => res?,
     };
-    let mut state = app.state();
-    state.explore.check(request.sequence)?;
-    if request.offset == 0 {
-        state.explore.store_feed(
-            request.category,
-            genres.clone(),
-            items.clone(),
-            total,
-            next_offset,
-            has_more,
-            Instant::now(),
-        );
-    } else {
-        state.explore.append_feed(
-            request.category,
-            genres.clone(),
-            &items,
-            total,
-            next_offset,
-            has_more,
-            Instant::now(),
-        );
+    let urls: Vec<String> = items.iter().filter_map(|i| i.artwork.clone()).collect();
+    let db_record = {
+        let mut state = app.state();
+        state.explore.check(request.sequence)?;
+        if request.offset == 0 {
+            state.explore.store_feed(
+                request.category,
+                genres.clone(),
+                items.clone(),
+                total,
+                next_offset,
+                has_more,
+                Instant::now(),
+            );
+        } else {
+            state.explore.append_feed(
+                request.category,
+                genres.clone(),
+                &items,
+                total,
+                next_offset,
+                has_more,
+                Instant::now(),
+            );
+        }
+        state.explore.feed_record(request.category, &genres)
+    };
+    if let (Some(fp), Some(record)) = (account_fp, db_record) {
+        let storage = app.storage.clone();
+        let _ = tokio::task::spawn_blocking(move || cache::save_feed(&storage, &fp, &record)).await;
+    }
+    if !urls.is_empty() {
+        prefetch::spawn_artwork_prefetch(app.clone(), urls, epoch, acct_cancel);
     }
     Ok(ExploreFeed {
         category: request.category,
@@ -456,11 +383,30 @@ pub async fn artwork(app: &App, kind: ExploreItemKind, id: String, hires: bool) 
         (state.explore.artwork_url(kind, &id, hires), state.account_cancel.clone())
     };
     let Some(url) = url else { return Ok(None) };
+    if let Some(hit) = app.media.cached_thumbnail(&url, hires) {
+        return Ok(hit.map(|v| v.as_ref().to_owned()));
+    }
+    let storage = app.storage.clone();
+    let lookup_url = url.clone();
+    let db_hit = tokio::task::spawn_blocking(move || cache::load_artwork(&storage, &lookup_url, hires))
+        .await
+        .ok()
+        .flatten();
+    if let Some(data_uri) = db_hit {
+        app.media.seed_thumbnail(&url, hires, Arc::from(data_uri.as_str()));
+        return Ok(Some(data_uri));
+    }
     let image = tokio::select! {
         _ = cancel.cancelled() => return Err(stale()),
         image = async {
             if hires { app.media.hires_thumbnail(&url).await } else { app.media.thumbnail(&url).await }
         } => image,
     };
+    if let Some(data) = &image {
+        let storage = app.storage.clone();
+        let save_url = url;
+        let save_data = data.as_ref().to_owned();
+        let _ = tokio::task::spawn_blocking(move || cache::save_artwork(&storage, &save_url, hires, &save_data)).await;
+    }
     Ok(image.map(|v| v.as_ref().to_owned()))
 }

@@ -1,12 +1,13 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   Account, AudioDeviceDto, AuthPhase, Bookmark, BookmarkScope, BookmarkSnapshot, Bootstrap,
-  CloseDecision, ConnectionLimit, Credentials, DataFolderMode, Destination, ExploreDetail,
-  ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind, ExploreSubmissionReport,
-  ExploreSubmissionRequest, LargePlan, LinkFileInspection, LyricsPreview, MetadataField,
-  PlayerEvent, PlayerSnapshot, QueueEvent, QueueSnapshot, RecentSearch, SearchDetail, SearchGenre,
-  SearchId, SearchQuery, SearchReview, SearchSnapshot, SearchSubmission, SearchSubmissionReport,
-  SearchSuggestion, Settings, SettingsPatch, SubmissionReport, ValidationResult,
+  CloseDecision, ConnectionLimit, Credentials, DataFolderMode, Destination, ExploreCategory,
+  ExploreDetail, ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind,
+  ExploreSubmissionReport, ExploreSubmissionRequest, LargePlan, LinkFileInspection, LyricsPreview,
+  MetadataField, PlayerEvent, PlayerSnapshot, QueueEvent, QueueSnapshot, RecentSearch, SearchDetail,
+  SearchGenre, SearchId, SearchQuery, SearchReview, SearchSnapshot, SearchSubmission,
+  SearchSubmissionReport, SearchSuggestion, Settings, SettingsPatch, SubmissionReport,
+  ValidationResult,
 } from "./ipc-types";
 
 export type * from "./ipc-types";
@@ -86,6 +87,8 @@ export const desktop = {
 
   // Explore catalog
   exploreFeed: (request: ExploreFeedRequest) => invoke<ExploreFeed>("explore_feed", { request }),
+  exploreEmptyCategories: (genres?: number[]) =>
+    invoke<ExploreCategory[]>("explore_empty_categories", { genres }),
   exploreDetail: (request: ExploreDetailRequest) => invoke<ExploreDetail>("explore_detail", { request }),
   exploreArtwork: (kind: ExploreItemKind, id: string, hires = false) =>
     invoke<string | null>("explore_artwork", { kind, id, hires }),

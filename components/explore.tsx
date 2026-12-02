@@ -1,4 +1,4 @@
-import { ArrowRight, Disc3, Download, RotateCw } from "lucide-react";
+import { Disc3, Download, RotateCw } from "lucide-react";
 import { useEffect, useRef, type RefObject } from "react";
 import type { Account, ExploreCategory, ExploreItem, ExploreItemKind } from "@/lib/desktop";
 import { exploreArtworkKey, exploreCategories, exploreKey, useExplore } from "@/lib/use-explore";
@@ -43,11 +43,50 @@ function CoverDownload({
   disabled: boolean; download: () => void;
 }) {
   return (
-    <Button className={`explore-cover ${item.kind === "playlist" ? "playlist-art" : "search-art"}`}
+    <Button className="explore-cover search-art"
       aria-label={`Download ${item.title}`} disabled={disabled} onClick={download}>
       <CoverArt item={item} artwork={artwork} loadArtwork={loadArtwork} />
       <span className="explore-cover-action" aria-hidden><Download className="icon" /></span>
     </Button>
+  );
+}
+
+function PlaylistCard({
+  item, artwork, loadArtwork, open, download, submitting,
+}: {
+  item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string, hires?: boolean) => void;
+  open: () => void; download: () => void; submitting: boolean;
+}) {
+  const tracks = item.trackCount == null ? "" : `${item.trackCount} ${item.trackCount === 1 ? "track" : "tracks"}`;
+  const minutes = item.duration == null ? "" : `${Math.round(item.duration / 60)} minutes`;
+  const ariaLabel = [item.title, tracks, minutes].filter(Boolean).join(", ");
+  return (
+    <article className="playlist-card">
+      <CoverArt item={item} artwork={artwork} loadArtwork={loadArtwork} />
+      <div className="playlist-card-scrim" aria-hidden="true" />
+      <button type="button" className="playlist-card-trigger" aria-label={ariaLabel}
+        data-feature-id={item.id} onClick={open} />
+      <div className="playlist-card-overlay">
+        <div className="playlist-card-row">
+          <div className="playlist-card-meta">
+            <strong className="playlist-card-title">{item.title}</strong>
+            {(tracks || minutes) && (
+              <div className="playlist-card-stats">
+                {tracks && <span>{tracks}</span>}
+                {tracks && minutes && <span className="playlist-card-dot" aria-hidden="true" />}
+                {minutes && <span>{minutes}</span>}
+              </div>
+            )}
+          </div>
+          <button type="button" className="playlist-card-download"
+            aria-label={`Download ${item.title}`} title="Download playlist"
+            disabled={submitting}
+            onClick={event => { event.stopPropagation(); download(); }}>
+            <Download strokeWidth={2.25} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </article>
   );
 }
 
@@ -57,26 +96,13 @@ function ExploreCard({
   item: ExploreItem; artwork?: string | null; loadArtwork: (kind: ExploreItemKind, id: string, hires?: boolean) => void;
   open: () => void; download: () => void; award: boolean; submitting: boolean;
 }) {
-  const count = item.trackCount == null ? "" : `${item.trackCount} ${item.trackCount === 1 ? "track" : "tracks"}`;
   if (item.kind === "playlist") {
-    const minutes = item.duration == null ? null : Math.round(item.duration / 60);
-    const meta = [count, minutes == null ? "" : `${minutes} minutes`].filter(Boolean).join(" · ");
     return (
-      <article className="playlist-card panel">
-        <CoverDownload item={item} artwork={artwork} loadArtwork={loadArtwork} disabled={submitting} download={download} />
-        <Button className="playlist-open" onClick={open} data-feature-id={item.id}>
-          <span className="playlist-name">
-            <strong>{item.title}</strong>
-            {meta && <small className="dim">{meta}</small>}
-          </span>
-          <span className="playlist-bottom">
-            {item.genre && <span className="preview-badge">{item.genre}</span>}
-            <ArrowRight className="icon" aria-hidden />
-          </span>
-        </Button>
-      </article>
+      <PlaylistCard item={item} artwork={artwork} loadArtwork={loadArtwork}
+        open={open} download={download} submitting={submitting} />
     );
   }
+  const count = item.trackCount == null ? "" : `${item.trackCount} ${item.trackCount === 1 ? "track" : "tracks"}`;
   const byline = [item.byline, item.date?.slice(0, 4)].filter(Boolean).join(" · ");
   return (
     <article className="search-row panel preview-release">
@@ -106,9 +132,8 @@ function ExploreSkeletonGrid({ category, label }: { category: ExploreCategory; l
       <div className={playlist ? "playlist-shelf" : "search-results cards preview-release-shelf"} aria-hidden="true">
         {Array.from({ length: playlist ? 6 : 12 }, (_, idx) => (
           playlist ? (
-            <div key={idx} className="playlist-card panel explore-skeleton-card">
-              <span className="explore-cover playlist-art"><span className="explore-cover-art" data-loading="true" /></span>
-              <span className="explore-skeleton-copy"><span /><span /></span>
+            <div key={idx} className="playlist-card explore-skeleton-card">
+              <span className="explore-cover-art" data-loading="true" />
             </div>
           ) : (
             <div key={idx} className="search-row panel preview-release explore-skeleton-card">
@@ -180,17 +205,21 @@ export function Explore({
 
   const items = explore.feed?.items ?? [];
   const activeLabel = exploreCategories.find(entry => entry.id === explore.category)?.label ?? "Items";
+  const categoryLayoutKey = explore.visibleCategories.map(entry => entry.id).join(",");
 
   return (
     <section className="preview-explore" aria-label="Featured catalog" ref={explore.shelf}>
       <div className="toolbar preview-split explore-toolbar">
-        <MovingChoices className="mode-picker preview-categories" value={explore.category} role="group" aria-label="Explore categories">
-          {exploreCategories.map(({ id, label }) => (
-            <Button key={id} data-choice={id} aria-pressed={explore.category === id} onClick={() => explore.selectCategory(id)}>
-              {label}
-            </Button>
-          ))}
-        </MovingChoices>
+        {explore.visibleCategories.length > 0 && (
+          <MovingChoices className="mode-picker preview-categories" value={explore.category}
+            layoutKey={categoryLayoutKey} role="group" aria-label="Explore categories">
+            {explore.visibleCategories.map(({ id, label }) => (
+              <Button key={id} data-choice={id} aria-pressed={explore.category === id} onClick={() => explore.selectCategory(id)}>
+                {label}
+              </Button>
+            ))}
+          </MovingChoices>
+        )}
         <div className="actions">
           <GenreFilter genres={explore.genres} labels={explore.genreLabels} selected={explore.selectedGenres}
             change={explore.changeGenres} open={explore.genresOpen} setOpen={explore.setGenresOpen}

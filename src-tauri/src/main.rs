@@ -143,6 +143,7 @@ fn main() {
             commands::open_release_folder,
             commands::retry_connection,
             commands::explore_feed,
+            commands::explore_empty_categories,
             commands::explore_detail,
             commands::explore_artwork,
             commands::explore_submit,
