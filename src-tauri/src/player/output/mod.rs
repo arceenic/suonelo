@@ -5,9 +5,9 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
-use crate::player::dto::{AudioDeviceDto, SignalPathDto, SignalPathMode};
+use crate::player::dto::{AudioDeviceDto, FormatEvidence, OutputAccess, PcmAlignment, PcmRepresentation, SessionOutcome, OutputSessionDto, PcmFormatDto, SignalPathDto, SignalPathMode};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const EXCLUSIVE_FALLBACK_REASON: &str =
     "This device couldn\u{2019}t open in bit-perfect mode. Playing in shared mode.";
@@ -52,60 +52,17 @@ impl PcmTarget {
     }
 }
 
-fn encode_chunks<const N: usize, S: Copy>(dst: &mut [u8], src: &[S], mut encode: impl FnMut(S) -> [u8; N]) {
-    for (slot, &sample) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src) {
-        *slot = encode(sample);
-    }
+/// Processing is selected by the active session, never by integer/float storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GainPolicy { Preserve, Shared }
+
+pub struct PcmGain<'a> { pub policy: GainPolicy, pub target: &'a AtomicU32 }
+impl GainPolicy {
+    pub fn with_target(self, target: &AtomicU32) -> PcmGain<'_> { PcmGain { policy: self, target } }
 }
 
-pub fn write_pcm_bytes(
-    dst: &mut [u8],
-    frames: AudioFrames<'_>,
-    start_frame: usize,
-    take_frames: usize,
-    channels: usize,
-    target: PcmTarget,
-    volume_bits: &AtomicU32,
-) {
-    let start = start_frame * channels;
-    let end = start + take_frames * channels;
-    let stride = target.bytes_per_sample();
-    debug_assert!(dst.len() >= (end - start) * stride);
-    match (frames, target) {
-        (AudioFrames::I32 { samples, bits_per_sample }, PcmTarget::S16Le) => {
-            let shift = 16_u8.saturating_sub(bits_per_sample);
-            encode_chunks(dst, &samples[start..end], |s| ((s << shift) as i16).to_le_bytes());
-        }
-        (AudioFrames::I32 { samples, bits_per_sample }, PcmTarget::S24PackedLe) => {
-            let shift = 24_u8.saturating_sub(bits_per_sample);
-            encode_chunks(dst, &samples[start..end], |s| { let b = (s << shift).to_le_bytes(); [b[0], b[1], b[2]] });
-        }
-        (AudioFrames::I32 { samples, bits_per_sample }, PcmTarget::S24In32MsbLe) => {
-            let shift = 32_u8.saturating_sub(bits_per_sample);
-            encode_chunks(dst, &samples[start..end], |s| (s << shift).to_le_bytes());
-        }
-        (AudioFrames::I32 { samples, .. }, PcmTarget::S24In32LsbLe) => {
-            encode_chunks(dst, &samples[start..end], i32::to_le_bytes);
-        }
-        (AudioFrames::I32 { samples, bits_per_sample }, PcmTarget::F32Le) => {
-            let vol = load_volume(volume_bits);
-            encode_chunks(dst, &samples[start..end], |s| (int_sample_to_f32(s, bits_per_sample) * vol).to_le_bytes());
-        }
-        (AudioFrames::F32 { samples }, PcmTarget::F32Le) => {
-            let vol = load_volume(volume_bits);
-            encode_chunks(dst, &samples[start..end], |s| (s * vol).clamp(-1.0, 1.0).to_le_bytes());
-        }
-        (AudioFrames::F32 { samples }, PcmTarget::S16Le) => {
-            let vol = load_volume(volume_bits);
-            encode_chunks(dst, &samples[start..end], |s| (((s * vol).clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
-        }
-        (AudioFrames::F32 { samples }, PcmTarget::S24In32MsbLe) => {
-            let vol = load_volume(volume_bits);
-            encode_chunks(dst, &samples[start..end], |s| (((s * vol).clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32).to_le_bytes());
-        }
-        (AudioFrames::F32 { .. }, _) => dst[..(end - start) * stride].fill(0),
-    }
-}
+mod packing;
+pub use packing::write_pcm_bytes;
 
 pub trait AudioSink: Send {
     fn write(
@@ -156,16 +113,44 @@ pub fn signal_path(
     mode: SignalPathMode,
     fallback_reason: Option<String>,
 ) -> SignalPathDto {
-    let (pcm_bitrate_kbps, bit_depth) = if req.is_lossless && !req.is_preview {
-        let kbps = u64::from(req.sample_rate)
-            * u64::from(req.bits_per_sample)
-            * u64::from(req.channels)
-            / 1_000;
-        (Some(kbps as u32), Some(u32::from(req.bits_per_sample)))
-    } else {
-        (None, None)
-    };
-    SignalPathDto { mode, pcm_bitrate_kbps, bit_depth, sample_rate: Some(req.sample_rate), fallback_reason }
+    static SESSION_ID: AtomicU64 = AtomicU64::new(1);
+    let exclusive = mode == SignalPathMode::BitPerfect;
+    // Legacy sinks establish access but do not yet return verified device-format readback.
+    let mode = if exclusive { SignalPathMode::ExclusiveUnverified } else { mode };
+    let exact_capable = req.is_lossless && !req.is_preview && req.bits_per_sample <= 24;
+    let source = source_format(req);
+    let pcm_bitrate_kbps = req.is_lossless.then(||
+        (u64::from(req.sample_rate) * u64::from(req.bits_per_sample) * u64::from(req.channels) / 1_000) as u32);
+    SignalPathDto {
+        mode, pcm_bitrate_kbps,
+        bit_depth: req.is_lossless.then_some(u32::from(req.bits_per_sample)),
+        sample_rate: Some(req.sample_rate), fallback_reason,
+        source: Some(source),
+        session: Some(OutputSessionDto {
+            id: SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            requested_device: req.device_id.clone(), requested_exclusive: req.bit_perfect,
+            device_id: None,
+            access: if exclusive { OutputAccess::Exclusive } else { OutputAccess::Shared },
+            outcome: if exclusive { SessionOutcome::Unverified } else { SessionOutcome::Shared },
+            accepted_format: None, format_evidence: FormatEvidence::Unknown,
+            processing: {
+                let mut steps = if exclusive { Vec::new() } else { vec!["shared_mixer".into(), "gain".into()] };
+                if req.is_lossless && !exact_capable { steps.push("decoder_precision_unverified".into()); }
+                steps
+            },
+            decoder_exact_capable: exact_capable, unity_gain: exclusive,
+        }),
+    }
+}
+
+pub fn source_format(req: &OutputRequest) -> PcmFormatDto {
+    PcmFormatDto {
+        sample_rate: req.sample_rate, channels: req.channels,
+        channel_layout: None, layout_evidence: FormatEvidence::Unknown,
+        valid_bits: if req.is_lossless { req.bits_per_sample } else { 32 }, container_bits: 32,
+        representation: if req.is_lossless { PcmRepresentation::SignedInteger } else { PcmRepresentation::Float },
+        alignment: PcmAlignment::Lsb,
+    }
 }
 
 pub fn list_audio_devices() -> Result<Vec<AudioDeviceDto>, String> {

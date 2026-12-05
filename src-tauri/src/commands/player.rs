@@ -1,7 +1,7 @@
 use super::{Managed, blocking};
 use crate::error::Result;
 use crate::player::Player;
-use crate::player::dto::{AudioDeviceDto, PlayerEvent, PlayerSnapshot};
+use crate::player::dto::{AudioDeviceDto, PlayerEvent, PlayerGainAck, PlayerSnapshot};
 use tauri::ipc::Channel;
 
 #[tauri::command]
@@ -57,6 +57,11 @@ pub async fn player_set_volume(
 ) -> Result<PlayerSnapshot> {
     let app = app.inner().clone();
     blocking(move || app.player.set_volume_with_persist(Some(&app), volume, persist.unwrap_or(true))).await
+}
+
+#[tauri::command]
+pub fn player_set_transient_volume(app: Managed<'_>, volume: f32) -> Result<PlayerGainAck> {
+    app.player.set_transient_volume(volume)
 }
 
 #[tauri::command]

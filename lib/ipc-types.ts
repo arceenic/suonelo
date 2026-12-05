@@ -454,10 +454,37 @@ export interface LocalTrackEntry {
   isPreview: boolean;
 }
 
-export type SignalPathMode = "shared" | "bit_perfect" | "fallback_shared";
+export type SignalPathMode = "shared" | "bit_perfect" | "fallback_shared" | "exclusive_unverified" | "converted_exclusive";
+
+export type FormatEvidence = "observed" | "inferred" | "unknown";
+export interface PcmFormatDto {
+  sampleRate: number; channels: number; channelLayout: string[] | null; layoutEvidence: FormatEvidence;
+  validBits: number; containerBits: number; representation: "signed_integer" | "float"; alignment: "packed" | "msb" | "lsb";
+}
+export interface OutputSessionDto {
+  id: number; requestedDevice: string | null; requestedExclusive: boolean; deviceId: string | null;
+  access: "shared" | "exclusive"; outcome: "exact" | "converted" | "shared" | "unverified";
+  acceptedFormat: PcmFormatDto | null; formatEvidence: FormatEvidence; processing: string[];
+  decoderExactCapable: boolean; unityGain: boolean;
+}
+export interface PresentationClockDto {
+  quality: "device" | "rendered_minus_queue" | "estimated" | "unknown";
+  sourceFrame: number | null; sourceSampleRate: number | null; submittedFrames: number | null;
+  renderedFrames: number | null; downstreamQueueFrames: number | null; converterDelayFrames: number | null;
+}
+export interface PlayerTrackIdentity { jobId: number; fileId: number }
+export interface PlayerGainAck {
+  generation: number; track: PlayerTrackIdentity | null; sessionId: number | null; volume: number; effectiveGain: number;
+}
+export interface PlayerCheckpoint {
+  generation: number; track: PlayerTrackIdentity | null; positionMs: number; clock: PresentationClockDto;
+  device: string | null; bitPerfectRequested: boolean;
+}
 
 export interface SignalPathDto {
   mode: SignalPathMode;
+  source: PcmFormatDto | null;
+  session: OutputSessionDto | null;
   pcmBitrateKbps: number | null;
   bitDepth: number | null;
   sampleRate: number | null;
@@ -467,6 +494,11 @@ export interface SignalPathDto {
 export type PlayerPlaybackState = "idle" | "playing" | "paused" | "loading" | "error";
 
 export interface PlayerSnapshot {
+  revision: number;
+  commandId: number;
+  generation: number;
+  track: PlayerTrackIdentity | null;
+  clock: PresentationClockDto;
   state: PlayerPlaybackState;
   queue: LocalTrackEntry[];
   index: number;
@@ -480,6 +512,10 @@ export interface PlayerSnapshot {
 }
 
 export interface PlayerTick {
+  commandId: number;
+  generation: number;
+  track: PlayerTrackIdentity | null;
+  clock: PresentationClockDto;
   positionMs: number;
 }
 

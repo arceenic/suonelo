@@ -15,7 +15,7 @@ use crate::queue::{FileKind, JobDto, Status};
 use crate::storage::SettingsPatch;
 use artwork::read_embedded_artwork;
 use decoder::probe_audio_summary;
-use dto::{AudioDeviceDto, LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot};
+use dto::{AudioDeviceDto, LocalTrackEntry, PlayerCheckpoint, PlayerEvent, PlayerGainAck, PlayerPlaybackState, PlayerSnapshot};
 use output::{OpenedOutput, OutputRequest, VolumeControl, open_output};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -35,15 +35,27 @@ pub(super) enum Cmd {
     Shutdown,
 }
 
+pub(super) struct QueuedCommand {
+    id: u64,
+    command: Cmd,
+}
+
+pub(super) struct ActiveGain {
+    session_id: Option<u64>,
+    unity_gain: bool,
+    control: Option<VolumeControl>,
+}
+
 pub(super) struct Shared {
     pub opener: SinkOpener,
     pub snapshot: Mutex<PlayerSnapshot>,
     pub channels: Mutex<Vec<Channel<PlayerEvent>>>,
-    pub live_volume: Mutex<Option<VolumeControl>>,
+    pub live_volume: Mutex<Option<ActiveGain>>,
     pub volume_bits: AtomicU32,
     pub position_ms: AtomicU64,
     pub cancel_write: AtomicBool,
-    pub cmds: Mutex<VecDeque<Cmd>>,
+    pub cmds: Mutex<VecDeque<QueuedCommand>>,
+    pub command_sequence: AtomicU64,
     pub wake: Condvar,
     pub worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -74,6 +86,7 @@ impl Player {
                 position_ms: AtomicU64::new(0),
                 cancel_write: AtomicBool::new(false),
                 cmds: Mutex::new(VecDeque::new()),
+                command_sequence: AtomicU64::new(0),
                 wake: Condvar::new(),
                 worker: Mutex::new(None),
             }),
@@ -102,9 +115,9 @@ impl Player {
                 g.volume = settings.2.clamp(0.0, 1.0);
                 self.shared.volume_bits.store(g.volume.to_bits(), Ordering::Relaxed);
             }
-            g.clone()
+            g.publish()
         };
-        let _ = channel.send(PlayerEvent::Snapshot(snap.clone()));
+        let _ = channel.send(PlayerEvent::Snapshot(Box::new(snap.clone())));
         self.shared.channels.lock().unwrap_or_else(|e| e.into_inner()).push(channel);
         Ok(snap)
     }
@@ -152,8 +165,14 @@ impl Player {
         }
     }
 
+    /// Position is a decoder-progress estimate until a sink supplies a presentation clock.
+    pub fn checkpoint(&self) -> PlayerCheckpoint {
+        let g = self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        g.checkpoint()
+    }
+
     pub fn previous(&self) -> Result<PlayerSnapshot> {
-        let pos = self.shared.position_ms.load(Ordering::Relaxed);
+        let pos = self.checkpoint().position_ms;
         let idx = self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).index;
         if pos >= 3_000 || idx == 0 {
             self.seek(0)
@@ -168,27 +187,33 @@ impl Player {
     }
 
     pub fn set_volume_with_persist(&self, app: Option<&App>, volume: f32, persist: bool) -> Result<PlayerSnapshot> {
+        let ack = self.set_transient_volume(volume)?;
+        if persist && let Some(app) = app { persist_settings(app, None, None, Some(ack.volume))?; }
+        let snap = self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).publish();
+        if persist { emit_event(&self.shared, PlayerEvent::Snapshot(Box::new(snap.clone()))); }
+        Ok(snap)
+    }
+
+    pub fn set_transient_volume(&self, volume: f32) -> Result<PlayerGainAck> {
         if !volume.is_finite() {
             return Err(AppError::invalid("player", "Enter a finite volume level."));
         }
         let clamped = volume.clamp(0.0, 1.0);
         self.shared.volume_bits.store(clamped.to_bits(), Ordering::Release);
-        let live = self.shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(apply) = live {
-            apply(clamped);
-        }
-        let snap = {
+        // One lock binds callback and policy, and serializes it against session install/retirement.
+        // Never hold the snapshot lock while calling a backend volume control.
+        let (session_id, effective_gain) = {
+            let live = self.shared.live_volume.lock().unwrap_or_else(|e| e.into_inner());
+            let effective = if live.as_ref().is_some_and(|s| s.unity_gain) { 1.0 } else { clamped };
+            if let Some(apply) = live.as_ref().and_then(|s| s.control.as_ref()) { apply(effective); }
+            (live.as_ref().and_then(|s| s.session_id), effective)
+        };
+        let ack = {
             let mut g = self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             g.volume = clamped;
-            g.clone()
+            PlayerGainAck { generation: g.generation, track: g.track, session_id, volume: clamped, effective_gain }
         };
-        if persist {
-            if let Some(app) = app {
-                persist_settings(app, None, None, Some(clamped))?;
-            }
-            emit_event(&self.shared, PlayerEvent::Snapshot(snap.clone()));
-        }
-        Ok(snap)
+        Ok(ack)
     }
 
     pub fn track_artwork(&self, app: &App, job_id: u64, file_id: u64) -> Result<Option<String>> {
@@ -235,7 +260,8 @@ impl Player {
         self.shared.cancel_write.store(true, Ordering::Release);
         {
             let mut q = self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
-            q.push_back(build(tx));
+            let id = self.shared.command_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            q.push_back(QueuedCommand { id, command: build(tx) });
         }
         self.shared.wake.notify_all();
         rx.recv().map_err(|_| AppError::new("player_unavailable", "player", "Audio worker shut down.", false))
@@ -252,7 +278,8 @@ fn shutdown_sync(shared: &Arc<Shared>) {
     shared.cancel_write.store(true, Ordering::Release);
     {
         let mut q = shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Cmd::Shutdown);
+        let id = shared.command_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        q.push_back(QueuedCommand { id, command: Cmd::Shutdown });
     }
     shared.wake.notify_all();
     let handle = shared.worker.lock().unwrap_or_else(|e| e.into_inner()).take();

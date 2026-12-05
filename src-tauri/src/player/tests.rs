@@ -1,6 +1,6 @@
 use super::dto::{LocalTrackEntry, PlayerEvent, PlayerPlaybackState, SignalPathMode};
 use super::output::{
-    AudioFrames, AudioSink, EXCLUSIVE_FALLBACK_REASON, OpenedOutput, OutputRequest, PcmTarget,
+    AudioFrames, AudioSink, GainPolicy, EXCLUSIVE_FALLBACK_REASON, OpenedOutput, OutputRequest, PcmTarget,
     signal_path, write_pcm_bytes,
 };
 use super::{Player, SinkOpener};
@@ -107,20 +107,20 @@ fn list_devices_and_bit_perfect_zero_dbfs_invariant() {
     let (vol_full, vol_low) = (AtomicU32::new(1.0_f32.to_bits()), AtomicU32::new(0.25_f32.to_bits()));
 
     let (mut bp_full, mut bp_low) = (vec![0_u8; 6], vec![0_u8; 6]);
-    write_pcm_bytes(&mut bp_full, frames, 0, 1, 2, PcmTarget::S24PackedLe, &vol_full);
-    write_pcm_bytes(&mut bp_low, frames, 0, 1, 2, PcmTarget::S24PackedLe, &vol_low);
+    write_pcm_bytes(&mut bp_full, frames, 0, 1, 2, PcmTarget::S24PackedLe, GainPolicy::Preserve.with_target(&vol_full));
+    write_pcm_bytes(&mut bp_low, frames, 0, 1, 2, PcmTarget::S24PackedLe, GainPolicy::Preserve.with_target(&vol_low));
     assert_eq!(bp_full, bp_low, "bit-perfect 24-bit integer path must stay 0 dBFS regardless of volume");
 
     let (mut sh_full, mut sh_low) = (vec![0_u8; 8], vec![0_u8; 8]);
-    write_pcm_bytes(&mut sh_full, frames, 0, 1, 2, PcmTarget::F32Le, &vol_full);
-    write_pcm_bytes(&mut sh_low, frames, 0, 1, 2, PcmTarget::F32Le, &vol_low);
+    write_pcm_bytes(&mut sh_full, frames, 0, 1, 2, PcmTarget::F32Le, GainPolicy::Shared.with_target(&vol_full));
+    write_pcm_bytes(&mut sh_low, frames, 0, 1, 2, PcmTarget::F32Le, GainPolicy::Shared.with_target(&vol_low));
     assert_ne!(sh_full, sh_low, "shared float path must apply software volume");
 
     // 16-bit PCM zero-padded into 24-bit packed container must shift left by 8 bits
     let s16 = [0x1234_i32, -0x0100_i32];
     let frames16 = AudioFrames::I32 { samples: &s16, bits_per_sample: 16 };
     let mut packed24 = vec![0_u8; 6];
-    write_pcm_bytes(&mut packed24, frames16, 0, 1, 2, PcmTarget::S24PackedLe, &vol_low);
+    write_pcm_bytes(&mut packed24, frames16, 0, 1, 2, PcmTarget::S24PackedLe, GainPolicy::Preserve.with_target(&vol_low));
     assert_eq!(&packed24[0..3], &[0x00, 0x34, 0x12]);
     assert_eq!(&packed24[3..6], &[0x00, 0x00, 0xff]);
 }
@@ -207,7 +207,7 @@ async fn play_release_job_transport_and_previous_threshold() {
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
             && val.get("kind").and_then(|k| k.as_str()) == Some("snapshot")
         {
-            let _ = ev_sink.lock().map(|mut v| v.push(super::dto::PlayerEvent::Tick(super::dto::PlayerTick { position_ms: 0 })));
+            let _ = ev_sink.lock().map(|mut v| v.push(super::dto::PlayerEvent::Tick(super::dto::PlayerTick { command_id: 0, generation: 0, track: None, clock: Default::default(), position_ms: 0 })));
         }
         Ok(())
     });
@@ -287,7 +287,9 @@ async fn set_output_preserves_position_falls_back_cleanly_and_shutdown_drops_loc
     assert_eq!(snap.position_ms, 2_200);
 
     let snap = player.set_output(Some(&app), Some("DAC-1".into()), true).unwrap();
-    assert_eq!(snap.signal_path.mode, SignalPathMode::BitPerfect);
+    assert_eq!(snap.signal_path.mode, SignalPathMode::ExclusiveUnverified);
+    assert!(snap.signal_path.session.as_ref().unwrap().unity_gain);
+    assert!(snap.signal_path.session.as_ref().unwrap().accepted_format.is_none());
     assert!(snap.position_ms >= 2_200, "set_output must preserve current playback position");
     assert_eq!(rig.active_locks.load(Ordering::SeqCst), 1);
     assert_eq!(rig.max_locks.load(Ordering::SeqCst), 1);
@@ -373,3 +375,6 @@ async fn gapless_advance_reuses_sink_emits_ticks_and_previous_at_zero_restarts()
     player.shutdown().await;
     app.shutdown().await;
 }
+
+#[path = "contract_tests.rs"]
+mod contracts;

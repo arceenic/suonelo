@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { Notify } from "@/components/toast";
-import { desktop, errorMessage, type AudioDeviceDto, type PlayerEvent, type PlayerSnapshot } from "./desktop";
+import { desktop, errorMessage, type AudioDeviceDto, type PlayerEvent, type PlayerSnapshot, type PlayerTrackIdentity } from "./desktop";
 
+const unknownClock = { quality: "unknown" as const, sourceFrame: null, sourceSampleRate: null,
+  submittedFrames: null, renderedFrames: null, downstreamQueueFrames: null, converterDelayFrames: null };
 const initialSnapshot: PlayerSnapshot = {
+  revision: 0, commandId: 0, generation: 0, track: null, clock: unknownClock,
   state: "idle", queue: [], index: 0, positionMs: 0, durationMs: 0, volume: 0.7, device: null, bitPerfectRequested: false,
-  signalPath: { mode: "shared", pcmBitrateKbps: null, bitDepth: null, sampleRate: null, fallbackReason: null }, error: null,
+  signalPath: { mode: "shared", source: null, session: null, pcmBitrateKbps: null, bitDepth: null, sampleRate: null, fallbackReason: null }, error: null,
 };
 
 let currentSnapshot: PlayerSnapshot = initialSnapshot;
-let currentPositionMs = 0, currentOpen = false, lastNonZeroVolume = 0.7, latestSeekSeq = 0, inFlightSeeks = 0, subscribed = false;
+let currentPositionMs = 0, currentOpen = false, lastNonZeroVolume = 0.7, latestSeekSeq = 0, seekPending = false, subscribed = false;
+let latestActionSeq = 0, actionPending = false;
 let volumeInFlight = false, pendingVolume: { value: number; persist: boolean } | null = null;
 let currentLaunchFocus: HTMLElement | null = null, activeNotify: Notify | undefined, lastReportedError: string | null = null;
 const snapshotListeners = new Set<() => void>(), positionListeners = new Set<() => void>();
@@ -17,14 +21,23 @@ const emit = (set: Set<() => void>) => { for (const fn of set) fn(); };
 const subscribeTo = (set: Set<() => void>) => (fn: () => void) => { set.add(fn); return () => { set.delete(fn); }; };
 const subscribeSnapshot = subscribeTo(snapshotListeners), subscribePosition = subscribeTo(positionListeners);
 
+function sameTrack(a: PlayerTrackIdentity | null, b: PlayerTrackIdentity | null) {
+  return a?.jobId === b?.jobId && a?.fileId === b?.fileId;
+}
+
 function applySnapshot(next: PlayerSnapshot | null | undefined, syncPosition = true) {
-  if (!next) return;
+  if (!next || next.revision < currentSnapshot.revision || next.generation < currentSnapshot.generation || next.commandId < currentSnapshot.commandId) return;
+  if (next.generation === currentSnapshot.generation && !sameTrack(next.track, currentSnapshot.track)) return;
+  if (!sameTrack(next.track, currentSnapshot.track)) {
+    latestSeekSeq += 1;
+    seekPending = false;
+  }
   const preserveVolume = volumeInFlight || pendingVolume !== null;
   currentSnapshot = preserveVolume ? { ...next, volume: currentSnapshot.volume } : next;
   if (!preserveVolume && next.volume > 0) lastNonZeroVolume = next.volume;
   if (next.state === "playing" || next.state === "paused" || next.state === "loading") currentOpen = true;
   else if (next.state === "idle" && next.queue.length === 0) currentOpen = false;
-  if (syncPosition && inFlightSeeks === 0 && currentPositionMs !== next.positionMs) {
+  if (syncPosition && !seekPending && currentPositionMs !== next.positionMs) {
     currentPositionMs = next.positionMs;
     emit(positionListeners);
   }
@@ -36,8 +49,10 @@ function applySnapshot(next: PlayerSnapshot | null | undefined, syncPosition = t
 
 function handleEvent(event: PlayerEvent) {
   if (event.kind === "tick") {
-    if (inFlightSeeks > 0) return;
-    if (currentPositionMs !== event.data.positionMs) { currentPositionMs = event.data.positionMs; emit(positionListeners); }
+    if (seekPending || actionPending || event.data.generation !== currentSnapshot.generation
+      || event.data.commandId !== currentSnapshot.commandId || !sameTrack(event.data.track, currentSnapshot.track)) return;
+    const position = Math.max(currentPositionMs, event.data.positionMs);
+    if (currentPositionMs !== position) { currentPositionMs = position; emit(positionListeners); }
     return;
   }
   applySnapshot(event.data, true);
@@ -51,7 +66,13 @@ async function flushVolumeQueue(): Promise<PlayerSnapshot | null> {
     while (pendingVolume !== null) {
       const next = pendingVolume;
       pendingVolume = null;
-      lastSnap = await desktop.playerSetVolume(next.value, next.persist);
+      if (next.persist) {
+        lastSnap = await desktop.playerSetVolume(next.value, true);
+        applySnapshot(lastSnap, false);
+      } else {
+        // The acknowledgement contains no queue and cannot replace transport state.
+        await desktop.playerSetTransientVolume(next.value);
+      }
     }
   } catch (error) {
     activeNotify?.(errorMessage(error), "error");
@@ -103,8 +124,12 @@ export function useAudioPlayer(notify?: Notify) {
   }, [refreshDevices]);
 
   const runAction = useCallback(async (action: () => Promise<PlayerSnapshot>) => {
-    try { const next = await action(); applySnapshot(next, true); return next; }
+    const seq = ++latestActionSeq;
+    latestSeekSeq += 1; seekPending = false;
+    actionPending = true;
+    try { const next = await action(); if (seq !== latestActionSeq) return null; applySnapshot(next, true); return next; }
     catch (error) { activeNotify?.(errorMessage(error), "error"); return null; }
+    finally { if (seq === latestActionSeq) actionPending = false; }
   }, []);
 
   const playReleaseTrack = useCallback(async (jobId: number, fileId: number, trigger?: HTMLElement | null) => {
@@ -127,15 +152,15 @@ export function useAudioPlayer(notify?: Notify) {
   const seek = useCallback(async (ms: number) => {
     const seq = ++latestSeekSeq, max = currentSnapshot.durationMs;
     const clamped = Math.round(max > 0 ? Math.min(max, Math.max(0, ms)) : Math.max(0, ms));
-    inFlightSeeks += 1;
+    seekPending = true;
     currentPositionMs = clamped; emit(positionListeners);
     try {
       const snap = await desktop.playerSeek(clamped);
-      inFlightSeeks = Math.max(0, inFlightSeeks - 1);
-      applySnapshot(snap, seq === latestSeekSeq);
+      if (seq === latestSeekSeq) seekPending = false;
+      if (seq === latestSeekSeq) applySnapshot(snap, true);
       return snap;
     } catch (error) {
-      inFlightSeeks = Math.max(0, inFlightSeeks - 1);
+      if (seq === latestSeekSeq) seekPending = false;
       activeNotify?.(errorMessage(error), "error");
       return null;
     }

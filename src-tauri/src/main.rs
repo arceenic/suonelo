@@ -177,6 +177,7 @@ fn main() {
             commands::player_previous,
             commands::player_stop,
             commands::player_set_volume,
+            commands::player_set_transient_volume,
             commands::player_track_artwork,
             commands::player_set_output,
             commands::subscribe_player,

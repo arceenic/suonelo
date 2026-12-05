@@ -25,16 +25,115 @@ pub struct LocalTrackEntry {
     pub is_preview: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignalPathMode {
     #[default]
     Shared,
     BitPerfect,
     FallbackShared,
+    ExclusiveUnverified,
+    ConvertedExclusive,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatEvidence {
+    Observed,
+    Inferred,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PcmRepresentation {
+    SignedInteger,
+    Float,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PcmAlignment {
+    Packed,
+    Msb,
+    Lsb,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputAccess {
+    Shared,
+    Exclusive,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOutcome {
+    Exact,
+    Converted,
+    Shared,
+    Unverified,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PcmFormatDto {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub channel_layout: Option<Vec<String>>,
+    pub layout_evidence: FormatEvidence,
+    pub valid_bits: u8,
+    pub container_bits: u8,
+    pub representation: PcmRepresentation,
+    pub alignment: PcmAlignment,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSessionDto {
+    pub id: u64,
+    pub requested_device: Option<String>,
+    pub requested_exclusive: bool,
+    pub device_id: Option<String>,
+    pub access: OutputAccess,
+    pub outcome: SessionOutcome,
+    pub accepted_format: Option<PcmFormatDto>,
+    pub format_evidence: FormatEvidence,
+    pub processing: Vec<String>,
+    pub decoder_exact_capable: bool,
+    pub unity_gain: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockQuality {
+    Device,
+    RenderedMinusQueue,
+    Estimated,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresentationClockDto {
+    pub quality: ClockQuality,
+    pub source_frame: Option<u64>,
+    pub source_sample_rate: Option<u32>,
+    pub submitted_frames: Option<u64>,
+    pub rendered_frames: Option<u64>,
+    pub downstream_queue_frames: Option<u64>,
+    pub converter_delay_frames: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerTrackIdentity {
+    pub job_id: u64,
+    pub file_id: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignalPathDto {
     pub mode: SignalPathMode,
@@ -42,6 +141,8 @@ pub struct SignalPathDto {
     pub bit_depth: Option<u32>,
     pub sample_rate: Option<u32>,
     pub fallback_reason: Option<String>,
+    pub source: Option<PcmFormatDto>,
+    pub session: Option<OutputSessionDto>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -58,6 +159,11 @@ pub enum PlayerPlaybackState {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerSnapshot {
+    pub revision: u64,
+    pub command_id: u64,
+    pub generation: u64,
+    pub track: Option<PlayerTrackIdentity>,
+    pub clock: PresentationClockDto,
     pub state: PlayerPlaybackState,
     pub queue: Vec<LocalTrackEntry>,
     pub index: usize,
@@ -73,6 +179,11 @@ pub struct PlayerSnapshot {
 impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
+            revision: 0,
+            command_id: 0,
+            generation: 0,
+            track: None,
+            clock: PresentationClockDto::default(),
             state: PlayerPlaybackState::Idle,
             queue: Vec::new(),
             index: 0,
@@ -90,12 +201,56 @@ impl Default for PlayerSnapshot {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerTick {
+    pub command_id: u64,
+    pub generation: u64,
+    pub track: Option<PlayerTrackIdentity>,
+    pub clock: PresentationClockDto,
     pub position_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerGainAck {
+    pub session_id: Option<u64>,
+    pub generation: u64,
+    pub track: Option<PlayerTrackIdentity>,
+    pub volume: f32,
+    pub effective_gain: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerCheckpoint {
+    pub generation: u64,
+    pub track: Option<PlayerTrackIdentity>,
+    pub position_ms: u64,
+    pub clock: PresentationClockDto,
+    pub device: Option<String>,
+    pub bit_perfect_requested: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum PlayerEvent {
-    Snapshot(PlayerSnapshot),
+    Snapshot(Box<PlayerSnapshot>),
     Tick(PlayerTick),
+}
+
+impl PlayerSnapshot {
+    /// Assign publication order while holding the snapshot lock, before IPC delivery can race.
+    pub fn publish(&mut self) -> Self {
+        self.revision += 1;
+        self.clone()
+    }
+
+    pub fn checkpoint(&self) -> PlayerCheckpoint {
+        PlayerCheckpoint {
+            generation: self.generation,
+            track: self.track,
+            position_ms: self.position_ms,
+            clock: self.clock,
+            device: self.device.clone(),
+            bit_perfect_requested: self.bit_perfect_requested,
+        }
+    }
 }

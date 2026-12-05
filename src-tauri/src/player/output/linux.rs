@@ -1,5 +1,5 @@
 use super::{
-    AudioFrames, AudioSink, EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput,
+    AudioFrames, AudioSink, GainPolicy, EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput,
     OutputRequest, PcmTarget, signal_path, write_pcm_bytes,
 };
 use crate::player::dto::{AudioDeviceDto, SignalPathMode};
@@ -125,7 +125,7 @@ fn open_exclusive(dev: &str, req: &OutputRequest) -> Result<OpenedOutput, String
     for &fmt in candidates {
         if let Ok(can_pause) = configure_pcm(&pcm, req.channels, req.sample_rate, fmt, true) {
             return Ok(OpenedOutput {
-                sink: Box::new(AlsaSink { pcm, channels: req.channels, sample_rate: req.sample_rate, target: target_for_format(fmt), can_pause, paused: false, staging: Vec::new() }),
+                sink: Box::new(AlsaSink { pcm, channels: req.channels, sample_rate: req.sample_rate, target: target_for_format(fmt), gain_policy: GainPolicy::Preserve, can_pause, paused: false, staging: Vec::new() }),
                 signal_path: signal_path(req, SignalPathMode::BitPerfect, None),
                 volume_control: None,
             });
@@ -156,7 +156,7 @@ fn open_shared(req: &OutputRequest, mode: SignalPathMode, reason: Option<String>
             match configure_pcm(&pcm, req.channels, req.sample_rate, fmt, false) {
                 Ok(can_pause) => {
                     return Ok(OpenedOutput {
-                        sink: Box::new(AlsaSink { pcm, channels: req.channels, sample_rate: req.sample_rate, target: target_for_format(fmt), can_pause, paused: false, staging: Vec::new() }),
+                        sink: Box::new(AlsaSink { pcm, channels: req.channels, sample_rate: req.sample_rate, target: target_for_format(fmt), gain_policy: GainPolicy::Shared, can_pause, paused: false, staging: Vec::new() }),
                         signal_path: signal_path(req, mode, reason),
                         volume_control: None,
                     });
@@ -190,6 +190,7 @@ struct AlsaSink {
     channels: u16,
     sample_rate: u32,
     target: PcmTarget,
+    gain_policy: GainPolicy,
     can_pause: bool,
     paused: bool,
     staging: Vec<u8>,
@@ -201,7 +202,7 @@ impl AudioSink for AlsaSink {
         let total = frames.frame_count(ch);
         let frame_bytes = self.target.bytes_per_sample() * ch;
         self.staging.resize(total * frame_bytes, 0);
-        write_pcm_bytes(&mut self.staging, frames, 0, total, ch, self.target, volume_bits);
+        write_pcm_bytes(&mut self.staging, frames, 0, total, ch, self.target, self.gain_policy.with_target(volume_bits));
         let mut written_frames = 0_usize;
         while written_frames < total && !cancel.load(Ordering::Relaxed) {
             let slice = &self.staging[written_frames * frame_bytes..total * frame_bytes];

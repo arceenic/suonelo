@@ -1,5 +1,5 @@
 use super::{
-    AudioFrames, AudioSink, EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput,
+    AudioFrames, AudioSink, GainPolicy, EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput,
     OutputRequest, PcmTarget, signal_path, write_pcm_bytes,
 };
 use crate::player::dto::{AudioDeviceDto, SignalPathDto, SignalPathMode};
@@ -236,7 +236,8 @@ fn open_unit(dev: Option<ca::AudioObjectID>, asbd: cat::AudioStreamBasicDescript
         unsafe { at::AudioUnitUninitialize(unit); at::AudioComponentInstanceDispose(unit); drop(Box::from_raw(ring)); }
         return Err("Failed to configure CoreAudio AudioUnit.".into());
     }
-    Ok(OpenedOutput { sink: Box::new(CoreAudioSink { unit, ring, _hog: hog, channels: req.channels, sample_rate: req.sample_rate, target, staging: Vec::new(), running: true }), signal_path: path, volume_control: None })
+    let gain_policy = if hog.is_some() { GainPolicy::Preserve } else { GainPolicy::Shared };
+    Ok(OpenedOutput { sink: Box::new(CoreAudioSink { unit, ring, _hog: hog, channels: req.channels, sample_rate: req.sample_rate, target, gain_policy, staging: Vec::new(), running: true }), signal_path: path, volume_control: None })
 }
 
 pub fn open_output(req: &OutputRequest) -> Result<OpenedOutput, String> {
@@ -259,14 +260,14 @@ fn open_shared(dev: Option<ca::AudioObjectID>, req: &OutputRequest, mode: Signal
     open_unit(dev, asbd, PcmTarget::F32Le, signal_path(req, mode, reason), req, None)
 }
 
-struct CoreAudioSink { unit: at::AudioUnit, ring: *mut RingBuffer, _hog: Option<HogGuard>, channels: u16, sample_rate: u32, target: PcmTarget, staging: Vec<u8>, running: bool }
+struct CoreAudioSink { unit: at::AudioUnit, ring: *mut RingBuffer, _hog: Option<HogGuard>, channels: u16, sample_rate: u32, target: PcmTarget, gain_policy: GainPolicy, staging: Vec<u8>, running: bool }
 unsafe impl Send for CoreAudioSink {}
 impl AudioSink for CoreAudioSink {
     fn write(&mut self, frames: AudioFrames<'_>, volume_bits: &AtomicU32, cancel: &AtomicBool) -> Result<usize, String> {
         let (ch, frame_bytes) = (usize::from(self.channels), self.target.bytes_per_sample() * usize::from(self.channels));
         let total = frames.frame_count(ch);
         self.staging.resize(total * frame_bytes, 0);
-        write_pcm_bytes(&mut self.staging, frames, 0, total, ch, self.target, volume_bits);
+        write_pcm_bytes(&mut self.staging, frames, 0, total, ch, self.target, self.gain_policy.with_target(volume_bits));
         let (ring, mut offset) = (unsafe { &*self.ring }, 0_usize);
         while offset < self.staging.len() && !cancel.load(Ordering::Relaxed) {
             let n = ring.write(&self.staging[offset..]);

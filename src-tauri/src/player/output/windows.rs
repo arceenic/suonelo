@@ -1,5 +1,5 @@
 use super::{
-    AudioFrames, AudioSink, EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput,
+    AudioFrames, AudioSink, GainPolicy, EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput,
     OutputRequest, PcmTarget, VolumeControl, signal_path, write_pcm_bytes,
 };
 use crate::player::dto::{AudioDeviceDto, SignalPathDto, SignalPathMode};
@@ -425,7 +425,7 @@ impl AudioSink for WasapiSink {
             SinkMode::ExclusiveEvent { event, staging, .. } => {
                 let start_len = staging.len();
                 staging.resize(start_len + total * stride, 0);
-                write_pcm_bytes(&mut staging[start_len..], frames, 0, total, ch, self.target, volume_bits);
+                write_pcm_bytes(&mut staging[start_len..], frames, 0, total, ch, self.target, GainPolicy::Preserve.with_target(volume_bits));
                 let buf_bytes = self.buffer_frames as usize * stride;
                 while staging.len() >= buf_bytes && !cancel.load(Ordering::Relaxed) {
                     if unsafe { WaitForSingleObject(*event, 200) } != WAIT_OBJECT_0 {
@@ -449,7 +449,7 @@ impl AudioSink for WasapiSink {
                     let take = avail.min(total - written);
                     let ptr = unsafe { self.render.GetBuffer(take as u32) }.map_err(|e| e.to_string())?;
                     let dst = unsafe { std::slice::from_raw_parts_mut(ptr, take * stride) };
-                    write_pcm_bytes(dst, frames, written, take, ch, self.target, vol);
+                    write_pcm_bytes(dst, frames, written, take, ch, self.target, GainPolicy::Shared.with_target(vol));
                     unsafe { self.render.ReleaseBuffer(take as u32, 0) }.map_err(|e| e.to_string())?;
                     written += take;
                 }
@@ -464,7 +464,7 @@ impl AudioSink for WasapiSink {
                     let take = avail.min(total - written);
                     let ptr = unsafe { self.render.GetBuffer(take as u32) }.map_err(|e| e.to_string())?;
                     let dst = unsafe { std::slice::from_raw_parts_mut(ptr, take * stride) };
-                    write_pcm_bytes(dst, frames, written, take, ch, self.target, volume_bits);
+                    write_pcm_bytes(dst, frames, written, take, ch, self.target, GainPolicy::Preserve.with_target(volume_bits));
                     unsafe { self.render.ReleaseBuffer(take as u32, 0) }.map_err(|e| e.to_string())?;
                     written += take;
                 }

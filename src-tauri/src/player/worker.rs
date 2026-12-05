@@ -1,6 +1,6 @@
 use super::decoder::PlayerDecoder;
-use super::dto::{LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot, PlayerTick, SignalPathDto};
-use super::output::{OpenedOutput, OutputRequest, load_volume};
+use super::dto::{LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot, PlayerTick, PlayerTrackIdentity, PresentationClockDto, SignalPathDto};
+use super::output::{OpenedOutput, OutputRequest, load_volume, source_format};
 use super::{Cmd, Shared, emit_event};
 use std::path::Path;
 use std::sync::Arc;
@@ -32,12 +32,16 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
                     continue;
                 }
             };
-            if matches!(cmd, Cmd::Shutdown) {
+            {
+                let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                g.command_id = cmd.id;
+            }
+            if matches!(cmd.command, Cmd::Shutdown) {
                 clear_active(&shared, &mut active);
                 set_idle(&shared);
                 return;
             }
-            handle_cmd(&shared, &mut active, cmd, &mut last_tick);
+            handle_cmd(&shared, &mut active, cmd.command, &mut last_tick);
         }
         shared.cancel_write.store(false, Ordering::Release);
         step_audio(&shared, &mut active, &mut last_tick);
@@ -46,15 +50,19 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
 
 fn clear_active(shared: &Shared, active: &mut Option<Active>) {
     *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).signal_path = SignalPathDto::default();
     *active = None;
 }
 
 fn install_live_volume(shared: &Shared, opened: &OpenedOutput) {
-    let vc = opened.volume_control.clone();
-    if let Some(apply) = &vc {
-        apply(load_volume(&shared.volume_bits));
+    let session = opened.signal_path.session.as_ref();
+    let binding = super::ActiveGain { session_id: session.map(|s| s.id),
+        unity_gain: session.is_some_and(|s| s.unity_gain), control: opened.volume_control.clone() };
+    let mut live = shared.live_volume.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(apply) = &binding.control {
+        apply(if binding.unity_gain { 1.0 } else { load_volume(&shared.volume_bits) });
     }
-    *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = vc;
+    *live = Some(binding);
 }
 
 fn step_audio(shared: &Shared, active: &mut Option<Active>, last_tick: &mut Instant) {
@@ -74,7 +82,12 @@ fn step_audio(shared: &Shared, active: &mut Option<Active>, last_tick: &mut Inst
                         shared.position_ms.store(pos_ms, Ordering::Relaxed);
                         shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).position_ms = pos_ms;
                         if last_tick.elapsed() >= Duration::from_millis(60) {
-                            emit_event(shared, PlayerEvent::Tick(PlayerTick { position_ms: pos_ms }));
+                            let tick = {
+                                let g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                                PlayerTick { command_id: g.command_id, generation: g.generation, track: g.track,
+                                    clock: g.clock, position_ms: pos_ms }
+                            };
+                            emit_event(shared, PlayerEvent::Tick(tick));
                             *last_tick = Instant::now();
                         }
                     }
@@ -110,15 +123,17 @@ fn finish_or_advance(shared: &Shared, active: &mut Option<Active>, last_tick: &m
             let same_fmt = active.as_ref().is_some_and(|a| a.format_key == key);
             let duration_ms = track_duration_ms(&dec, track);
             if same_fmt && let Some(cur) = active.as_mut() {
+                cur.opened.signal_path.source = Some(source_format(&req_for_decoder(&dec, device.clone(), bit_perfect, track.is_preview)));
                 cur.dec = dec;
                 cur.duration_ms = duration_ms;
                 let snap = commit_playing(shared, next_idx, 0, duration_ms, cur.opened.signal_path.clone());
                 *last_tick = Instant::now();
-                emit_event(shared, PlayerEvent::Snapshot(snap));
+                emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
             } else {
                 if let Some(mut old) = active.take() {
                     *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let _ = old.opened.sink.drain(&shared.cancel_write);
+                    shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).signal_path = SignalPathDto::default();
                 }
                 if !shared.cancel_write.load(Ordering::Relaxed) {
                     open_and_set(shared, active, track, next_idx, device, bit_perfect, last_tick);
@@ -136,16 +151,20 @@ fn handle_cmd(shared: &Shared, active: &mut Option<Active>, cmd: Cmd, last_tick:
             clear_active(shared, active);
             let loading = {
                 let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                g.generation += 1;
+                g.clock = PresentationClockDto::default();
                 g.state = PlayerPlaybackState::Loading;
                 g.queue = queue.clone();
                 g.index = index;
+                g.track = queue.get(index).map(track_identity);
                 g.position_ms = 0;
+                g.duration_ms = 0;
                 g.device = device.clone();
                 g.bit_perfect_requested = bit_perfect;
                 g.error = None;
-                g.clone()
+                g.publish()
             };
-            emit_event(shared, PlayerEvent::Snapshot(loading));
+            emit_event(shared, PlayerEvent::Snapshot(Box::new(loading)));
             if let Some(track) = queue.get(index) {
                 open_and_set(shared, active, track, index, device, bit_perfect, last_tick);
             } else {
@@ -162,7 +181,7 @@ fn handle_cmd(shared: &Shared, active: &mut Option<Active>, cmd: Cmd, last_tick:
 }
 
 fn reply_snapshot(shared: &Shared, reply: std::sync::mpsc::SyncSender<PlayerSnapshot>) {
-    let snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).publish();
     let _ = reply.send(snap);
 }
 
@@ -177,7 +196,7 @@ fn open_and_set(shared: &Shared, active: &mut Option<Active>, track: &LocalTrack
                     let snap = commit_playing(shared, index, 0, duration_ms, opened.signal_path.clone());
                     *active = Some(Active { format_key: format_key(&dec, track.is_preview), dec, opened, duration_ms });
                     *last_tick = Instant::now();
-                    emit_event(shared, PlayerEvent::Snapshot(snap));
+                    emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
                 }
                 Err(err) => { clear_active(shared, active); set_error(shared, err); }
             }
@@ -193,19 +212,19 @@ fn toggle_pause_cmd(shared: &Shared, active: &mut Option<Active>, last_tick: &mu
         let snap = {
             let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             g.state = PlayerPlaybackState::Paused;
-            g.clone()
+            g.publish()
         };
-        emit_event(shared, PlayerEvent::Snapshot(snap));
+        emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
     } else if let Some(cur) = active.as_mut() {
         if let Err(err) = cur.opened.sink.resume() { set_error(shared, err); clear_active(shared, active); return; }
         let snap = {
             let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             g.state = PlayerPlaybackState::Playing;
             g.error = None;
-            g.clone()
+            g.publish()
         };
         *last_tick = Instant::now();
-        emit_event(shared, PlayerEvent::Snapshot(snap));
+        emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
     } else {
         let (q, idx, dev, bp) = {
             let g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
@@ -218,6 +237,7 @@ fn toggle_pause_cmd(shared: &Shared, active: &mut Option<Active>, last_tick: &mu
 }
 
 fn seek_cmd(shared: &Shared, active: &mut Option<Active>, position_ms: u64) {
+    shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).generation += 1;
     if let Some(cur) = active.as_mut() {
         let clamped = position_ms.min(cur.duration_ms);
         let sample = (clamped * u64::from(cur.dec.sample_rate())) / 1_000;
@@ -230,9 +250,9 @@ fn seek_cmd(shared: &Shared, active: &mut Option<Active>, position_ms: u64) {
         let snap = {
             let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             g.position_ms = clamped;
-            g.clone()
+            g.publish()
         };
-        emit_event(shared, PlayerEvent::Snapshot(snap));
+        emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
     }
 }
 
@@ -244,6 +264,16 @@ fn step_cmd(shared: &Shared, active: &mut Option<Active>, delta: isize, last_tic
     let next_idx = cur_idx.checked_add_signed(delta);
     if let Some(idx) = next_idx && let Some(track) = q.get(idx) {
         clear_active(shared, active);
+        {
+            let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            g.generation += 1;
+            g.index = idx;
+            g.track = Some(track_identity(track));
+            g.position_ms = 0;
+            g.duration_ms = 0;
+            g.clock = PresentationClockDto::default();
+            g.state = PlayerPlaybackState::Loading;
+        }
         open_and_set(shared, active, track, idx, dev, bp, last_tick);
     } else if delta > 0 {
         clear_active(shared, active);
@@ -252,15 +282,20 @@ fn step_cmd(shared: &Shared, active: &mut Option<Active>, delta: isize, last_tic
 }
 
 fn set_output_cmd(shared: &Shared, active: &mut Option<Active>, device: Option<String>, bit_perfect: bool) {
-    let (was_playing, is_preview) = {
+    let (was_playing, is_preview, checkpoint) = {
         let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation += 1;
         g.device = device.clone();
         g.bit_perfect_requested = bit_perfect;
-        (g.state == PlayerPlaybackState::Playing, g.queue.get(g.index).is_some_and(|t| t.is_preview))
+        (g.state == PlayerPlaybackState::Playing, g.queue.get(g.index).is_some_and(|t| t.is_preview), g.checkpoint())
     };
     if let Some(mut cur) = active.take() {
         *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).signal_path = SignalPathDto::default();
         drop(cur.opened);
+        let frame = checkpoint.clock.source_frame.unwrap_or_else(||
+            checkpoint.position_ms.saturating_mul(u64::from(cur.dec.sample_rate())) / 1_000);
+        if let Err(err) = cur.dec.seek_to_sample(frame) { set_error(shared, err); return; }
         let req = req_for_decoder(&cur.dec, device, bit_perfect, is_preview);
         match (shared.opener)(&req) {
             Ok(mut opened) => {
@@ -273,15 +308,15 @@ fn set_output_cmd(shared: &Shared, active: &mut Option<Active>, device: Option<S
                     let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     g.signal_path = sp;
                     g.error = None;
-                    g.clone()
+                    g.publish()
                 };
-                emit_event(shared, PlayerEvent::Snapshot(snap));
+                emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
             }
             Err(err) => set_error(shared, err),
         }
     } else {
-        let snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        emit_event(shared, PlayerEvent::Snapshot(snap));
+        let snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).publish();
+        emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
     }
 }
 
@@ -302,6 +337,10 @@ fn track_duration_ms(dec: &PlayerDecoder, track: &LocalTrackEntry) -> u64 {
     if total > 0 && dec.sample_rate() > 0 { sample_to_ms(total, dec.sample_rate()) } else { u64::from(track.duration_secs) * 1_000 }
 }
 
+fn track_identity(track: &LocalTrackEntry) -> PlayerTrackIdentity {
+    PlayerTrackIdentity { job_id: track.job_id, file_id: track.file_id }
+}
+
 fn sample_to_ms(sample: u64, rate: u32) -> u64 {
     if rate == 0 { 0 } else { (sample * 1_000) / u64::from(rate) }
 }
@@ -309,25 +348,31 @@ fn sample_to_ms(sample: u64, rate: u32) -> u64 {
 fn commit_playing(shared: &Shared, index: usize, position_ms: u64, duration_ms: u64, signal_path: SignalPathDto) -> PlayerSnapshot {
     shared.position_ms.store(position_ms, Ordering::Relaxed);
     let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    if g.index != index || g.track != g.queue.get(index).map(track_identity) { g.generation += 1; }
     g.state = PlayerPlaybackState::Playing;
     g.index = index;
+    g.track = g.queue.get(index).map(track_identity);
+    g.clock = PresentationClockDto::default();
     g.position_ms = position_ms;
     g.duration_ms = duration_ms;
     g.signal_path = signal_path;
     g.error = None;
-    g.clone()
+    g.publish()
 }
 
 fn set_idle(shared: &Shared) {
     shared.position_ms.store(0, Ordering::Relaxed);
     let snap = {
         let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation += 1;
         g.state = PlayerPlaybackState::Idle;
+        g.track = None;
         g.position_ms = 0;
         g.signal_path = SignalPathDto::default();
-        g.clone()
+        g.clock = PresentationClockDto::default();
+        g.publish()
     };
-    emit_event(shared, PlayerEvent::Snapshot(snap));
+    emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
 }
 
 fn set_error(shared: &Shared, err: String) {
@@ -335,8 +380,9 @@ fn set_error(shared: &Shared, err: String) {
         let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         g.state = PlayerPlaybackState::Error;
         g.signal_path = SignalPathDto::default();
+        g.clock = PresentationClockDto::default();
         g.error = Some(err);
-        g.clone()
+        g.publish()
     };
-    emit_event(shared, PlayerEvent::Snapshot(snap));
+    emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
 }

@@ -4,7 +4,7 @@ import type {
   CloseDecision, ConnectionLimit, Credentials, DataFolderMode, Destination, ExploreCategory,
   ExploreDetail, ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind,
   ExploreSubmissionReport, ExploreSubmissionRequest, LargePlan, LinkFileInspection, LyricsPreview,
-  MetadataField, PlayerEvent, PlayerSnapshot, QueueEvent, QueueSnapshot, RecentSearch, SearchDetail,
+  MetadataField, PlayerEvent, PlayerGainAck, PlayerSnapshot, QueueEvent, QueueSnapshot, RecentSearch, SearchDetail,
   SearchGenre, SearchId, SearchQuery, SearchReview, SearchSnapshot, SearchSubmission,
   SearchSubmissionReport, SearchSuggestion, Settings, SettingsPatch, SubmissionReport,
   ValidationResult,
@@ -129,6 +129,7 @@ export const desktop = {
   playerNext: () => invoke<PlayerSnapshot>("player_next"),
   playerPrevious: () => invoke<PlayerSnapshot>("player_previous"),
   playerStop: () => invoke<PlayerSnapshot>("player_stop"),
+  playerSetTransientVolume: (volume: number) => invoke<PlayerGainAck>("player_set_transient_volume", { volume }),
   playerSetVolume: (volume: number, persist = true) =>
     invoke<PlayerSnapshot>("player_set_volume", { volume, persist }),
   playerTrackArtwork: (jobId: number, fileId: number) =>

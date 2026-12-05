@@ -46,7 +46,7 @@ export function PlayerVolume({ volume, setVolume, mute, locked }: {
   const draggingRef = useRef(false), latestPercent = useRef(volume);
   const [hovered, setHovered] = useState(false), [activated, setActivated] = useState(false), [dragging, setDragging] = useState(false);
   const open = !locked && (hovered || activated || dragging);
-  const label = locked ? "Volume locked in bit-perfect mode" : !open ? "Volume" : volume ? "Mute" : "Unmute";
+  const label = locked ? "Volume controlled by audio device" : !open ? "Volume" : volume ? "Mute" : "Unmute";
 
   useEffect(() => {
     if (!draggingRef.current) latestPercent.current = volume;
@@ -110,14 +110,16 @@ interface PlayerToolsProps {
 export function PlayerTools({
   host, devices, refreshDevices, device, bitPerfectRequested, signalPath, volume, setVolume, toggleMute, setOutput,
 }: PlayerToolsProps) {
-  const bitPerfectActive = signalPath.mode === "bit_perfect";
+  const unityGain = signalPath.session?.unityGain ?? false;
+  const exclusiveActive = signalPath.session?.access === "exclusive";
   const items = useMemo(() => {
     const list = [{ value: SYSTEM_DEFAULT, label: "System default" }, ...devices.map(item => ({ value: item.id, label: item.name }))];
     if (device && !devices.some(item => item.id === device)) list.push({ value: device, label: device });
     return list;
   }, [devices, device]);
-  const statusDetail = bitPerfectActive ? "Adjust volume on your audio device."
-    : signalPath.fallbackReason ?? (bitPerfectRequested ? "This device couldn’t open in bit-perfect mode. Playing in shared mode." : "Sound is mixed with other apps.");
+  const statusDetail = signalPath.fallbackReason ?? (exclusiveActive
+    ? `${signalModeLabel(signalPath)}. ${unityGain ? "Adjust volume on your audio device." : ""}`
+    : signalPath.session ? "Sound is mixed with other apps." : "Play a track to open the output.");
 
   return (
     <>
@@ -137,7 +139,7 @@ export function PlayerTools({
                   description="Send music directly to the audio device. Other apps may be silent while it’s in use."
                   checked={bitPerfectRequested} change={checked => setOutput(device, checked)} />
                 <p className="player-output-status" role="status">
-                  <strong>{bitPerfectActive ? "Exclusive output active" : "Shared output active"}</strong>
+                  <strong>{exclusiveActive ? "Exclusive output active" : signalPath.session ? "Shared output active" : "Output inactive"}</strong>
                   <span>{statusDetail}</span>
                 </p>
               </Popover.Popup>
@@ -145,7 +147,7 @@ export function PlayerTools({
           </Popover.Portal>
         )}
       </Popover.Root>
-      <PlayerVolume volume={Math.round(volume * 100)} setVolume={(pct, persist) => setVolume(pct / 100, persist)} mute={toggleMute} locked={bitPerfectActive} />
+      <PlayerVolume volume={Math.round(volume * 100)} setVolume={(pct, persist) => setVolume(pct / 100, persist)} mute={toggleMute} locked={unityGain} />
     </>
   );
 }
@@ -215,22 +217,34 @@ export function Timeline({ durationMs, onSeek }: { durationMs: number; onSeek: (
   );
 }
 
+function signalModeLabel(signalPath: SignalPathDto): string {
+  const session = signalPath.session;
+  if (!session) return "Output unknown";
+  if (session.access === "shared") return "Shared";
+  if (session.outcome === "exact" && session.acceptedFormat !== null && session.formatEvidence === "observed"
+    && session.decoderExactCapable && session.unityGain && session.processing.length === 0) return "Bit-perfect";
+  return session.outcome === "converted" ? "Converted exclusive" : "Exclusive, format unverified";
+}
+
+function formatPcm(depth: number | null | undefined, hz: number | null | undefined): string {
+  return [depth ? `${depth}-bit` : null, hz ? `${Number((hz / 1000).toFixed(1))} kHz` : null]
+    .filter(Boolean).join(" / ") || "Unknown";
+}
+
 export function formatSignalBadge(track: LocalTrackEntry, signalPath: SignalPathDto): string {
-  if (track.isPreview) return "MP3 preview";
-  const mode = signalPath.mode === "bit_perfect" ? "Bit-perfect" : "Shared";
-  const depth = signalPath.bitDepth ?? track.bitDepth, hz = signalPath.sampleRate ?? track.sampleRate;
-  const rate = hz ? `${Number((hz / 1000).toFixed(1))} kHz` : null;
-  return `${[depth ? `${depth}-bit` : null, rate].filter(Boolean).join(" / ") || "MP3"} · ${mode}`;
+  const source = track.isPreview ? "MP3 preview" : formatPcm(signalPath.bitDepth ?? track.bitDepth, signalPath.sampleRate ?? track.sampleRate);
+  return `${source} · ${signalModeLabel(signalPath)}`;
 }
 
 export function Signal({ track, signalPath }: { track: LocalTrackEntry; signalPath: SignalPathDto }) {
-  const depth = signalPath.bitDepth ?? track.bitDepth, hz = signalPath.sampleRate ?? track.sampleRate;
-  const rateLabel = hz ? `${Number((hz / 1000).toFixed(1))} kHz` : "—";
-  const kbps = signalPath.pcmBitrateKbps ?? (depth && hz ? Math.round((hz / 1000) * depth * 2) : null);
-  const modeLabel = signalPath.mode === "bit_perfect" ? "Bit-perfect" : "Shared";
-  const rows: [string, string][] = track.isPreview ? [["Format", "MP3 preview"]]
-    : depth ? [["PCM bitrate", kbps ? `${new Intl.NumberFormat().format(kbps)} kbps` : "—"], ["Bit depth", `${depth}-bit`], ["Sample rate", rateLabel], ["Output", modeLabel]]
-      : [["Format", "MP3"], ["Sample rate", rateLabel], ["Output", modeLabel]];
+  const output = signalPath.session?.acceptedFormat;
+  const source = track.isPreview ? "MP3 preview" : formatPcm(signalPath.bitDepth ?? track.bitDepth, signalPath.sampleRate ?? track.sampleRate);
+  const rows: [string, string][] = [["Source", source]];
+  if (!track.isPreview && signalPath.pcmBitrateKbps !== null) {
+    rows.push(["PCM bitrate", `${new Intl.NumberFormat().format(signalPath.pcmBitrateKbps)} kbps`]);
+  }
+  rows.push(["Output", output ? formatPcm(output.validBits, output.sampleRate) : "Unknown"],
+    ["Path", signalModeLabel(signalPath)]);
   return (
     <dl className="player-signal" aria-label="Audio format">
       {rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
