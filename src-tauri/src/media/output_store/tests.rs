@@ -8,25 +8,44 @@ async fn mp3_preview_receipt_cannot_satisfy_or_replace_full_audio() {
     #[cfg(not(target_os = "macos"))]
     crate::storage::Storage::initialize(database.clone()).unwrap();
     #[cfg(target_os = "macos")]
-    Connection::open(&database).unwrap().execute_batch(RECEIPT_SCHEMA).unwrap();
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch(RECEIPT_SCHEMA)
+        .unwrap();
     let store = OutputStore::new(database.clone(), root.clone());
     let path = root.join("track - Preview.mp3");
     let cancel = CancellationToken::new();
-    let preview = Receipt { kind: "audio_preview", identity: "42".into(), variant: "mp3".into() };
-    let full = Receipt { kind: "audio", ..preview.clone() };
+    let preview = Receipt {
+        kind: "audio_preview",
+        identity: "42".into(),
+        variant: "mp3".into(),
+    };
+    let full = Receipt {
+        kind: "audio",
+        ..preview.clone()
+    };
     #[cfg(not(target_os = "macos"))]
     let full_path = {
         let full_path = root.join("track.mp3");
         let full_stage = store.stage(&root, ".mp3").await.unwrap();
         fs::write(full_stage.path(), "full audio").unwrap();
-        store.publish(full_stage, &full_path, &full, &cancel).await.unwrap();
+        store
+            .publish(full_stage, &full_path, &full, &cancel)
+            .await
+            .unwrap();
         full_path
     };
     let stage = store.stage(&root, ".mp3").await.unwrap();
     fs::write(stage.path(), "preview audio").unwrap();
-    store.publish(stage, &path, &preview, &cancel).await.unwrap();
+    store
+        .publish(stage, &path, &preview, &cancel)
+        .await
+        .unwrap();
     assert!(store.verify(&path, &preview, &cancel).await.unwrap());
-    assert_eq!(store.verify(&path, &full, &cancel).await.unwrap_err().code, "output_conflict");
+    assert_eq!(
+        store.verify(&path, &full, &cancel).await.unwrap_err().code,
+        "output_conflict"
+    );
     assert!(store.offer_replacement(&path, "42", &cancel).await.is_err());
     #[cfg(not(target_os = "macos"))]
     assert!(store.verify(&full_path, &full, &cancel).await.unwrap());
@@ -34,8 +53,16 @@ async fn mp3_preview_receipt_cannot_satisfy_or_replace_full_audio() {
     #[cfg(not(target_os = "macos"))]
     {
         let db = Connection::open(&database).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
-        assert_eq!(db.pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0)).unwrap(), "ok");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            crate::storage::SCHEMA_VERSION
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
         fs::write(&path, "tampered preview").unwrap();
         assert!(store.verify(&path, &preview, &cancel).await.is_err());
     }
@@ -46,12 +73,22 @@ async fn confirmed_audio_replacement_revalidates_the_path_identity_and_old_diges
     let directory = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(directory.path()).unwrap();
     let database = root.join("receipts.sqlite3");
-    Connection::open(&database).unwrap().execute_batch(RECEIPT_SCHEMA).unwrap();
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch(RECEIPT_SCHEMA)
+        .unwrap();
     let store = OutputStore::new(database, root.clone());
     let path = root.join("track.flac");
     let cancel = CancellationToken::new();
-    let old = Receipt { kind: "audio", identity: "42".into(), variant: "old tags".into() };
-    let new = Receipt { variant: "new tags".into(), ..old.clone() };
+    let old = Receipt {
+        kind: "audio",
+        identity: "42".into(),
+        variant: "old tags".into(),
+    };
+    let new = Receipt {
+        variant: "new tags".into(),
+        ..old.clone()
+    };
     let first = store.stage(&root, ".flac").await.unwrap();
     fs::write(first.path(), "old audio").unwrap();
     store.publish(first, &path, &old, &cancel).await.unwrap();
@@ -59,19 +96,43 @@ async fn confirmed_audio_replacement_revalidates_the_path_identity_and_old_diges
     let approval = store.offer_replacement(&path, "42", &cancel).await.unwrap();
     let unapproved = store.stage(&root, ".flac").await.unwrap();
     fs::write(unapproved.path(), "new audio").unwrap();
-    assert_eq!(store.publish(unapproved, &path, &new, &cancel).await.unwrap_err().code, "output_conflict");
+    assert_eq!(
+        store
+            .publish(unapproved, &path, &new, &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        "output_conflict"
+    );
     fs::write(&path, "outside edit").unwrap();
     let stale = store.stage(&root, ".flac").await.unwrap();
     fs::write(stale.path(), "new audio").unwrap();
-    assert_eq!(store.publish_replacement(stale, &path, &new, &approval, &cancel).await.unwrap_err().code, "output_conflict");
+    assert_eq!(
+        store
+            .publish_replacement(stale, &path, &new, &approval, &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        "output_conflict"
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), "outside edit");
     fs::write(&path, "old audio").unwrap();
     let approved = store.stage(&root, ".flac").await.unwrap();
     fs::write(approved.path(), "new audio").unwrap();
-    assert!(!store.publish_replacement(approved, &path, &new, &approval, &cancel).await.unwrap());
+    assert!(
+        !store
+            .publish_replacement(approved, &path, &new, &approval, &cancel)
+            .await
+            .unwrap()
+    );
     assert!(store.verify(&path, &new, &cancel).await.unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(), "new audio");
-    assert!(store.verify_replacement(&path, "42", &approval, &cancel).await.is_err());
+    assert!(
+        store
+            .verify_replacement(&path, "42", &approval, &cancel)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -178,4 +239,100 @@ async fn interrupted_playlist_replacement_recovers_only_a_known_digest() {
         fs::read_to_string(path).unwrap(),
         "a user changed the export\n"
     );
+}
+
+type PublishBarrier = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+static PUBLISH_BARRIER: std::sync::Mutex<Option<PublishBarrier>> = std::sync::Mutex::new(None);
+
+fn wait_for_publish_writer(_: i32) -> bool {
+    let barrier = PUBLISH_BARRIER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some((entered, release)) = barrier {
+        return entered.send(()).is_ok()
+            && release
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
+    }
+    true
+}
+
+#[tokio::test]
+async fn suspend_after_publish_admission_settles_the_atomic_file_and_receipt_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    let database = root.join("receipts.sqlite3");
+    let connection = Connection::open(&database).unwrap();
+    connection.execute_batch(RECEIPT_SCHEMA).unwrap();
+    let store = OutputStore::new(database, root.clone());
+    let stage = store.stage(&root, ".bin").await.unwrap();
+    fs::write(stage.path(), b"complete verified data").unwrap();
+    store
+        .with_db(|db| {
+            db.busy_handler(Some(wait_for_publish_writer))
+                .map_err(|_| storage_error())?;
+            Ok(())
+        })
+        .unwrap();
+    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release, release_rx) = std::sync::mpsc::sync_channel(1);
+    *PUBLISH_BARRIER.lock().unwrap() = Some((entered, release_rx));
+    let lifecycle = crate::lifecycle::Lifecycle::default();
+    let tasks = tokio_util::task::TaskTracker::new();
+    let stop = CancellationToken::new();
+    let (_, cancel) = lifecycle.bind(&stop, &stop, &tasks).unwrap();
+    let retired = cancel.clone().drop_guard();
+    let target = root.join("published.bin");
+    let receipt = Receipt {
+        kind: "audio",
+        identity: "42".into(),
+        variant: "fixture".into(),
+    };
+    let (publisher, published_path, published_receipt, cancelled) = (
+        store.clone(),
+        target.clone(),
+        receipt.clone(),
+        cancel.clone(),
+    );
+    let publication = tokio::spawn(async move {
+        publisher
+            .publish(stage, &published_path, &published_receipt, &cancelled)
+            .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(std::time::Duration::from_secs(3)))
+        .await
+        .unwrap()
+        .unwrap();
+    // SQLite writer contention occurs after the final cancel/admission check and
+    // file sync, inside the receipt transaction preceding the atomic rename.
+    lifecycle.notify(crate::lifecycle::PowerEvent::Suspend);
+    while !cancel.is_cancelled() {
+        tokio::task::yield_now().await;
+    }
+    connection.execute_batch("COMMIT").unwrap();
+    release.send(()).unwrap();
+    assert!(!publication.await.unwrap().unwrap());
+    let fresh = CancellationToken::new();
+    assert_eq!(fs::read(&target).unwrap(), b"complete verified data");
+    assert!(store.verify(&target, &receipt, &fresh).await.unwrap());
+    let duplicate = store.stage(&root, ".bin").await.unwrap();
+    fs::write(duplicate.path(), b"complete verified data").unwrap();
+    assert!(
+        store
+            .publish(duplicate, &target, &receipt, &fresh)
+            .await
+            .unwrap()
+    );
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM media_receipts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(retired);
+    tasks.close();
+    tasks.wait().await;
 }

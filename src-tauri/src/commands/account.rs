@@ -98,7 +98,5 @@ pub fn cancel_account_validation(app: Managed<'_>, attempt: String) {
 
 #[tauri::command]
 pub fn retry_connection(app: Managed<'_>) -> Result<()> {
-    app.state().ensure_open()?;
-    app.qobuz.retry_connection();
-    Ok(())
+    app.retry_connection()
 }

@@ -1,5 +1,6 @@
 pub mod fs_kind;
 pub mod paths;
+pub(crate) mod power;
 pub mod shell;
 
 #[cfg(windows)]

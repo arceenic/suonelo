@@ -1,6 +1,7 @@
+import { subscribeOwned } from "./desktop-subscription";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
-  Account, AudioDeviceDto, AuthPhase, Bookmark, BookmarkScope, BookmarkSnapshot, Bootstrap,
+  Account, ApplicationLifecycle, AudioDeviceDto, AuthPhase, Bookmark, BookmarkScope, BookmarkSnapshot, Bootstrap,
   CloseDecision, ConnectionLimit, Credentials, DataFolderMode, Destination, ExploreCategory,
   ExploreDetail, ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind,
   ExploreSubmissionReport, ExploreSubmissionRequest, LargePlan, LinkFileInspection, LyricsPreview,
@@ -12,13 +13,10 @@ import type {
 
 export type * from "./ipc-types";
 
-function subscribe<T>(command: string, receive: (snapshot: T) => void) {
-  const channel = new Channel<T>(receive);
-  return invoke<void>(command, { channel });
-}
-
 export const desktop = {
   // Application lifecycle & data folder
+  lifecycleSnapshot: () => invoke<ApplicationLifecycle>("lifecycle_snapshot"),
+  applicationVisibility: (visible: boolean) => invoke<void>("application_visibility", { visible }),
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
   selectInitialDataFolder: (mode: DataFolderMode, customPath?: string) =>
     invoke<Bootstrap>("select_initial_data_folder", { mode, customPath }),
@@ -32,7 +30,7 @@ export const desktop = {
   // Queue & downloads
   queueSnapshot: () => invoke<QueueSnapshot>("queue_snapshot"),
   setQueuePaused: (paused: boolean) => invoke<QueueSnapshot>("set_queue_paused", { paused }),
-  subscribeQueue: (receive: (event: QueueEvent) => void) => subscribe("subscribe_queue", receive),
+  subscribeQueue: (receive: (event: QueueEvent) => void, signal?: AbortSignal) => subscribeOwned("queue", receive, signal),
   submitLinks: (text: string, destination: Destination, qualityOverride?: number) =>
     invoke<SubmissionReport>("submit_links", { text, destination, qualityOverride }),
   inspectLinkFile: (path: string) => invoke<LinkFileInspection>("inspect_link_file", { path }),
@@ -61,7 +59,7 @@ export const desktop = {
   retryConnection: () => invoke<void>("retry_connection"),
 
   // Bookmarks
-  subscribeBookmarks: (receive: (snapshot: BookmarkSnapshot) => void) => subscribe("subscribe_bookmarks", receive),
+  subscribeBookmarks: (receive: (snapshot: BookmarkSnapshot) => void, signal?: AbortSignal) => subscribeOwned("bookmarks", receive, signal),
   listBookmarks: () => invoke<Bookmark[]>("list_bookmarks"),
   downloadBookmarks: (scope: BookmarkScope) => invoke<SubmissionReport>("download_bookmarks", { scope }),
   retryBookmark: (id: number) => invoke<void>("retry_bookmark", { id }),
@@ -121,6 +119,7 @@ export const desktop = {
   cancelAccountValidation: (attempt: string) => invoke<void>("cancel_account_validation", { attempt }),
 
   // Local audio player
+  playerSnapshot: () => invoke<PlayerSnapshot>("player_snapshot"),
   playerListDevices: () => invoke<AudioDeviceDto[]>("player_list_devices"),
   playerPlayReleaseTrack: (jobId: number, fileId: number) =>
     invoke<PlayerSnapshot>("player_play_release_track", { jobId, fileId }),

@@ -1,7 +1,6 @@
 mod discovery;
+mod hosted_validation;
 mod probe;
-#[cfg(test)]
-mod tests;
 pub mod token_extract;
 
 use discovery::discovery_unavailable;
@@ -150,7 +149,9 @@ impl QobuzClient {
         &self,
         input: &Credentials,
     ) -> Result<(Credentials, String), QobuzError> {
-        let (credentials, id, _) = self.validate_account_with_phase(input, false, |_| {}).await?;
+        let (credentials, id, _) = self
+            .validate_account_with_phase(input, false, |_| {})
+            .await?;
         Ok((credentials, id))
     }
 
@@ -162,7 +163,9 @@ impl QobuzClient {
         on_phase: impl FnMut(AuthPhase) + Send,
     ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
         if input.transport == TokenTransport::HeaderOnly {
-            return self.validate_with_candidates_with_phase(input, None, on_phase).await;
+            return self
+                .validate_with_candidates_with_phase(input, None, on_phase)
+                .await;
         }
         validation_deadline(validate_token(
             input.clone(),
@@ -196,7 +199,9 @@ impl QobuzClient {
         on_phase: impl FnMut(AuthPhase) + Send,
     ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
         if input.transport == TokenTransport::HeaderOnly {
-            return self.validate_with_candidates_with_phase(input, None, on_phase).await;
+            return self
+                .validate_with_candidates_with_phase(input, None, on_phase)
+                .await;
         }
         validation_deadline(validate_token(
             input.clone(),
@@ -230,12 +235,24 @@ impl QobuzClient {
         validation_deadline(self.validate_hosted(input, discovered, on_phase)).await
     }
 
-    async fn account_identity(
+    pub(crate) async fn live_account_identity(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<String, QobuzError> {
+        self.account_identity(credentials).await.map(|(id, _)| id)
+    }
+
+    pub(super) async fn account_identity(
         &self,
         credentials: &Credentials,
     ) -> Result<(String, SessionSummary), QobuzError> {
         let body = self
-            .request_with_budget("user/get", Vec::new, credentials, &RetryBudget::validation())
+            .request_with_budget(
+                "user/get",
+                Vec::new,
+                credentials,
+                &RetryBudget::validation(),
+            )
             .await
             .map_err(|failure| validation_error(failure.error))?;
         let id = verified_account_id(&body)?;
@@ -243,81 +260,7 @@ impl QobuzClient {
         Ok((id, summary))
     }
 
-    async fn validate_hosted(
-        &self,
-        input: &Credentials,
-        discovered: Option<Candidates>,
-        mut on_phase: impl FnMut(AuthPhase) + Send,
-    ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
-        let mut effective = normalized_credentials(input.clone())?;
-        if effective.transport != TokenTransport::HeaderOnly {
-            return Err(app_pair_rejected());
-        }
-        let candidates = if let Some(candidates) = discovered {
-            candidates
-        } else if valid_app_id(&effective.app_id) && !effective.app_secret.is_empty() {
-            Candidates {
-                app_id: effective.app_id.clone(),
-                secrets: vec![std::mem::take(&mut effective.app_secret)],
-            }
-        } else {
-            return Err(app_pair_rejected());
-        };
-        zeroize_replace(&mut effective.app_id, &candidates.app_id);
-        on_phase(AuthPhase::VerifyingIdentity);
-        let (account_id, mut summary) = self.account_identity(&effective).await?;
-        on_phase(AuthPhase::ProbingStream);
-        let budget = RetryBudget::validation();
-        let mut probes = SigningProbes::new();
-        let mut inconclusive = false;
-        let mut preview_secret = None;
-        for secret in &candidates.secrets {
-            if probes.remaining == 0 {
-                break;
-            }
-            zeroize_replace(&mut effective.app_secret, secret);
-            let credentials = &effective;
-            let budget = &budget;
-            let outcome = probe_candidate(
-                &mut probes,
-                |track_id: String, format_id| async move {
-                    let offer = self
-                        .signed_stream_request_with_budget(&track_id, format_id, credentials, budget)
-                        .await;
-                    verify_discovered_offer(offer, format_id)
-                },
-                || self.alternate_signing_tracks(credentials, budget),
-            )
-            .await?;
-            match outcome {
-                SigningProbe::Verified => {
-                    effective.access_mode = AccessMode::Full;
-                    if summary.tier_label.is_none() {
-                        summary.tier_label = Some("Studio".to_owned());
-                    }
-                    return Ok((effective, account_id, summary));
-                }
-                SigningProbe::Preview => {
-                    preview_secret.get_or_insert(secret);
-                }
-                SigningProbe::Unavailable => inconclusive = true,
-                SigningProbe::Rejected => (),
-            }
-        }
-        if let Some(secret) = preview_secret {
-            zeroize_replace(&mut effective.app_secret, secret);
-            effective.access_mode = AccessMode::Preview;
-            summary.tier_label = Some("MP3 previews".to_owned());
-            return Ok((effective, account_id, summary));
-        }
-        if inconclusive {
-            Err(signing_inconclusive())
-        } else {
-            Err(app_pair_rejected())
-        }
-    }
-
-    async fn alternate_signing_tracks(
+    pub(super) async fn alternate_signing_tracks(
         &self,
         credentials: &Credentials,
         budget: &RetryBudget,
@@ -405,7 +348,11 @@ where
             }
         }
         (false, false) => {
-            return Err(QobuzError::new("invalid_app_id", "Enter a nine-digit Qobuz App ID.", false));
+            return Err(QobuzError::new(
+                "invalid_app_id",
+                "Enter a nine-digit Qobuz App ID.",
+                false,
+            ));
         }
         _ => {
             return Err(QobuzError::new(
@@ -516,7 +463,10 @@ pub(crate) fn parse_session_summary(
     transport: TokenTransport,
     access_mode: AccessMode,
 ) -> SessionSummary {
-    let user = account.get("user").filter(|v| v.is_object()).unwrap_or(account);
+    let user = account
+        .get("user")
+        .filter(|v| v.is_object())
+        .unwrap_or(account);
     let auth_method = Some(match transport {
         TokenTransport::HeaderOnly => "email",
         TokenTransport::Query => "token",
@@ -526,7 +476,11 @@ pub(crate) fn parse_session_summary(
         .filter_map(|field| user.get(*field).and_then(Value::as_str))
         .find_map(mask_identity_hint);
     let tier_label = parse_tier_label(user, access_mode);
-    SessionSummary { tier_label, masked_hint, auth_method }
+    SessionSummary {
+        tier_label,
+        masked_hint,
+        auth_method,
+    }
 }
 
 fn mask_identity_hint(raw: &str) -> Option<String> {
@@ -566,17 +520,24 @@ fn parse_tier_label(user: &Value, access_mode: AccessMode) -> Option<String> {
     if labels.iter().any(|text| text.contains("studio")) {
         return Some("Studio".to_owned());
     }
-    let hires = user.pointer("/credential/parameters/hires_streaming").and_then(Value::as_bool);
-    let lossless = user.pointer("/credential/parameters/lossless_streaming").and_then(Value::as_bool);
+    let hires = user
+        .pointer("/credential/parameters/hires_streaming")
+        .and_then(Value::as_bool);
+    let lossless = user
+        .pointer("/credential/parameters/lossless_streaming")
+        .and_then(Value::as_bool);
     if hires == Some(true) || lossless == Some(true) {
         return Some("Studio".to_owned());
     }
     if (hires == Some(false) && lossless == Some(false))
-        || labels.iter().any(|text| text.contains("mp3") || text.contains("preview") || text.contains("free"))
+        || labels
+            .iter()
+            .any(|text| text.contains("mp3") || text.contains("preview") || text.contains("free"))
     {
         return Some("MP3 previews".to_owned());
     }
     (access_mode == AccessMode::Full).then(|| "Studio".to_owned())
 }
 
-
+#[cfg(test)]
+mod tests;

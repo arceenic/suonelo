@@ -1,4 +1,5 @@
 export type Mode = "system" | "light" | "dark";
+export type ApplicationLifecycle = { cycle: number; phase: "awake" | "suspending" | "suspended" | "resuming" };
 export type DownloadMode = "sequential" | "concurrent";
 export type DefaultHome = "downloads" | "explore";
 export type DataFolderMode = "appdata" | "custom" | "legacy_portable";
@@ -465,6 +466,7 @@ export interface OutputSessionDto {
   id: number; requestedDevice: string | null; requestedExclusive: boolean; deviceId: string | null;
   access: "shared" | "exclusive"; outcome: "exact" | "converted" | "shared" | "unverified";
   acceptedFormat: PcmFormatDto | null; formatEvidence: FormatEvidence; processing: string[];
+  formatScope: "client_stream"; sharedEngineFormat: PcmFormatDto | null; physicalFormat: PcmFormatDto | null;
   decoderExactCapable: boolean; unityGain: boolean;
 }
 export interface PresentationClockDto {

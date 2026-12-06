@@ -6,6 +6,9 @@ import {
   type ExploreDetail, type ExploreFeed, type ExploreItem, type ExploreItemKind, type SearchGenre,
 } from "./desktop";
 import { isPreviewEligible, loadSearchGenres } from "./use-catalog-search";
+import { useRequestActivity } from "./use-request-activity";
+import { useExploreArtwork } from "./use-explore-artwork";
+export { exploreArtworkKey } from "./use-explore-artwork";
 
 export const exploreCategories: readonly { id: ExploreCategory; label: string }[] = [
   { id: "new_releases", label: "New Releases" },
@@ -16,8 +19,6 @@ export const exploreCategories: readonly { id: ExploreCategory; label: string }[
 ];
 
 export const exploreKey = (kind: ExploreItemKind, id: string) => `${kind}:${id}`;
-export const exploreArtworkKey = (kind: ExploreItemKind, id: string, hires = false) =>
-  hires ? `${kind}:${id}:hires` : `${kind}:${id}`;
 
 export function useExplore({
   account, scrollPane, notify, beforeQueue, initialCategory = "new_releases",
@@ -43,7 +44,6 @@ export function useExplore({
   const [selectedTracks, setSelectedTracks] = useState<string[]>([]);
   const [wholeItem, setWholeItem] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [artwork, setArtwork] = useState<Record<string, string | null>>({});
 
   const seq = useRef(0);
   const opener = useRef<string | undefined>(undefined);
@@ -55,8 +55,7 @@ export function useExplore({
   const emptyRef = useRef<ExploreCategory[]>([]);
   const categoryRef = useRef<ExploreCategory>(category);
   const genresRef = useRef<number[]>(selectedGenres);
-  const artworkRef = useRef<Record<string, string | null>>({});
-  const artworkInFlight = useRef(new Set<string>());
+  const feedEpoch = useRef<number | undefined>(undefined);
   const accountReady = account === undefined || account.state === "ready";
   const accountEpoch = account?.epoch ?? 0;
 
@@ -66,12 +65,20 @@ export function useExplore({
   genresRef.current = selectedGenres;
 
   const nextSeq = () => (seq.current = Math.max(Date.now() * 1000, seq.current + 1));
+  const activity = useRequestActivity(accountEpoch, () => {
+    nextSeq(); artworkState.park(); loadingMoreRef.current = false;
+    setLoading(false); setRefreshing(false); setLoadingMore(false); setDetailLoading(false);
+  }, accountReady);
+  const artworkState = useExploreArtwork(accountEpoch, accountReady, activity);
+  const { artwork, loadArtwork } = artworkState;
 
   const resetDetail = useCallback((item?: ExploreItem) => {
     setOpeningItem(item); setDetail(undefined); setDetailError(""); setSelectedTracks([]); setWholeItem(false);
   }, []);
 
   const fetchFeed = useCallback(async (cat: ExploreCategory, genreIds: number[], isRefresh = false) => {
+    const accept = activity.capture();
+    if (!accept()) return;
     const request = nextSeq();
     loadingMoreRef.current = false;
     setLoadingMore(false);
@@ -82,7 +89,7 @@ export function useExplore({
       const result = await desktop.exploreFeed({
         sequence: request, category: cat, genres: genreIds, offset: 0, refresh: isRefresh,
       });
-      if (seq.current !== request) return;
+      if (!accept() || seq.current !== request) return;
       if (result.items.length === 0) {
         const nextEmpty = emptyRef.current.includes(cat) ? emptyRef.current : [...emptyRef.current, cat];
         emptyRef.current = nextEmpty;
@@ -104,16 +111,18 @@ export function useExplore({
         setFeed(result);
       }
     } catch (err) {
-      if (seq.current === request && errorCode(err) !== "explore_cancelled") setError(errorMessage(err));
+      if (accept() && seq.current === request && errorCode(err) !== "explore_cancelled") setError(errorMessage(err));
     } finally {
-      if (seq.current === request) { setLoading(false); setRefreshing(false); }
+      if (accept() && seq.current === request) { setLoading(false); setRefreshing(false); }
     }
   }, []);
 
   const syncEmptyCategories = useCallback(async (genreIds: number[]) => {
+    const accept = activity.capture();
+    if (!accept()) return;
     try {
       const known = await desktop.exploreEmptyCategories(genreIds);
-      if (!Array.isArray(known)) return;
+      if (!accept() || !Array.isArray(known)) return;
       const merged = Array.from(new Set([...emptyRef.current, ...known]));
       if (merged.length !== emptyRef.current.length || merged.some((id, i) => emptyRef.current[i] !== id)) {
         emptyRef.current = merged;
@@ -133,6 +142,8 @@ export function useExplore({
   }, [fetchFeed]);
 
   const loadMore = useCallback(async () => {
+    const accept = activity.capture();
+    if (!accept()) return;
     const current = feedRef.current;
     if (!current || current.category !== category || !current.hasMore || loadingMoreRef.current || loading || refreshing) return;
     const request = nextSeq();
@@ -143,7 +154,7 @@ export function useExplore({
       const page = await desktop.exploreFeed({
         sequence: request, category, genres: selectedGenres, offset: current.nextOffset, refresh: false,
       });
-      if (seq.current !== request) return;
+      if (!accept() || seq.current !== request) return;
       setFeed(prev => {
         if (!prev || prev.category !== page.category) return page;
         const seen = new Set(prev.items.map(item => exploreKey(item.kind, item.id)));
@@ -161,9 +172,9 @@ export function useExplore({
         };
       });
     } catch (err) {
-      if (seq.current === request && errorCode(err) !== "explore_cancelled") setLoadMoreError(errorMessage(err));
+      if (accept() && seq.current === request && errorCode(err) !== "explore_cancelled") setLoadMoreError(errorMessage(err));
     } finally {
-      if (seq.current === request) {
+      if (accept() && seq.current === request) {
         loadingMoreRef.current = false;
         setLoadingMore(false);
       }
@@ -171,53 +182,46 @@ export function useExplore({
   }, [category, selectedGenres, loading, refreshing]);
 
   const loadDetail = useCallback(async (item: ExploreItem) => {
+    const accept = activity.capture();
+    if (!accept()) return;
     const request = nextSeq();
     setDetailLoading(true); setDetailError("");
     try {
       const result = await desktop.exploreDetail({ sequence: request, kind: item.kind, id: item.id });
-      if (seq.current === request) { setDetail(result); setOpeningItem(result.item); }
+      if (accept() && seq.current === request) { setDetail(result); setOpeningItem(result.item); }
     } catch (err) {
-      if (seq.current === request && errorCode(err) !== "explore_cancelled") setDetailError(errorMessage(err));
+      if (accept() && seq.current === request && errorCode(err) !== "explore_cancelled") setDetailError(errorMessage(err));
     } finally {
-      if (seq.current === request) setDetailLoading(false);
+      if (accept() && seq.current === request) setDetailLoading(false);
     }
   }, []);
 
-  const loadArtwork = useCallback((kind: ExploreItemKind, id: string, hires = false) => {
-    const key = exploreArtworkKey(kind, id, hires);
-    if (key in artworkRef.current || artworkInFlight.current.has(key)) return;
-    artworkInFlight.current.add(key);
-    const epoch = accountEpoch;
-    void desktop.exploreArtwork(kind, id, hires).then(url => {
-      if (epoch !== accountEpoch) return;
-      artworkRef.current[key] = url;
-      setArtwork(prev => (prev[key] === url ? prev : { ...prev, [key]: url }));
-    }).catch(() => {
-      if (epoch !== accountEpoch) return;
-      artworkRef.current[key] = null;
-      setArtwork(prev => (key in prev ? prev : { ...prev, [key]: null }));
-    }).finally(() => artworkInFlight.current.delete(key));
-  }, [accountEpoch]);
-
   useEffect(() => {
-    artworkRef.current = {}; artworkInFlight.current.clear(); setArtwork({}); resetDetail();
+    nextSeq(); resetDetail(); setFeed(undefined);
     emptyRef.current = []; setEmptyCategories([]);
     if (!accountReady) {
       nextSeq(); setFeed(undefined); setError(""); setLoadMoreError(""); setLoadingMore(false); setGenresOpen(false);
       return;
     }
-    let mounted = true;
-    void loadSearchGenres().then(value => { if (mounted) setGenres(value); }).catch(() => undefined);
-    void syncEmptyCategories(selectedGenres);
-    void fetchFeed(category, selectedGenres);
+  }, [accountReady, accountEpoch]);
+
+  useEffect(() => {
+    if (!accountReady || !activity.state.current.active) return;
+    const accept = activity.capture();
+    const accountChanged = feedEpoch.current !== accountEpoch;
+    feedEpoch.current = accountEpoch;
+    void loadSearchGenres().then(value => { if (accept()) setGenres(value); }).catch(() => undefined);
+    void syncEmptyCategories(genresRef.current);
+    if (!accountChanged && openingItem) { if (!detail) void loadDetail(openingItem); }
+    else void fetchFeed(categoryRef.current, genresRef.current);
     let stopListen: (() => void) | undefined;
     void listen("explore-updated", () => {
-      if (mounted) void syncEmptyCategories(genresRef.current);
+      if (accept()) void syncEmptyCategories(genresRef.current);
     }).then(unlisten => {
-      if (mounted) stopListen = unlisten; else unlisten();
+      if (accept()) stopListen = unlisten; else unlisten();
     }).catch(() => undefined);
-    return () => { mounted = false; stopListen?.(); };
-  }, [accountReady, accountEpoch]);
+    return () => { stopListen?.(); };
+  }, [accountReady, accountEpoch, activity.activation]);
 
   useLayoutEffect(() => {
     if (openingItem) {

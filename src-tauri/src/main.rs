@@ -7,15 +7,16 @@ mod data_folder;
 mod diagnostics;
 mod error;
 mod explore;
+mod lifecycle;
 mod link_import;
 mod locations;
 mod lyrics_preview;
 mod media;
 mod net_url;
 mod platform;
+mod player;
 #[cfg(any(not(target_os = "macos"), test))]
 mod profile_migration;
-mod player;
 mod qobuz;
 mod queue;
 mod recovery;
@@ -65,6 +66,7 @@ fn main() {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = state.handle.set(app.handle().clone());
+                state.install_power();
                 let window = app
                     .config()
                     .app
@@ -99,89 +101,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::bootstrap,
-            commands::preload_frontend_ready,
-            commands::queue_snapshot,
-            commands::set_queue_paused,
-            commands::subscribe_queue,
-            commands::submit_links,
-            commands::inspect_link_file,
-            commands::submit_imported_links,
-            commands::clear_downloads,
-            commands::retry_job,
-            commands::retry_file,
-            commands::retry_track_lyrics,
-            commands::read_track_lyrics,
-            commands::replace_search_audio,
-            commands::download_again,
-            commands::cancel_job,
-            commands::remove_job,
-            commands::apply_settings_to_pending,
-            commands::decide_large_submission,
-            commands::list_bookmarks,
-            commands::subscribe_bookmarks,
-            commands::download_bookmarks,
-            commands::retry_bookmark,
-            commands::remove_bookmarks,
-            commands::clear_bookmarks,
-            commands::read_settings,
-            commands::patch_settings,
-            commands::save_connection_limit,
-            commands::migrate_theme,
-            commands::reset_settings,
-            commands::reset_vault,
-            #[cfg(target_os = "linux")]
-            commands::retry_vault_access,
-            commands::validate_credentials,
-            commands::start_email_sign_in,
-            commands::focus_email_sign_in,
-            commands::confirm_account_validation,
-            commands::cancel_account_validation,
-            commands::open_containing_folder,
-            commands::release_folder_status,
-            commands::open_release_folder,
-            commands::retry_connection,
-            commands::explore_feed,
-            commands::explore_empty_categories,
-            commands::explore_detail,
-            commands::explore_artwork,
-            commands::explore_submit,
-            commands::search_genres,
-            commands::search_query,
-            commands::search_cancel,
-            commands::search_detail,
-            commands::search_artwork,
-            commands::clear_search_history,
-            commands::prepare_search_submission,
-            commands::commit_search_submission,
-            commands::list_recent_searches,
-            commands::record_recent_search,
-            commands::remove_recent_search,
-            commands::clear_recent_searches,
-            commands::search_suggest,
-            commands::search_suggest_cancel,
-            commands::metadata_catalog,
-            commands::preview_output,
-            commands::select_initial_data_folder,
-            commands::retry_data_folder,
-            commands::relocate_data_folder,
-            commands::request_close,
-            commands::shutdown_session,
-            commands::open_about_link,
-            commands::player_list_devices,
-            commands::player_play_release_track,
-            commands::player_toggle_pause,
-            commands::player_seek,
-            commands::player_next,
-            commands::player_previous,
-            commands::player_stop,
-            commands::player_set_volume,
-            commands::player_set_transient_volume,
-            commands::player_track_artwork,
-            commands::player_set_output,
-            commands::subscribe_player,
-        ]);
+        .invoke_handler(commands::application_handler!());
     #[cfg(not(target_os = "macos"))]
     if builder.run(tauri::generate_context!()).is_err() {
         #[cfg(windows)]
@@ -207,6 +127,7 @@ fn setup_macos(app: &mut tauri::App<tauri::Wry>) -> error::Result<()> {
     let profile = platform::paths::macos_profile(app)?;
     let state = app::App::initialize_macos(profile.root, profile.qa_name.as_deref())?;
     let _ = state.handle.set(app.handle().clone());
+    state.install_power();
     app.manage(state.clone());
     macos::install_quit_handler(app.handle())?;
 

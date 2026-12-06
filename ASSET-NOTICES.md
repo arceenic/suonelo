@@ -8,6 +8,8 @@
 - The pure-Rust JPEG encoder `jpegli-rs` is licensed under AGPL-3.0-or-later (`JPEGLI-RS-AGPL-3.0.txt`).
 - The pure-Rust audio decoder `symphonia` is licensed under MPL-2.0 (`SYMPHONIA-MPL-2.0.txt`).
 - The Linux ALSA bindings crate `alsa` is dual-licensed under Apache-2.0 OR MIT (`ALSA-APACHE-2.0-MIT.txt`).
+- The bounded audio-slot ring `rtrb` 0.3.5 is used under its MIT option (`RTRB-MIT.txt`); it has no runtime dependencies.
+- The converted-output resampler `rubato` 0.15.0 is MIT-licensed (`RUBATO-MIT.txt`). Only its sinc resampler is enabled; the optional FFT stack is disabled. Both audio dependencies were evaluated independently and no WaveFlow implementation is incorporated.
 - The supplied header, sidebar, and quality-selector SVGs retain their original artwork and rights. No asset-specific license was supplied with those exports.
 - The suonelo logo and native icons use the supplied master artwork.
 

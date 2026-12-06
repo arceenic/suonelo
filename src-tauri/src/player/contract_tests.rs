@@ -66,6 +66,7 @@ fn negotiated_wire_records_round_trip_and_reject_unknown_contract_tokens() {
     // Recorded qualification data is replayed through the same typed contract as native owners.
     let mut record = serde_json::json!({"id":42,"requestedDevice":"dac","requestedExclusive":true,
         "deviceId":"dac","access":"exclusive","outcome":"exact","formatEvidence":"observed",
+        "formatScope":"client_stream","sharedEngineFormat":null,"physicalFormat":null,
         "processing":[],"decoderExactCapable":true,"unityGain":true,
         "acceptedFormat":{"sampleRate":48000,"channels":2,"channelLayout":["front_left","front_right"],
             "layoutEvidence":"inferred","validBits":24,"containerBits":32,

@@ -75,7 +75,7 @@ fn mock_opener(rig: Arc<MockRig>) -> SinkOpener {
     })
 }
 
-fn write_test_flac(path: &Path, secs: usize) {
+pub(super) fn write_test_flac(path: &Path, secs: usize) {
     let rate = 48_000_u32;
     let total = secs * rate as usize;
     let mut samples = Vec::with_capacity(total * 2);

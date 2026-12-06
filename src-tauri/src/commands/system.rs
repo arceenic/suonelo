@@ -88,3 +88,13 @@ pub async fn open_about_link(link: AboutLink) -> Result<()> {
 pub fn preload_frontend_ready(handle: AppHandle) {
     crate::diagnostics::preload::frontend_ready(&handle);
 }
+
+#[tauri::command]
+pub(crate) fn lifecycle_snapshot(app: Managed<'_>) -> crate::lifecycle::Snapshot {
+    app.lifecycle.snapshot()
+}
+
+#[tauri::command]
+pub(crate) fn application_visibility(app: Managed<'_>, visible: bool) {
+    app.set_visible(visible);
+}

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{FileKind, Job, JobDto, JobMode, Phase, Queue, Status};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::queue) enum ReleaseScope {
     Full,
     Tracks(BTreeSet<String>),
@@ -294,6 +294,9 @@ impl Queue {
             generation: 0,
             cancel: CancellationToken::new(),
             running: false,
+            suspended: false,
+            restored_files: BTreeMap::new(),
+            restored_order: Vec::new(),
             plan: None,
             pinned: BTreeMap::new(),
             paths: BTreeMap::new(),

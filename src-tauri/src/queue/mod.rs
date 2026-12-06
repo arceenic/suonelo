@@ -1,13 +1,16 @@
 mod actions;
+mod deadline;
 mod dto;
 mod planning;
 mod playlists;
 mod releases;
 mod runner;
 mod scheduler;
+pub(crate) use deadline::WakeCounters;
+mod journal;
+mod suspend;
+pub(crate) use journal::SCHEMA as JOURNAL_SCHEMA;
 mod telemetry;
-#[cfg(test)]
-mod tests;
 
 pub use actions::retry_track_lyrics;
 pub use dto::{
@@ -78,6 +81,9 @@ pub struct Job {
     pub(super) generation: u64,
     pub(super) cancel: CancellationToken,
     pub(super) running: bool,
+    pub(super) suspended: bool,
+    pub(super) restored_files: BTreeMap<String, FileDto>,
+    pub(super) restored_order: Vec<String>,
     pub(super) plan: Option<Arc<ResolvedResource>>,
     pub(super) pinned: BTreeMap<String, ReleaseLayout>,
     pub(super) paths: BTreeMap<usize, PathBuf>,
@@ -109,6 +115,12 @@ pub struct Job {
     pub(in crate::queue) audio_file_ids: BTreeMap<usize, u64>,
     pub(in crate::queue) pending_additions: Option<releases::ReleaseScope>,
     pub(in crate::queue) resolving_additions: bool,
+}
+
+impl Queue {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 impl Job {
@@ -187,6 +199,21 @@ impl Job {
                     || self.has_unfinished_files()
                     || self.has_failed_lyrics()));
         dto
+    }
+}
+
+fn clear_pending_lyrics(file: &mut FileDto) {
+    if file.kind == FileKind::Audio
+        && matches!(
+            file.status,
+            Status::Failed | Status::Cancelled | Status::Unavailable
+        )
+        && file
+            .lyrics
+            .as_ref()
+            .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
+    {
+        file.lyrics = None;
     }
 }
 
@@ -278,18 +305,7 @@ fn project_lyrics_rows(job: &Job, files: &mut Vec<FileDto>) {
         }
     }
     for file in files.iter_mut() {
-        if file.kind == FileKind::Audio
-            && matches!(
-                file.status,
-                Status::Failed | Status::Cancelled | Status::Unavailable
-            )
-            && file
-                .lyrics
-                .as_ref()
-                .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
-        {
-            file.lyrics = None;
-        }
+        clear_pending_lyrics(file);
     }
     files.retain(|file| file.kind != FileKind::Lyrics);
 }
@@ -318,6 +334,8 @@ pub struct Queue {
     pub(super) saved_limit: MaxConnections,
     pub(super) admitted: BTreeSet<u64>,
     pub(super) user_paused: bool,
+    pub(super) suspended: bool,
+    pub(super) journal_dirty: bool,
     pub(super) wake: Arc<tokio::sync::Notify>,
 }
 
@@ -342,3 +360,6 @@ pub(super) fn mark_file_unavailable(file: &mut FileDto, reason: impl Into<String
     file.reason = Some(reason.into());
     file.independent_retry = false;
 }
+
+#[cfg(test)]
+mod tests;

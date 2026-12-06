@@ -5,6 +5,11 @@ use crate::player::dto::{AudioDeviceDto, PlayerEvent, PlayerGainAck, PlayerSnaps
 use tauri::ipc::Channel;
 
 #[tauri::command]
+pub fn player_snapshot(app: Managed<'_>) -> PlayerSnapshot {
+    app.player.snapshot()
+}
+
+#[tauri::command]
 pub async fn player_list_devices() -> Result<Vec<AudioDeviceDto>> {
     blocking(Player::list_devices).await
 }
@@ -56,7 +61,11 @@ pub async fn player_set_volume(
     persist: Option<bool>,
 ) -> Result<PlayerSnapshot> {
     let app = app.inner().clone();
-    blocking(move || app.player.set_volume_with_persist(Some(&app), volume, persist.unwrap_or(true))).await
+    blocking(move || {
+        app.player
+            .set_volume_with_persist(Some(&app), volume, persist.unwrap_or(true))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -85,9 +94,6 @@ pub async fn player_set_output(
 }
 
 #[tauri::command]
-pub fn subscribe_player(
-    app: Managed<'_>,
-    channel: Channel<PlayerEvent>,
-) -> Result<PlayerSnapshot> {
+pub fn subscribe_player(app: Managed<'_>, channel: Channel<PlayerEvent>) -> Result<PlayerSnapshot> {
     app.player.subscribe(&app, channel)
 }

@@ -1,9 +1,14 @@
 use super::*;
 use super::{
     dto::{aggregate, release_progress},
-    planning::{apply_album_plan, fallback_sequence, item, next_file, plan_assets, plan_booklet_rows, plan_file_rows, refresh_cover_warnings, release_groups},
+    planning::{
+        apply_album_plan, fallback_sequence, item, next_file, plan_assets, plan_booklet_rows,
+        plan_file_rows, refresh_cover_warnings, release_groups,
+    },
     playlists::playlist_input,
-    runner::{complete, fail, final_size, lyric_failure, run_file_stage, settle_audio_pass, update_file},
+    runner::{
+        complete, fail, final_size, lyric_failure, run_file_stage, settle_audio_pass, update_file,
+    },
     scheduler::{RunTask, schedule, write_destinations},
     telemetry::{RateWindow, transfer_context},
 };
@@ -96,6 +101,8 @@ fn artwork_rows_follow_the_delivered_release_without_changing_audio_or_booklet_e
         audio: vec![0, 1, 2],
         audio_file_ids: HashMap::new(),
         only_file: None,
+        lifecycle_cycle: 0,
+        suspend: CancellationToken::new(),
         account_epoch: 0,
         search_origin: false,
         kind: ResourceKind::Artist,
@@ -193,19 +200,28 @@ fn artwork_rows_follow_the_delivered_release_without_changing_audio_or_booklet_e
 fn search_parent_only_removes_covered_pending_children_after_admission() {
     let settings = Settings::default();
     let mut queue = Queue::default();
-    let tracks = (1..=4).map(|id| normalize_link(&format!("https://play.qobuz.com/track/{id}")).unwrap()).collect();
+    let tracks = (1..=4)
+        .map(|id| normalize_link(&format!("https://play.qobuz.com/track/{id}")).unwrap())
+        .collect();
     queue.enqueue(tracks, &settings, "Waiting");
     queue.jobs.get_mut(&2).unwrap().phase = Phase::Active;
     queue.jobs.get_mut(&3).unwrap().phase = Phase::Finished;
     queue.enqueue_search(
         vec![normalize_link("https://play.qobuz.com/album/album").unwrap()],
-        &settings, "Waiting", HashSet::from(["album".into()]), HashMap::new(),
+        &settings,
+        "Waiting",
+        HashSet::from(["album".into()]),
+        HashMap::new(),
     );
     let parent = queue.jobs.get_mut(&5).unwrap();
     parent.plan = Some(Arc::new(ResolvedResource {
         edition: None,
-        title: "Album".into(), thumbnail: None, thumbnail_url: None,
-        tracks: (1..=3).map(|id| track(&id.to_string(), "album", 1, id)).collect(),
+        title: "Album".into(),
+        thumbnail: None,
+        thumbnail_url: None,
+        tracks: (1..=3)
+            .map(|id| track(&id.to_string(), "album", 1, id))
+            .collect(),
     }));
     parent.phase = Phase::Held;
     assert!(!queue.apply_search_coverage());
@@ -269,16 +285,26 @@ fn simultaneous_downloads_find_their_own_folder_after_the_first_save() {
         let track = track("1", title, 1, 1);
         let mut saved = item(1, FileKind::Audio, "Track".into(), &track, Some(1));
         complete(&mut saved, path, None, None);
-        job.dto.files = vec![saved, item(2, FileKind::Audio, "Pending".into(), &track, Some(1))];
-        job.pinned.insert(title.into(), ReleaseLayout {
-            album_root: root,
-            cover_dir: None,
-            disc_dirs: BTreeMap::new(),
-        });
+        job.dto.files = vec![
+            saved,
+            item(2, FileKind::Audio, "Pending".into(), &track, Some(1)),
+        ];
+        job.pinned.insert(
+            title.into(),
+            ReleaseLayout {
+                album_root: root,
+                cover_dir: None,
+                disc_dirs: BTreeMap::new(),
+            },
+        );
     }
     for (id, title) in [(1, "First"), (2, "Second")] {
-        let chosen = crate::release_folder::select(queue.release_folder_evidence(id).unwrap()).unwrap();
-        assert_eq!(chosen.path, dunce::canonicalize(temp.path().join(title)).unwrap());
+        let chosen =
+            crate::release_folder::select(queue.release_folder_evidence(id).unwrap()).unwrap();
+        assert_eq!(
+            chosen.path,
+            dunce::canonicalize(temp.path().join(title)).unwrap()
+        );
     }
 }
 
@@ -387,7 +413,11 @@ fn windows_prefix_equivalence_retains_component_boundaries() {
                 disc_dirs: BTreeMap::new(),
             },
         );
-        assert_eq!(!q.release_folder_evidence(1).unwrap().is_empty(), ok, "{file} / {root}");
+        assert_eq!(
+            !q.release_folder_evidence(1).unwrap().is_empty(),
+            ok,
+            "{file} / {root}"
+        );
     }
 }
 
@@ -415,7 +445,9 @@ fn native_completed_release_folder_action() {
             disc_dirs: BTreeMap::new(),
         },
     );
-    let folder = crate::release_folder::select(q.release_folder_evidence(1).unwrap()).unwrap().path;
+    let folder = crate::release_folder::select(q.release_folder_evidence(1).unwrap())
+        .unwrap()
+        .path;
     assert_eq!(folder, dunce::canonicalize(root).unwrap());
     crate::platform::shell::open_folder_sync(
         &folder,
@@ -478,9 +510,9 @@ fn large_submission_confirmation_covers_all_jobs_and_rejects_an_old_count() {
     for (job, count) in queue.jobs.values_mut().zip([110, 20]) {
         job.phase = Phase::Held;
         let source = track("1", "album", 1, 1);
-        job.dto.files.extend(
-            (1..=count).map(|id| item(id, FileKind::Audio, "Track".into(), &source, None)),
-        );
+        job.dto
+            .files
+            .extend((1..=count).map(|id| item(id, FileKind::Audio, "Track".into(), &source, None)));
     }
     queue.reconsider(1);
     queue.changed();
@@ -546,9 +578,21 @@ fn completed_audio_can_retry_all_unfinished_outputs_in_one_attempt() {
     job.settings.output.create_playlist = true;
     complete(&mut job.dto.files[0], "saved.flac".into(), None, Some(20));
     let track = track("1", "album", 1, 1);
-    let kinds = [FileKind::Lyrics, FileKind::Lyrics, FileKind::Artwork, FileKind::Booklet, FileKind::Playlist];
+    let kinds = [
+        FileKind::Lyrics,
+        FileKind::Lyrics,
+        FileKind::Artwork,
+        FileKind::Booklet,
+        FileKind::Playlist,
+    ];
     for (index, kind) in kinds.into_iter().enumerate() {
-        let mut row = item(index as u64 + 2, kind, "Pending output".into(), &track, None);
+        let mut row = item(
+            index as u64 + 2,
+            kind,
+            "Pending output".into(),
+            &track,
+            None,
+        );
         fail(&mut row, "Timed out".into());
         job.dto.files.push(row);
     }
@@ -573,10 +617,17 @@ fn completed_audio_can_retry_all_unfinished_outputs_in_one_attempt() {
     assert!(job.settings.output.download_cover_art);
     assert!(job.settings.output.create_playlist);
     assert!(job.dto.files[0].status == Status::Completed);
-    assert_eq!(job.dto.files[0].path.as_deref(), Some(Path::new("saved.flac")));
+    assert_eq!(
+        job.dto.files[0].path.as_deref(),
+        Some(Path::new("saved.flac"))
+    );
     assert_eq!(job.dto.files[0].generation, 0);
     assert!(job.dto.files[6].status == Status::Unavailable);
-    assert!(job.dto.files[1..6].iter().all(|row| row.status == Status::Queued && row.generation == job.generation));
+    assert!(
+        job.dto.files[1..6]
+            .iter()
+            .all(|row| row.status == Status::Queued && row.generation == job.generation)
+    );
 }
 
 #[test]
@@ -759,19 +810,35 @@ fn groups_follow_first_occurrence_and_keep_playlist_indices() {
 fn artist_resolution_creates_independent_album_rows_in_queue_order() {
     let settings = Settings::default();
     let mut queue = Queue::default();
-    queue.enqueue(vec![
-        normalize_link("https://play.qobuz.com/artist/123").unwrap(),
-        normalize_link("https://play.qobuz.com/album/unrelated").unwrap(),
-    ], &settings, "Waiting");
+    queue.enqueue(
+        vec![
+            normalize_link("https://play.qobuz.com/artist/123").unwrap(),
+            normalize_link("https://play.qobuz.com/album/unrelated").unwrap(),
+        ],
+        &settings,
+        "Waiting",
+    );
     let plan = ResolvedResource {
         edition: None,
         title: "Artist".into(),
-        tracks: vec![track("1", "first", 1, 1), track("2", "second", 1, 1), track("3", "first", 2, 1)],
+        tracks: vec![
+            track("1", "first", 1, 1),
+            track("2", "second", 1, 1),
+            track("3", "first", 2, 1),
+        ],
         thumbnail_url: None,
         thumbnail: None,
     };
     queue.install_album_rows(1, &plan);
-    assert_eq!(queue.snapshot().jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [1, 3, 2]);
+    assert_eq!(
+        queue
+            .snapshot()
+            .jobs
+            .iter()
+            .map(|job| job.id)
+            .collect::<Vec<_>>(),
+        [1, 3, 2]
+    );
     assert_eq!(queue.jobs[&1].link.key.id, "first");
     assert_eq!(queue.jobs[&3].link.key.id, "second");
     assert_eq!(queue.jobs[&1].dto.files.len(), 2);
@@ -784,7 +851,10 @@ fn artist_resolution_creates_independent_album_rows_in_queue_order() {
     assert!(queue.jobs[&3].dto.status == Status::Queued);
     queue.retry(1, &settings, "Retry", None).unwrap();
     assert_eq!(queue.jobs[&1].plan.as_ref().unwrap().tracks.len(), 2);
-    assert!(matches!(queue.jobs[&3].phase, Phase::Held | Phase::Eligible));
+    assert!(matches!(
+        queue.jobs[&3].phase,
+        Phase::Held | Phase::Eligible
+    ));
     queue.cancel(3, true).unwrap();
     assert!(!queue.jobs.contains_key(&3));
     assert!(queue.jobs.contains_key(&1));
@@ -795,11 +865,19 @@ fn playlist_exports_once_from_first_remaining_album_in_original_order() {
     let mut settings = Settings::default();
     settings.output.create_playlist = true;
     let mut queue = Queue::default();
-    queue.enqueue(vec![normalize_link("https://play.qobuz.com/playlist/10").unwrap()], &settings, "Waiting");
+    queue.enqueue(
+        vec![normalize_link("https://play.qobuz.com/playlist/10").unwrap()],
+        &settings,
+        "Waiting",
+    );
     let plan = ResolvedResource {
         edition: None,
         title: "Original playlist".into(),
-        tracks: vec![track("1", "first", 1, 1), track("2", "second", 1, 1), track("1", "first", 1, 1)],
+        tracks: vec![
+            track("1", "first", 1, 1),
+            track("2", "second", 1, 1),
+            track("1", "first", 1, 1),
+        ],
         thumbnail_url: None,
         thumbnail: None,
     };
@@ -822,7 +900,13 @@ fn playlist_exports_once_from_first_remaining_album_in_original_order() {
     assert_eq!(queue.ready_playlist_exports(), [(1, 1)]);
     queue.queue_playlist_exports();
     assert!(queue.ready_playlist_exports().is_empty());
-    assert!(!queue.jobs[&2].dto.files.iter().any(|file| file.kind == FileKind::Playlist));
+    assert!(
+        !queue.jobs[&2]
+            .dto
+            .files
+            .iter()
+            .any(|file| file.kind == FileKind::Playlist)
+    );
     queue.cancel(1, true).unwrap();
     assert_eq!(queue.ready_playlist_exports(), [(1, 2)]);
     queue.queue_playlist_exports();
@@ -837,6 +921,8 @@ fn playlist_exports_once_from_first_remaining_album_in_original_order() {
         audio: Vec::new(),
         audio_file_ids: HashMap::new(),
         only_file: job.only_file,
+        lifecycle_cycle: 0,
+        suspend: CancellationToken::new(),
         account_epoch: 0,
         search_origin: false,
         kind: ResourceKind::Album,
@@ -846,8 +932,19 @@ fn playlist_exports_once_from_first_remaining_album_in_original_order() {
     let export = playlist_input(&mut queue, &task).unwrap();
     assert_eq!(export.title, "Original playlist");
     assert_eq!(export.source_id, "10");
-    assert_eq!(export.paths, ["a.flac", "b.flac", "a.flac"].map(PathBuf::from));
-    assert_eq!(queue.jobs[&2].dto.files.iter().filter(|file| file.kind == FileKind::Playlist).count(), 1);
+    assert_eq!(
+        export.paths,
+        ["a.flac", "b.flac", "a.flac"].map(PathBuf::from)
+    );
+    assert_eq!(
+        queue.jobs[&2]
+            .dto
+            .files
+            .iter()
+            .filter(|file| file.kind == FileKind::Playlist)
+            .count(),
+        1
+    );
     assert!(queue.jobs[&2].dto.files[0].status == Status::Completed);
 }
 
@@ -860,15 +957,19 @@ async fn deferred_audio_waits_for_the_first_pass_then_replays_once_in_plan_order
     let (first, first_done) = tokio::sync::oneshot::channel();
     let (second, second_done) = tokio::sync::oneshot::channel();
     let (third, third_done) = tokio::sync::oneshot::channel();
-    let pending = stream::iter([first_done, second_done, third_done].into_iter().enumerate())
-        .map(|(index, settled)| {
-            let started = &started;
-            async move {
-                started.borrow_mut().push(index + 1);
-                settled.await.unwrap()
-            }
-        })
-        .buffer_unordered(3);
+    let pending = stream::iter(
+        [first_done, second_done, third_done]
+            .into_iter()
+            .enumerate(),
+    )
+    .map(|(index, settled)| {
+        let started = &started;
+        async move {
+            started.borrow_mut().push(index + 1);
+            settled.await.unwrap()
+        }
+    })
+    .buffer_unordered(3);
     let cancel = CancellationToken::new();
     let mut stage = std::pin::pin!(settle_audio_pass(pending, vec![0], &cancel, |index| {
         replayed.borrow_mut().push(index);
@@ -914,6 +1015,8 @@ async fn active_output_stage_waits_for_drive_retry_without_releasing_queue_owner
         audio: vec![0],
         audio_file_ids: HashMap::new(),
         only_file: None,
+        lifecycle_cycle: 0,
+        suspend: CancellationToken::new(),
         account_epoch: 0,
         search_origin: false,
         kind: ResourceKind::Album,
@@ -1582,25 +1685,46 @@ fn queue_dtos_expose_album_version_for_albums_tracks_and_split_rows() {
     let album_job = snapshot.jobs.iter().find(|job| job.id == 1).unwrap();
     assert_eq!(album_job.title, "Moonlight");
     assert_eq!(album_job.edition.as_deref(), Some("(Deluxe Edition)"));
-    assert_eq!(album_job.files[0].album.as_deref(), Some("Moonlight (Deluxe Edition)"));
-    assert_eq!(album_job.files[0].edition.as_deref(), Some("(Deluxe Edition)"));
+    assert_eq!(
+        album_job.files[0].album.as_deref(),
+        Some("Moonlight (Deluxe Edition)")
+    );
+    assert_eq!(
+        album_job.files[0].edition.as_deref(),
+        Some("(Deluxe Edition)")
+    );
 
     let track_job = snapshot.jobs.iter().find(|job| job.id == 2).unwrap();
     assert_eq!(track_job.title, "Opening Theme");
     assert_eq!(track_job.edition.as_deref(), Some("(20th Anniversary)"));
-    assert_eq!(track_job.files[0].album.as_deref(), Some("Original Score (20th Anniversary)"));
-    assert_eq!(track_job.files[0].edition.as_deref(), Some("(20th Anniversary)"));
+    assert_eq!(
+        track_job.files[0].album.as_deref(),
+        Some("Original Score (20th Anniversary)")
+    );
+    assert_eq!(
+        track_job.files[0].edition.as_deref(),
+        Some("(20th Anniversary)")
+    );
 
     let split_first = snapshot.jobs.iter().find(|job| job.id == 3).unwrap();
     assert_eq!(split_first.title, "First Album");
     assert_eq!(split_first.edition.as_deref(), Some("(Remastered)"));
-    assert_eq!(split_first.files[0].album.as_deref(), Some("First Album (Remastered)"));
-    assert_eq!(split_first.files[0].edition.as_deref(), Some("(Remastered)"));
+    assert_eq!(
+        split_first.files[0].album.as_deref(),
+        Some("First Album (Remastered)")
+    );
+    assert_eq!(
+        split_first.files[0].edition.as_deref(),
+        Some("(Remastered)")
+    );
 
     let split_second = snapshot.jobs.iter().find(|job| job.id == 4).unwrap();
     assert_eq!(split_second.title, "Second Album (Live)");
     assert_eq!(split_second.edition.as_deref(), Some("(live)"));
-    assert_eq!(split_second.files[0].album.as_deref(), Some("Second Album (Live)"));
+    assert_eq!(
+        split_second.files[0].album.as_deref(),
+        Some("Second Album (Live)")
+    );
     assert_eq!(split_second.files[0].edition.as_deref(), Some("(live)"));
 
     let split_third = snapshot.jobs.iter().find(|job| job.id == 5).unwrap();
@@ -1611,7 +1735,10 @@ fn queue_dtos_expose_album_version_for_albums_tracks_and_split_rows() {
 
     let serialized_job = serde_json::to_value(split_first).unwrap();
     assert_eq!(serialized_job["edition"], "(Remastered)");
-    assert_eq!(serialized_job["files"][0]["album"], "First Album (Remastered)");
+    assert_eq!(
+        serialized_job["files"][0]["album"],
+        "First Album (Remastered)"
+    );
     assert_eq!(serialized_job["files"][0]["edition"], "(Remastered)");
 
     let split_job = queue.jobs.get_mut(&3).unwrap();
@@ -1619,10 +1746,18 @@ fn queue_dtos_expose_album_version_for_albums_tracks_and_split_rows() {
     split_job.running = false;
     split_job.dto.status = Status::Completed;
     queue.download_again(3, &settings, "Waiting").unwrap();
-    let redownload = queue.snapshot().jobs.into_iter().find(|job| job.id == 6).unwrap();
+    let redownload = queue
+        .snapshot()
+        .jobs
+        .into_iter()
+        .find(|job| job.id == 6)
+        .unwrap();
     assert_eq!(redownload.title, "First Album");
     assert_eq!(redownload.edition.as_deref(), Some("(Remastered)"));
-    assert_eq!(redownload.files[0].album.as_deref(), Some("First Album (Remastered)"));
+    assert_eq!(
+        redownload.files[0].album.as_deref(),
+        Some("First Album (Remastered)")
+    );
     assert_eq!(redownload.files[0].edition.as_deref(), Some("(Remastered)"));
 
     let mut booklet_settings = Settings::default();
@@ -1659,9 +1794,17 @@ fn queue_dtos_expose_album_version_for_albums_tracks_and_split_rows() {
         thumbnail: None,
     };
     queue.install_album_rows(7, &booklet_plan);
-    let booklet_job = queue.snapshot().jobs.into_iter().find(|job| job.id == 7).unwrap();
+    let booklet_job = queue
+        .snapshot()
+        .jobs
+        .into_iter()
+        .find(|job| job.id == 7)
+        .unwrap();
     assert_eq!(booklet_job.title, "Booklet Album");
-    assert_eq!(booklet_job.edition.as_deref(), Some("(Collector's Edition)"));
+    assert_eq!(
+        booklet_job.edition.as_deref(),
+        Some("(Collector's Edition)")
+    );
     assert!(booklet_job.files[0].kind == FileKind::Booklet);
     assert_eq!(
         booklet_job.files[0].album.as_deref(),
@@ -1759,7 +1902,13 @@ fn single_and_multiple_tracks_merge_into_one_release_row_sorted_with_stable_file
         let job = queue.jobs.get_mut(&1).unwrap();
         apply_album_plan(job, "Album", plan1, None, None);
         let cover_id = next_file(job);
-        let mut cover = item(cover_id, FileKind::Artwork, "Cover artwork".into(), &t5, None);
+        let mut cover = item(
+            cover_id,
+            FileKind::Artwork,
+            "Cover artwork".into(),
+            &t5,
+            None,
+        );
         cover.status = Status::Completed;
         job.dto.files.push(cover);
         job.extras.insert(
@@ -1903,17 +2052,26 @@ fn whole_release_upgrades_partial_row_and_settings_or_playlist_keep_rows_separat
 
     // Duplicate track is detected; new track and whole-album upgrade are NOT duplicates.
     assert!(queue.is_duplicate_request(
-        &ResourceKey { kind: ResourceKind::Track, id: "10".into() },
+        &ResourceKey {
+            kind: ResourceKind::Track,
+            id: "10".into()
+        },
         Some("alb3"),
         &settings
     ));
     assert!(!queue.is_duplicate_request(
-        &ResourceKey { kind: ResourceKind::Track, id: "11".into() },
+        &ResourceKey {
+            kind: ResourceKind::Track,
+            id: "11".into()
+        },
         Some("alb3"),
         &settings
     ));
     assert!(!queue.is_duplicate_request(
-        &ResourceKey { kind: ResourceKind::Album, id: "alb3".into() },
+        &ResourceKey {
+            kind: ResourceKind::Album,
+            id: "alb3".into()
+        },
         Some("alb3"),
         &settings
     ));
@@ -1942,7 +2100,10 @@ fn whole_release_upgrades_partial_row_and_settings_or_playlist_keep_rows_separat
     assert_eq!(queue.jobs.len(), 2);
     assert!(queue.jobs[&1].has_full_release());
     assert!(queue.is_duplicate_request(
-        &ResourceKey { kind: ResourceKind::Album, id: "alb3".into() },
+        &ResourceKey {
+            kind: ResourceKind::Album,
+            id: "alb3".into()
+        },
         Some("alb3"),
         &settings
     ));
@@ -1999,8 +2160,12 @@ fn pasted_tracks_coalesce_on_resolution_and_active_rows_accept_additions_cleanly
     let mut queue = Queue::default();
     queue.enqueue_requests(
         vec![
-            QueueEntryRequest::from_link(normalize_link("https://play.qobuz.com/track/405").unwrap()),
-            QueueEntryRequest::from_link(normalize_link("https://play.qobuz.com/track/402").unwrap()),
+            QueueEntryRequest::from_link(
+                normalize_link("https://play.qobuz.com/track/405").unwrap(),
+            ),
+            QueueEntryRequest::from_link(
+                normalize_link("https://play.qobuz.com/track/402").unwrap(),
+            ),
         ],
         &settings,
         "Waiting",
@@ -2030,7 +2195,12 @@ fn pasted_tracks_coalesce_on_resolution_and_active_rows_accept_additions_cleanly
     assert_eq!(queue.jobs.len(), 1);
     assert_eq!(queue.jobs[&1].dto.subtitle, "Echo · Album · 2 of 8 tracks");
     assert_eq!(
-        queue.jobs[&1].dto.files.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),
+        queue.jobs[&1]
+            .dto
+            .files
+            .iter()
+            .map(|f| f.title.as_str())
+            .collect::<Vec<_>>(),
         ["Track 2", "Track 5"]
     );
 
@@ -2065,7 +2235,12 @@ fn pasted_tracks_coalesce_on_resolution_and_active_rows_accept_additions_cleanly
     assert_eq!(queue.jobs[&1].phase, Phase::Active);
     assert!(queue.jobs[&1].has_queued_primary_files());
     assert_eq!(
-        queue.jobs[&1].dto.files.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),
+        queue.jobs[&1]
+            .dto
+            .files
+            .iter()
+            .map(|f| f.title.as_str())
+            .collect::<Vec<_>>(),
         ["Track 1", "Track 2", "Track 5"]
     );
 }
@@ -2259,19 +2434,34 @@ fn merged_lyrics_projection_omits_standalone_rows_and_preserves_progress_across_
     }
     let snap = ext_queue.snapshot();
     assert_eq!(snap.jobs[0].files.len(), 2);
-    assert!(snap.jobs[0].files.iter().all(|file| file.kind == FileKind::Audio));
+    assert!(
+        snap.jobs[0]
+            .files
+            .iter()
+            .all(|file| file.kind == FileKind::Audio)
+    );
     assert!(snap.jobs[0].files.iter().all(|file| {
-        file.lyrics
-            .as_ref()
-            .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending && lyrics.file_id.is_some())
+        file.lyrics.as_ref().is_some_and(|lyrics| {
+            lyrics.state == TrackLyricsState::Pending && lyrics.file_id.is_some()
+        })
     }));
 
     {
         let job = ext_queue.jobs.get_mut(&1).unwrap();
-        complete(&mut job.dto.files[0], PathBuf::from("t1.flac"), None, Some(100));
+        complete(
+            &mut job.dto.files[0],
+            PathBuf::from("t1.flac"),
+            None,
+            Some(100),
+        );
         let lrc1 = planning::lyric_file(job, 0).unwrap();
         update_file(job, lrc1, |file| lyric_failure(file, None));
-        complete(&mut job.dto.files[1], PathBuf::from("t2.flac"), None, Some(100));
+        complete(
+            &mut job.dto.files[1],
+            PathBuf::from("t2.flac"),
+            None,
+            Some(100),
+        );
         let lrc2 = planning::lyric_file(job, 1).unwrap();
         update_file(job, lrc2, |file| {
             complete(file, PathBuf::from("t2.lrc"), None, Some(20))
@@ -2290,7 +2480,10 @@ fn merged_lyrics_projection_omits_standalone_rows_and_preserves_progress_across_
         Some(TrackLyricsState::Ready)
     );
     assert_eq!(
-        snap.jobs[0].files[1].lyrics.as_ref().and_then(|l| l.path.as_deref()),
+        snap.jobs[0].files[1]
+            .lyrics
+            .as_ref()
+            .and_then(|l| l.path.as_deref()),
         Some("t2.lrc")
     );
 
@@ -2306,7 +2499,12 @@ fn merged_lyrics_projection_omits_standalone_rows_and_preserves_progress_across_
         plan_file_rows(job, &plan);
         job.plan = Some(plan.clone());
         planning::configure_lyrics(job, &plan);
-        complete(&mut job.dto.files[0], PathBuf::from("t1.flac"), None, Some(100));
+        complete(
+            &mut job.dto.files[0],
+            PathBuf::from("t1.flac"),
+            None,
+            Some(100),
+        );
         job.dto.files[0].lyrics = Some(TrackLyricsDto {
             state: TrackLyricsState::Ready,
             file_id: Some(3),
@@ -2418,7 +2616,12 @@ async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_
     .await
     .unwrap();
     let ext_snap = app.state().queue.snapshot();
-    assert!(ext_snap.jobs[0].files.iter().all(|f| f.kind != FileKind::Lyrics));
+    assert!(
+        ext_snap.jobs[0]
+            .files
+            .iter()
+            .all(|f| f.kind != FileKind::Lyrics)
+    );
     let ext_lyrics = ext_snap.jobs[0].files[0].lyrics.as_ref().unwrap();
     assert_eq!(ext_lyrics.state, TrackLyricsState::Ready);
     assert_eq!(ext_lyrics.timed, Some(true));
@@ -2443,7 +2646,12 @@ async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_
     .unwrap();
     let embed_snap = app.state().queue.snapshot();
     let embed_file = &embed_snap.jobs[1].files[0];
-    assert!(embed_file.reason.as_deref().is_none_or(|r| !r.contains("Lyrics ·")));
+    assert!(
+        embed_file
+            .reason
+            .as_deref()
+            .is_none_or(|r| !r.contains("Lyrics ·"))
+    );
     let embed_lyrics = embed_file.lyrics.as_ref().unwrap();
     assert_eq!(embed_lyrics.state, TrackLyricsState::Ready);
     assert_eq!(embed_lyrics.source, Some(crate::qobuz::LyricsSource::Qobuz));
@@ -2457,13 +2665,7 @@ async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        app.state()
-            .queue
-            .jobs
-            .get_mut(&2)
-            .unwrap()
-            .dto
-            .files[0]
+        app.state().queue.jobs.get_mut(&2).unwrap().dto.files[0]
             .lyrics
             .as_mut()
             .unwrap()
@@ -2498,3 +2700,6 @@ async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_
         );
     }
 }
+
+#[path = "sleep_tests.rs"]
+mod sleep;

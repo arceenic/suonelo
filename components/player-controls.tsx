@@ -237,13 +237,20 @@ export function formatSignalBadge(track: LocalTrackEntry, signalPath: SignalPath
 }
 
 export function Signal({ track, signalPath }: { track: LocalTrackEntry; signalPath: SignalPathDto }) {
-  const output = signalPath.session?.acceptedFormat;
+  const session = signalPath.session;
+  const output = session?.acceptedFormat;
   const source = track.isPreview ? "MP3 preview" : formatPcm(signalPath.bitDepth ?? track.bitDepth, signalPath.sampleRate ?? track.sampleRate);
   const rows: [string, string][] = [["Source", source]];
   if (!track.isPreview && signalPath.pcmBitrateKbps !== null) {
     rows.push(["PCM bitrate", `${new Intl.NumberFormat().format(signalPath.pcmBitrateKbps)} kbps`]);
   }
-  rows.push(["Output", output ? formatPcm(output.validBits, output.sampleRate) : "Unknown"],
+  rows.push(["Stream", output ? formatPcm(output.validBits, output.sampleRate) : "Unknown"]);
+  if (session?.access === "shared") {
+    const engine = session.sharedEngineFormat;
+    rows.push(["Shared engine", engine ? formatPcm(engine.validBits, engine.sampleRate) : "Unknown"]);
+  }
+  const physical = session?.physicalFormat;
+  rows.push(["Device", physical ? formatPcm(physical.validBits, physical.sampleRate) : "Unknown"],
     ["Path", signalModeLabel(signalPath)]);
   return (
     <dl className="player-signal" aria-label="Audio format">

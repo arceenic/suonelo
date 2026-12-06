@@ -1,7 +1,7 @@
-import { preloadStage } from "@/lib/preload-diagnostic";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { desktop, type Bookmark, type QueueEvent, type QueueSnapshot } from "./desktop";
 import type { Notify } from "@/components/toast";
+import { observeQueue } from "./queue-subscriptions";
 
 export const emptyQueue: QueueSnapshot = {
   revision: -1,
@@ -31,10 +31,11 @@ export function useQueue(notify: Notify) {
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const queueRevision = useRef(-1);
-  const bookmarkRevision = useRef(-1);
-  const gapFetching = useRef(false);
+  const gapFetching = useRef<(() => boolean) | undefined>(undefined);
   const speedRef = useRef(0);
   const speedListeners = useRef(new Set<() => void>());
 
@@ -66,8 +67,8 @@ export function useQueue(notify: Notify) {
     });
   }, []);
 
-  const acceptQueue = useCallback((incoming: QueueEvent) => {
-    if (incoming.revision <= queueRevision.current) return;
+  const acceptQueue = useCallback((incoming: QueueEvent, accept: () => boolean = () => alive.current) => {
+    if (!accept() || incoming.revision <= queueRevision.current) return;
     if ("jobs" in incoming) {
       queueRevision.current = incoming.revision;
       emitSpeed(incoming.bytesPerSecond);
@@ -75,10 +76,10 @@ export function useQueue(notify: Notify) {
       return;
     }
     if (incoming.revision !== queueRevision.current + 1) {
-      if (!gapFetching.current) {
-        gapFetching.current = true;
-        void desktop.queueSnapshot().then(acceptQueue).catch(() => undefined).finally(() => {
-          gapFetching.current = false;
+      if (!gapFetching.current?.()) {
+        gapFetching.current = accept;
+        void desktop.queueSnapshot().then(value => { if (accept()) acceptQueue(value, accept); }).catch(() => undefined).finally(() => {
+          if (gapFetching.current === accept) gapFetching.current = undefined;
         });
       }
       return;
@@ -112,37 +113,10 @@ export function useQueue(notify: Notify) {
     }));
   }, [emitSpeed]);
 
-  const subscribeChannels = useCallback((isActive: () => boolean) => {
-    let recovery: ReturnType<typeof setInterval> | undefined;
-    let polling = false;
-    const recover = () => {
-      if (!isActive() || recovery) return;
-      notify("Live updates disconnected. Refreshing the lists periodically.", "warning");
-      recovery = setInterval(() => {
-        if (polling || !isActive()) return;
-        polling = true;
-        void Promise.all([
-          desktop.queueSnapshot().then(snapshot => { if (isActive()) acceptQueue(snapshot); }).catch(() => undefined),
-          desktop.listBookmarks().then(items => { if (isActive()) applyBookmarks(items); }).catch(() => undefined),
-        ]).finally(() => {
-          polling = false;
-        });
-      }, 1500);
-    };
-
-    void desktop.subscribeQueue(snapshot => { if (isActive()) acceptQueue(snapshot); })
-      .then(() => preloadStage("queue"))
-      .catch(recover);
-    void desktop.subscribeBookmarks(snapshot => {
-      if (!isActive() || snapshot.revision <= bookmarkRevision.current) return;
-      bookmarkRevision.current = snapshot.revision;
-      applyBookmarks(snapshot.bookmarks);
-    })
-      .then(() => preloadStage("bookmarks"))
-      .catch(recover);
-
-    return () => { clearInterval(recovery); };
-  }, [acceptQueue, applyBookmarks, notify]);
+  const subscribeChannels = useCallback((alive: () => boolean, epoch: number | undefined) => observeQueue({
+    alive, epoch, queue: acceptQueue, bookmarks: applyBookmarks,
+    failure: () => notify("Live updates disconnected. Reconnecting…", "warning"),
+  }), [acceptQueue, applyBookmarks, notify]);
 
   const toggleSelected = useCallback((id: number) => toggleSetId(setSelected, id), []);
   const deselectBookmarks = useCallback(() => setSelected(new Set()), []);

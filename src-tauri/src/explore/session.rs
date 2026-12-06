@@ -1,6 +1,4 @@
-use super::{
-    ExploreDetail, ExploreFeed, FEED_TTL, cache::CachedFeedRecord, prefetch, stale,
-};
+use super::{ExploreDetail, ExploreFeed, FEED_TTL, cache::CachedFeedRecord, prefetch, stale};
 use crate::{
     error::Result,
     qobuz::explore::{ExploreCategory, ExploreItem, ExploreItemKind},
@@ -35,6 +33,10 @@ pub struct ExploreSession {
 }
 
 impl ExploreSession {
+    pub(crate) fn cancel_pending(&mut self) {
+        self.cancel.cancel();
+    }
+
     pub fn clear(&mut self) {
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
@@ -62,10 +64,12 @@ impl ExploreSession {
 
     fn record_artwork(&mut self, item: &ExploreItem) {
         if let Some(url) = &item.artwork {
-            self.artwork.insert((item.kind, item.id.clone()), url.clone());
+            self.artwork
+                .insert((item.kind, item.id.clone()), url.clone());
         }
         if let Some(url) = &item.detail_artwork {
-            self.detail_artwork.insert((item.kind, item.id.clone()), url.clone());
+            self.detail_artwork
+                .insert((item.kind, item.id.clone()), url.clone());
         }
     }
 
@@ -103,15 +107,21 @@ impl ExploreSession {
             .count()
     }
 
-    pub(super) fn feed_record(&self, cat: ExploreCategory, genres: &[u32]) -> Option<CachedFeedRecord> {
-        self.feeds.get(&(cat, genres.to_vec())).map(|e| CachedFeedRecord {
-            category: cat,
-            genres: genres.to_vec(),
-            items: e.value.items.clone(),
-            total: e.value.total,
-            next_offset: e.value.next_offset,
-            has_more: e.value.has_more,
-        })
+    pub(super) fn feed_record(
+        &self,
+        cat: ExploreCategory,
+        genres: &[u32],
+    ) -> Option<CachedFeedRecord> {
+        self.feeds
+            .get(&(cat, genres.to_vec()))
+            .map(|e| CachedFeedRecord {
+                category: cat,
+                genres: genres.to_vec(),
+                items: e.value.items.clone(),
+                total: e.value.total,
+                next_offset: e.value.next_offset,
+                has_more: e.value.has_more,
+            })
     }
 
     pub(super) fn hydrate_feed(
@@ -134,13 +144,17 @@ impl ExploreSession {
         self.store_feed(cat, genres, items, total, next_offset, has_more, now);
     }
 
-    pub(super) fn known_empty_categories(&self, genres: &[u32], now: Instant) -> Vec<ExploreCategory> {
+    pub(super) fn known_empty_categories(
+        &self,
+        genres: &[u32],
+        now: Instant,
+    ) -> Vec<ExploreCategory> {
         prefetch::ALL_CATEGORIES
             .into_iter()
             .filter(|&cat| {
-                self.feeds
-                    .get(&(cat, genres.to_vec()))
-                    .is_some_and(|e| now.duration_since(e.fetched_at) < FEED_TTL && e.value.items.is_empty())
+                self.feeds.get(&(cat, genres.to_vec())).is_some_and(|e| {
+                    now.duration_since(e.fetched_at) < FEED_TTL && e.value.items.is_empty()
+                })
             })
             .collect()
     }
@@ -160,7 +174,15 @@ impl ExploreSession {
         }
         self.feeds.insert(
             (cat, genres),
-            CachedEntry { value: CachedFeed { items, total, next_offset, has_more }, fetched_at: now },
+            CachedEntry {
+                value: CachedFeed {
+                    items,
+                    total,
+                    next_offset,
+                    has_more,
+                },
+                fetched_at: now,
+            },
         );
     }
 
@@ -179,8 +201,12 @@ impl ExploreSession {
         }
         let key = (cat, genres);
         if let Some(entry) = self.feeds.get_mut(&key) {
-            let mut seen: HashSet<(ExploreItemKind, String)> =
-                entry.value.items.iter().map(|i| (i.kind, i.id.clone())).collect();
+            let mut seen: HashSet<(ExploreItemKind, String)> = entry
+                .value
+                .items
+                .iter()
+                .map(|i| (i.kind, i.id.clone()))
+                .collect();
             for item in page_items {
                 if seen.insert((item.kind, item.id.clone())) {
                     entry.value.items.push(item.clone());
@@ -194,14 +220,24 @@ impl ExploreSession {
             self.feeds.insert(
                 key,
                 CachedEntry {
-                    value: CachedFeed { items: page_items.to_vec(), total, next_offset, has_more },
+                    value: CachedFeed {
+                        items: page_items.to_vec(),
+                        total,
+                        next_offset,
+                        has_more,
+                    },
                     fetched_at: now,
                 },
             );
         }
     }
 
-    pub(super) fn cached_detail(&mut self, kind: ExploreItemKind, id: &str, now: Instant) -> Option<ExploreDetail> {
+    pub(super) fn cached_detail(
+        &mut self,
+        kind: ExploreItemKind,
+        id: &str,
+        now: Instant,
+    ) -> Option<ExploreDetail> {
         let key = (kind, id.to_owned());
         let entry = self.details.get(&key)?;
         if now.duration_since(entry.fetched_at) >= FEED_TTL {
@@ -215,27 +251,49 @@ impl ExploreSession {
         self.record_artwork(&detail.item);
         self.details.insert(
             (detail.item.kind, detail.item.id.clone()),
-            CachedEntry { value: detail, fetched_at: now },
+            CachedEntry {
+                value: detail,
+                fetched_at: now,
+            },
         );
     }
 
-    pub(super) fn detail_tracks(&self, kind: ExploreItemKind, id: &str) -> Option<&Vec<crate::qobuz::search::Row>> {
-        self.details.get(&(kind, id.to_owned())).map(|d| &d.value.tracks)
+    pub(super) fn detail_tracks(
+        &self,
+        kind: ExploreItemKind,
+        id: &str,
+    ) -> Option<&Vec<crate::qobuz::search::Row>> {
+        self.details
+            .get(&(kind, id.to_owned()))
+            .map(|d| &d.value.tracks)
     }
 
     pub(super) fn find_item(&self, kind: ExploreItemKind, id: &str) -> Option<&ExploreItem> {
         self.details
             .get(&(kind, id.to_owned()))
             .map(|e| &e.value.item)
-            .or_else(|| self.feeds.values().flat_map(|f| f.value.items.iter()).find(|i| i.kind == kind && i.id == id))
+            .or_else(|| {
+                self.feeds
+                    .values()
+                    .flat_map(|f| f.value.items.iter())
+                    .find(|i| i.kind == kind && i.id == id)
+            })
     }
 
-    pub(super) fn artwork_url(&self, kind: ExploreItemKind, id: &str, hires: bool) -> Option<String> {
+    pub(super) fn artwork_url(
+        &self,
+        kind: ExploreItemKind,
+        id: &str,
+        hires: bool,
+    ) -> Option<String> {
         if hires {
             self.detail_artwork
                 .get(&(kind, id.to_owned()))
                 .cloned()
-                .or_else(|| self.find_item(kind, id).and_then(|i| i.detail_artwork.clone()))
+                .or_else(|| {
+                    self.find_item(kind, id)
+                        .and_then(|i| i.detail_artwork.clone())
+                })
                 .or_else(|| self.artwork_url(kind, id, false))
         } else {
             self.artwork

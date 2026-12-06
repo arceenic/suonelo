@@ -1,8 +1,10 @@
+mod api;
+pub(crate) mod transfer;
+pub(crate) use api::{ApiOutcome, ApiRequest};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Component, Path},
-    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -10,10 +12,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::{Notify, futures::Notified},
-    time::{Instant, sleep, sleep_until},
+    sync::Notify,
+    time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
+pub use transfer::TransferContext;
 
 pub(crate) const CONCURRENT_MEDIA_LIMIT: usize = 8;
 pub(crate) const SEQUENTIAL_MEDIA_LIMIT: usize = 32;
@@ -40,7 +43,10 @@ pub struct RetryBudget {
 
 impl RetryBudget {
     pub(crate) fn validation() -> Self {
-        Self { single_attempt: true, ..Self::default() }
+        Self {
+            single_attempt: true,
+            ..Self::default()
+        }
     }
 
     pub async fn wait(&self, reason: &str) -> bool {
@@ -85,6 +91,7 @@ struct State {
     sequential_media: bool,
     media_limits: HashMap<u64, usize>,
     media_pause: CancellationToken,
+    suspended: bool,
     accounts: HashMap<u64, ApiGate>,
     hosts: HashMap<String, Cooldown>,
     drives: HashSet<String>,
@@ -137,6 +144,29 @@ pub(crate) fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option
 }
 
 impl Recovery {
+    pub(crate) fn account_deadline(&self, account: u64) -> Option<std::time::Instant> {
+        let state = self.state.lock().unwrap();
+        match state.accounts.get(&account)?.phase {
+            ApiPhase::Cooldown(until) if until > Instant::now() => Some(until.into_std()),
+            _ => None,
+        }
+    }
+    pub(crate) fn require_connection_retry(&self, account: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .accounts
+            .entry(account)
+            .or_default()
+            .phase = ApiPhase::Blocked;
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn set_suspended(&self, suspended: bool) {
+        self.state.lock().unwrap().suspended = suspended;
+        self.changed.notify_waiters();
+    }
+
     pub(crate) fn set_media_paused(&self, paused: bool) {
         let mut state = self.state.lock().unwrap();
         if paused {
@@ -238,32 +268,51 @@ impl Recovery {
         self.changed.notify_waiters();
     }
 
-    pub(crate) fn rate_limited_from_headers(&self, host: &str, headers: &reqwest::header::HeaderMap) {
+    pub(crate) fn rate_limited_from_headers(
+        &self,
+        host: &str,
+        headers: &reqwest::header::HeaderMap,
+    ) {
         self.rate_limited_host(host, retry_after_header(headers));
     }
 
     pub(crate) fn host_is_throttled(&self, host: &str) -> bool {
-        self.state.lock().unwrap().hosts.get(host)
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .get(host)
             .and_then(|gate| gate.until)
             .is_some_and(|until| until > Instant::now())
     }
 
-    pub(crate) fn has_active_timer(&self) -> bool {
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
         let state = self.state.lock().unwrap();
+        if state.suspended {
+            return None;
+        }
         let now = Instant::now();
         state
             .accounts
             .values()
-            .any(|gate| !matches!(gate.phase, ApiPhase::Open))
-            || state
-                .hosts
-                .values()
-                .any(|gate| gate.until.is_some_and(|until| until > now))
+            .filter_map(|gate| match gate.phase {
+                ApiPhase::Cooldown(until) => Some(until),
+                _ => None,
+            })
+            .chain(state.hosts.values().filter_map(|gate| gate.until))
+            .filter(|until| *until > now)
+            .min()
+            .map(Instant::into_std)
     }
 
     pub fn drive_blocked(&self, path: &Path) -> Option<String> {
         let key = volume(path)?;
-        self.state.lock().unwrap().drives.contains(&key).then_some(key)
+        self.state
+            .lock()
+            .unwrap()
+            .drives
+            .contains(&key)
+            .then_some(key)
     }
 
     pub fn release_drive(&self, path: &Path) {
@@ -295,6 +344,7 @@ impl Recovery {
             generation,
             limit,
             observer,
+            suspend: None,
         }
     }
 }
@@ -312,7 +362,11 @@ impl State {
         } else {
             CONCURRENT_MEDIA_LIMIT
         };
-        if self.media_pause.is_cancelled() || self.file_count >= ceiling || !self.capacity() {
+        if self.suspended
+            || self.media_pause.is_cancelled()
+            || self.file_count >= ceiling
+            || !self.capacity()
+        {
             return None;
         }
         let now = Instant::now();
@@ -369,375 +423,6 @@ impl WorkerStep {
             ApiOutcome::Success => (),
             _ => self.successes = 0,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ApiOutcome<'a> {
-    Success,
-    TimedOut,
-    Transient,
-    Rejected,
-    RateLimited(Option<&'a str>),
-}
-
-pub(crate) struct ApiRequest {
-    recovery: Arc<Recovery>,
-    account: u64,
-    id: u64,
-}
-
-impl ApiRequest {
-    pub async fn acquire(&self) -> ApiPermit<'_> {
-        loop {
-            let notice = self.recovery.changed.notified();
-            tokio::pin!(notice);
-            notice.as_mut().enable();
-            let deadline = {
-                let mut state = self.recovery.state.lock().unwrap();
-                let now = Instant::now();
-                let gate = state.accounts.entry(self.account).or_default();
-                if matches!(gate.phase, ApiPhase::Cooldown(until) if until <= now) {
-                    gate.phase = ApiPhase::Probe(None);
-                }
-                let (eligible, probe, cooldown) = match gate.phase {
-                    ApiPhase::Open => (true, false, None),
-                    ApiPhase::Probe(owner) if owner.is_none_or(|id| id == self.id) => {
-                        (true, true, None)
-                    }
-                    ApiPhase::Cooldown(until) => (false, false, Some(until)),
-                    _ => (false, false, None),
-                };
-                let next_start = state.next_api_start.filter(|next| *next > now);
-                if eligible
-                    && next_start.is_none()
-                    && state.api_count < API_LIMIT
-                    && state.capacity()
-                {
-                    if probe {
-                        state.accounts.get_mut(&self.account).unwrap().phase =
-                            ApiPhase::Probe(Some(self.id));
-                    }
-                    state.api_count += 1;
-                    state.next_api_start = Some(now + API_INTERVAL);
-                    return ApiPermit {
-                        request: self,
-                        probe,
-                        epoch: state.step.epoch,
-                        active: true,
-                    };
-                }
-                cooldown.or(next_start.filter(|_| eligible))
-            };
-            let _ = await_notice(notice, None, deadline).await;
-        }
-    }
-
-    pub fn block_probe(&self) {
-        let mut state = self.recovery.state.lock().unwrap();
-        let gate = state.accounts.entry(self.account).or_default();
-        if matches!(gate.phase, ApiPhase::Probe(Some(id)) if id == self.id) {
-            gate.phase = ApiPhase::Blocked;
-            self.recovery.changed.notify_waiters();
-        }
-    }
-}
-
-impl Drop for ApiRequest {
-    fn drop(&mut self) {
-        let mut state = self.recovery.state.lock().unwrap();
-        let gate = state.accounts.entry(self.account).or_default();
-        if matches!(gate.phase, ApiPhase::Probe(Some(id)) if id == self.id) {
-            gate.phase = ApiPhase::Probe(None);
-            self.recovery.changed.notify_waiters();
-        }
-    }
-}
-
-pub(crate) struct ApiPermit<'a> {
-    request: &'a ApiRequest,
-    probe: bool,
-    epoch: u64,
-    active: bool,
-}
-
-impl ApiPermit<'_> {
-    pub fn probing(&self) -> bool {
-        self.probe
-    }
-
-    pub fn finish(mut self, outcome: ApiOutcome<'_>) {
-        let mut state = self.request.recovery.state.lock().unwrap();
-        state.step.finish(self.epoch, outcome);
-        let gate = state.accounts.entry(self.request.account).or_default();
-        let owns_probe = matches!(gate.phase, ApiPhase::Probe(Some(id)) if id == self.request.id);
-        match outcome {
-            ApiOutcome::Success => {
-                gate.fallback = 0;
-                if owns_probe {
-                    gate.phase = ApiPhase::Open;
-                }
-            }
-            ApiOutcome::RateLimited(header) => {
-                let until = cooldown_deadline(header, &mut gate.fallback);
-                let until = match gate.phase {
-                    ApiPhase::Cooldown(current) => current.max(until),
-                    _ => until,
-                };
-                gate.phase = ApiPhase::Cooldown(until);
-            }
-            ApiOutcome::Rejected if owns_probe => gate.phase = ApiPhase::Probe(None),
-            _ => (),
-        }
-        state.api_count -= 1;
-        self.active = false;
-        self.request.recovery.changed.notify_waiters();
-    }
-}
-
-impl Drop for ApiPermit<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let mut state = self.request.recovery.state.lock().unwrap();
-            state.api_count -= 1;
-            self.request.recovery.changed.notify_waiters();
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct TransferContext {
-    recovery: Arc<Recovery>,
-    job: u64,
-    generation: u64,
-    limit: usize,
-    observer: Observer,
-}
-
-impl TransferContext {
-    async fn wait_condition(
-        &self,
-        cancel: &CancellationToken,
-        mut ready: impl FnMut() -> bool,
-    ) -> bool {
-        loop {
-            let notice = self.recovery.changed.notified();
-            tokio::pin!(notice);
-            notice.as_mut().enable();
-            if cancel.is_cancelled() {
-                return false;
-            }
-            if ready() {
-                return true;
-            }
-            if !await_notice(notice, Some(cancel), None).await {
-                return false;
-            }
-        }
-    }
-
-    pub(crate) async fn wait_for_media(&self, cancel: &CancellationToken) -> bool {
-        self.wait_condition(cancel, || {
-            !self.recovery.state.lock().unwrap().media_pause.is_cancelled()
-        })
-        .await
-    }
-
-    pub(crate) fn is_sequential(&self) -> bool {
-        let state = self.recovery.state.lock().unwrap();
-        state.sequential_media && state.media_limits.contains_key(&self.job)
-    }
-
-    pub fn received(&self, bytes: u64) {
-        (self.observer)(RecoveryNotice::NetworkBytes { bytes });
-    }
-
-    pub fn attempt_key(&self) -> (u64, u64) {
-        (self.job, self.generation)
-    }
-
-    pub fn budget(&self) -> RetryBudget {
-        RetryBudget {
-            observer: Some(self.observer.clone()),
-            ..RetryBudget::default()
-        }
-    }
-
-    pub async fn acquire(&self, host: &str, cancel: &CancellationToken) -> Option<TransferPermit> {
-        let host = host.to_ascii_lowercase();
-        let id = self.recovery.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut waiter = TransferWaiter {
-            recovery: &self.recovery,
-            id,
-            active: true,
-        };
-        self.recovery
-            .state
-            .lock()
-            .unwrap()
-            .file_waiters
-            .push_back(FileWaiter {
-                id,
-                job: self.job,
-                limit: self.limit,
-                host: host.clone(),
-            });
-        let mut last_report = None;
-        loop {
-            let notice = self.recovery.changed.notified();
-            tokio::pin!(notice);
-            notice.as_mut().enable();
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let (permit, cooldown) = {
-                let mut state = self.recovery.state.lock().unwrap();
-                let cooldown = state
-                    .hosts
-                    .get(&host)
-                    .and_then(|gate| gate.until)
-                    .filter(|until| *until > Instant::now());
-                if state.next_file() == Some(id) {
-                    state.file_waiters.retain(|waiter| waiter.id != id);
-                    state.file_count += 1;
-                    *state.files_by_job.entry(self.job).or_default() += 1;
-                    state.grant_number += 1;
-                    let grant = state.grant_number;
-                    state.last_grant.insert(self.job, grant);
-                    (
-                        Some(TransferPermit {
-                            recovery: self.recovery.clone(),
-                            job: self.job,
-                            pause: state.media_pause.clone(),
-                        }),
-                        None,
-                    )
-                } else {
-                    (None, cooldown)
-                }
-            };
-            if let Some(permit) = permit {
-                waiter.active = false;
-                drop(waiter);
-                (self.observer)(RecoveryNotice::Transferring);
-                return Some(permit);
-            }
-            let deadline = cooldown.map(|until| {
-                if let Some(seconds) =
-                    seconds_left(until).filter(|seconds| Some(*seconds) != last_report)
-                {
-                    last_report = Some(seconds);
-                    (self.observer)(RecoveryNotice::RateLimited { seconds });
-                }
-                until.min(Instant::now() + Duration::from_secs(1))
-            });
-            if !await_notice(notice, Some(cancel), deadline).await {
-                return None;
-            }
-        }
-    }
-
-    pub fn disk_full(&self, path: &Path) {
-        if let Some(key) = volume(path) {
-            self.recovery.state.lock().unwrap().drives.insert(key);
-        }
-    }
-
-    pub fn wait_for_drive(&self, path: &Path, cancel: &CancellationToken) -> bool {
-        !cancel.is_cancelled() && self.recovery.drive_blocked(path).is_none()
-    }
-
-    pub(crate) async fn wait_for_drive_release(
-        &self,
-        path: &Path,
-        cancel: &CancellationToken,
-    ) -> bool {
-        self.wait_condition(cancel, || self.recovery.drive_blocked(path).is_none())
-            .await
-    }
-}
-
-async fn await_notice(
-    notice: Pin<&mut Notified<'_>>,
-    cancel: Option<&CancellationToken>,
-    deadline: Option<Instant>,
-) -> bool {
-    match (cancel, deadline) {
-        (Some(cancel), Some(deadline)) => {
-            tokio::select! { _ = cancel.cancelled() => return false, _ = notice => (), _ = sleep_until(deadline) => () }
-        }
-        (Some(cancel), None) => {
-            tokio::select! { _ = cancel.cancelled() => return false, _ = notice => () }
-        }
-        (None, Some(deadline)) => {
-            tokio::select! { _ = notice => (), _ = sleep_until(deadline) => () }
-        }
-        (None, None) => notice.await,
-    }
-    true
-}
-
-struct TransferWaiter<'a> {
-    recovery: &'a Recovery,
-    id: u64,
-    active: bool,
-}
-
-impl Drop for TransferWaiter<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            self.recovery
-                .state
-                .lock()
-                .unwrap()
-                .file_waiters
-                .retain(|waiter| waiter.id != self.id);
-            self.recovery.changed.notify_waiters();
-        }
-    }
-}
-
-pub struct TransferPermit {
-    recovery: Arc<Recovery>,
-    job: u64,
-    pub(crate) pause: CancellationToken,
-}
-
-impl TransferPermit {
-    #[cfg(test)]
-    pub fn rate_limited_host(&self, host: &str, retry_after: Option<&str>) {
-        self.recovery.rate_limited_host(host, retry_after);
-    }
-
-    pub fn rate_limited_from_headers(&self, host: &str, headers: &reqwest::header::HeaderMap) {
-        self.recovery.rate_limited_from_headers(host, headers);
-    }
-
-    pub fn success_host(&self, host: &str) {
-        if let Some(gate) = self
-            .recovery
-            .state
-            .lock()
-            .unwrap()
-            .hosts
-            .get_mut(&host.to_ascii_lowercase())
-        {
-            gate.fallback = 0;
-        }
-    }
-}
-
-impl Drop for TransferPermit {
-    fn drop(&mut self) {
-        let mut state = self.recovery.state.lock().unwrap();
-        state.file_count -= 1;
-        if let Some(count) = state.files_by_job.get_mut(&self.job) {
-            *count -= 1;
-            if *count == 0 {
-                state.files_by_job.remove(&self.job);
-            }
-        }
-        self.recovery.changed.notify_waiters();
     }
 }
 

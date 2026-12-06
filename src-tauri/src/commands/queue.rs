@@ -28,9 +28,8 @@ pub fn set_queue_paused(app: Managed<'_>, paused: bool) -> Result<QueueSnapshot>
 }
 
 #[tauri::command]
-pub fn subscribe_queue(app: Managed<'_>, channel: Channel<QueueEvent>) -> Result<()> {
-    app.state().queue.subscribe(channel);
-    Ok(())
+pub fn subscribe_queue(app: Managed<'_>, channel: Channel<QueueEvent>) -> Result<u32> {
+    app.state().queue.subscribe(channel)
 }
 
 #[tauri::command]
@@ -69,12 +68,7 @@ pub async fn clear_downloads(app: Managed<'_>) -> Result<ClearReport> {
     let (report, removed) = {
         let mut state = app.state();
         state.ensure_open()?;
-        let before = state
-            .queue
-            .jobs
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
+        let before = state.queue.jobs.keys().copied().collect::<Vec<_>>();
         let report = state.queue.clear_downloads();
         state.queue.reset_idle_pause(app.qobuz.recovery());
         let removed = before
@@ -190,10 +184,7 @@ pub struct ReleaseFolderStatus {
 }
 
 #[tauri::command]
-pub async fn release_folder_status(
-    app: Managed<'_>,
-    job_id: u64,
-) -> Result<ReleaseFolderStatus> {
+pub async fn release_folder_status(app: Managed<'_>, job_id: u64) -> Result<ReleaseFolderStatus> {
     let app = app.inner().clone();
     blocking(move || {
         let evidence = app.state().queue.release_folder_evidence(job_id);
@@ -300,4 +291,9 @@ pub async fn open_containing_folder(app: Managed<'_>, job_id: u64, file_id: u64)
     return crate::platform::shell::reveal_file(&resolved?).await;
     #[cfg(not(target_os = "macos"))]
     resolved
+}
+
+#[tauri::command]
+pub fn unsubscribe_queue(app: Managed<'_>, id: u32) {
+    app.state().queue.unsubscribe(id);
 }

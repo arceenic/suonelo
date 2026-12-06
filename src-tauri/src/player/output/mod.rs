@@ -2,10 +2,19 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod measurement;
+pub(super) mod owner;
 #[cfg(windows)]
 mod windows;
+pub(crate) use measurement::SinkMeasurement;
+mod conversion;
+mod negotiation;
+mod processing;
 
-use crate::player::dto::{AudioDeviceDto, FormatEvidence, OutputAccess, PcmAlignment, PcmRepresentation, SessionOutcome, OutputSessionDto, PcmFormatDto, SignalPathDto, SignalPathMode};
+use crate::player::dto::{
+    AudioDeviceDto, FormatEvidence, OutputAccess, OutputSessionDto, PcmAlignment, PcmFormatDto,
+    PcmRepresentation, SessionOutcome, SignalPathDto, SignalPathMode,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -15,8 +24,13 @@ pub const LOSSY_SHARED_REASON: &str = "MP3 playback uses shared mode.";
 
 #[derive(Clone, Copy)]
 pub enum AudioFrames<'a> {
-    I32 { samples: &'a [i32], bits_per_sample: u8 },
-    F32 { samples: &'a [f32] },
+    I32 {
+        samples: &'a [i32],
+        bits_per_sample: u8,
+    },
+    F32 {
+        samples: &'a [f32],
+    },
 }
 
 impl<'a> AudioFrames<'a> {
@@ -39,6 +53,9 @@ pub enum PcmTarget {
     S24In32MsbLe,
     #[cfg_attr(windows, allow(dead_code))]
     S24In32LsbLe,
+    S16In32MsbLe,
+    S16In32LsbLe,
+    S32Le,
     F32Le,
 }
 
@@ -47,24 +64,60 @@ impl PcmTarget {
         match self {
             Self::S16Le => 2,
             Self::S24PackedLe => 3,
-            Self::S24In32MsbLe | Self::S24In32LsbLe | Self::F32Le => 4,
+            Self::S24In32MsbLe
+            | Self::S24In32LsbLe
+            | Self::S16In32MsbLe
+            | Self::S16In32LsbLe
+            | Self::S32Le
+            | Self::F32Le => 4,
+        }
+    }
+    pub const fn valid_bits(self) -> u8 {
+        match self {
+            Self::S16Le | Self::S16In32MsbLe | Self::S16In32LsbLe => 16,
+            Self::S24PackedLe | Self::S24In32MsbLe | Self::S24In32LsbLe => 24,
+            Self::S32Le | Self::F32Le => 32,
+        }
+    }
+    pub const fn alignment_shift(self) -> u8 {
+        match self {
+            Self::S16In32MsbLe => 16,
+            Self::S24In32MsbLe => 8,
+            _ => 0,
         }
     }
 }
 
 /// Processing is selected by the active session, never by integer/float storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GainPolicy { Preserve, Shared }
+pub enum GainPolicy {
+    Preserve,
+    Shared,
+}
 
-pub struct PcmGain<'a> { pub policy: GainPolicy, pub target: &'a AtomicU32 }
+pub struct PcmGain<'a> {
+    pub policy: GainPolicy,
+    pub target: &'a AtomicU32,
+}
 impl GainPolicy {
-    pub fn with_target(self, target: &AtomicU32) -> PcmGain<'_> { PcmGain { policy: self, target } }
+    pub fn with_target(self, target: &AtomicU32) -> PcmGain<'_> {
+        PcmGain {
+            policy: self,
+            target,
+        }
+    }
 }
 
 mod packing;
 pub use packing::write_pcm_bytes;
 
 pub trait AudioSink: Send {
+    fn attach_control(&mut self, _control: Arc<super::control::ControlSignal>) {}
+    fn attach_gain(&mut self, _gain: Arc<AtomicU32>) {}
+    fn set_context(&mut self, _header: super::blocks::BlockHeader) {}
+    fn measurement(&self) -> SinkMeasurement {
+        SinkMeasurement::default()
+    }
     fn write(
         &mut self,
         frames: AudioFrames<'_>,
@@ -76,6 +129,14 @@ pub trait AudioSink: Send {
     fn resume(&mut self) -> Result<(), String>;
     fn flush(&mut self) -> Result<(), String>;
     fn drain(&mut self, cancel: &AtomicBool) -> Result<(), String>;
+    /// Called on the native owner before destruction; restoration errors reach transport.
+    fn close(&mut self) -> Result<(), String> {
+        self.pause()
+    }
+    /// Processed paths may finish a bounded discontinuity envelope; exact paths bypass it.
+    fn fade_out(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,12 +160,16 @@ pub struct OpenedOutput {
 
 pub fn load_volume(volume_bits: &AtomicU32) -> f32 {
     let v = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.7 }
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.7
+    }
 }
 
 pub fn int_sample_to_f32(sample: i32, bits_per_sample: u8) -> f32 {
-    let shift = bits_per_sample.saturating_sub(1).min(30);
-    let scale = (1_u32 << shift) as f32;
+    let shift = bits_per_sample.saturating_sub(1).min(31);
+    let scale = (1_u64 << shift) as f32;
     (sample as f32 / scale).clamp(-1.0, 1.0)
 }
 
@@ -116,39 +181,125 @@ pub fn signal_path(
     static SESSION_ID: AtomicU64 = AtomicU64::new(1);
     let exclusive = mode == SignalPathMode::BitPerfect;
     // Legacy sinks establish access but do not yet return verified device-format readback.
-    let mode = if exclusive { SignalPathMode::ExclusiveUnverified } else { mode };
+    let mode = if exclusive {
+        SignalPathMode::ExclusiveUnverified
+    } else {
+        mode
+    };
     let exact_capable = req.is_lossless && !req.is_preview && req.bits_per_sample <= 24;
     let source = source_format(req);
-    let pcm_bitrate_kbps = req.is_lossless.then(||
-        (u64::from(req.sample_rate) * u64::from(req.bits_per_sample) * u64::from(req.channels) / 1_000) as u32);
+    let pcm_bitrate_kbps = req.is_lossless.then(|| {
+        (u64::from(req.sample_rate) * u64::from(req.bits_per_sample) * u64::from(req.channels)
+            / 1_000) as u32
+    });
     SignalPathDto {
-        mode, pcm_bitrate_kbps,
+        mode,
+        pcm_bitrate_kbps,
         bit_depth: req.is_lossless.then_some(u32::from(req.bits_per_sample)),
-        sample_rate: Some(req.sample_rate), fallback_reason,
+        sample_rate: Some(req.sample_rate),
+        fallback_reason,
         source: Some(source),
         session: Some(OutputSessionDto {
             id: SESSION_ID.fetch_add(1, Ordering::Relaxed),
-            requested_device: req.device_id.clone(), requested_exclusive: req.bit_perfect,
+            requested_device: req.device_id.clone(),
+            requested_exclusive: req.bit_perfect,
             device_id: None,
-            access: if exclusive { OutputAccess::Exclusive } else { OutputAccess::Shared },
-            outcome: if exclusive { SessionOutcome::Unverified } else { SessionOutcome::Shared },
-            accepted_format: None, format_evidence: FormatEvidence::Unknown,
+            access: if exclusive {
+                OutputAccess::Exclusive
+            } else {
+                OutputAccess::Shared
+            },
+            outcome: if exclusive {
+                SessionOutcome::Unverified
+            } else {
+                SessionOutcome::Shared
+            },
+            accepted_format: None,
+            format_scope: crate::player::dto::OutputFormatScope::ClientStream,
+            shared_engine_format: None,
+            physical_format: None,
+            format_evidence: FormatEvidence::Unknown,
             processing: {
-                let mut steps = if exclusive { Vec::new() } else { vec!["shared_mixer".into(), "gain".into()] };
-                if req.is_lossless && !exact_capable { steps.push("decoder_precision_unverified".into()); }
+                let mut steps = if exclusive {
+                    Vec::new()
+                } else {
+                    vec!["shared_mixer".into(), "gain".into()]
+                };
+                if req.is_lossless && !exact_capable {
+                    steps.push("decoder_precision_unverified".into());
+                }
                 steps
             },
-            decoder_exact_capable: exact_capable, unity_gain: exclusive,
+            decoder_exact_capable: exact_capable,
+            unity_gain: exclusive,
         }),
     }
 }
 
 pub fn source_format(req: &OutputRequest) -> PcmFormatDto {
+    // FLAC's channel assignments and Symphonia's interleaved mono/stereo MP3
+    // decoder use this standard order; it is inferred from codec semantics.
+    let layout: Option<&[&str]> = match req.channels {
+        1 => Some(&["front_center"]),
+        2 => Some(&["front_left", "front_right"]),
+        3 => Some(&["front_left", "front_right", "front_center"]),
+        4 => Some(&["front_left", "front_right", "back_left", "back_right"]),
+        5 => Some(&[
+            "front_left",
+            "front_right",
+            "front_center",
+            "back_left",
+            "back_right",
+        ]),
+        6 => Some(&[
+            "front_left",
+            "front_right",
+            "front_center",
+            "lfe",
+            "back_left",
+            "back_right",
+        ]),
+        7 => Some(&[
+            "front_left",
+            "front_right",
+            "front_center",
+            "lfe",
+            "back_center",
+            "side_left",
+            "side_right",
+        ]),
+        8 => Some(&[
+            "front_left",
+            "front_right",
+            "front_center",
+            "lfe",
+            "back_left",
+            "back_right",
+            "side_left",
+            "side_right",
+        ]),
+        _ => None,
+    };
     PcmFormatDto {
-        sample_rate: req.sample_rate, channels: req.channels,
-        channel_layout: None, layout_evidence: FormatEvidence::Unknown,
-        valid_bits: if req.is_lossless { req.bits_per_sample } else { 32 }, container_bits: 32,
-        representation: if req.is_lossless { PcmRepresentation::SignedInteger } else { PcmRepresentation::Float },
+        sample_rate: req.sample_rate,
+        channels: req.channels,
+        channel_layout: layout.map(|labels| labels.iter().map(|s| (*s).to_string()).collect()),
+        layout_evidence: if layout.is_some() {
+            FormatEvidence::Inferred
+        } else {
+            FormatEvidence::Unknown
+        },
+        valid_bits: if req.is_lossless {
+            req.bits_per_sample
+        } else {
+            32
+        },
+        container_bits: 32,
+        representation: if req.is_lossless {
+            PcmRepresentation::SignedInteger
+        } else {
+            PcmRepresentation::Float
+        },
         alignment: PcmAlignment::Lsb,
     }
 }

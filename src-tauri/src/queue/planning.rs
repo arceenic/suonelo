@@ -2,7 +2,11 @@ use crate::{
     media::{self, DeliveredQuality, LyricsMode},
     qobuz::{ResolvedResource, ResolvedTrack},
 };
-use std::{collections::{BTreeSet, HashMap}, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use super::{
     Extra, FileDto, FileKind, FilePhase, Job, JobMode, Phase, Status, TrackLyricsDto,
@@ -14,8 +18,11 @@ use super::{
 
 pub(super) fn plan_file_rows(job: &mut Job, plan: &ResolvedResource) {
     job.audio_file_ids.clear();
-    let initial_lyrics = (job.settings.output.lyrics_mode != LyricsMode::Off)
-        .then(|| TrackLyricsDto::pending(None));
+    if !job.restored_files.is_empty() {
+        job.paths.clear();
+    }
+    let initial_lyrics =
+        (job.settings.output.lyrics_mode != LyricsMode::Off).then(|| TrackLyricsDto::pending(None));
     match job.dto.mode {
         JobMode::Audio => {
             job.dto.files = plan
@@ -25,9 +32,26 @@ pub(super) fn plan_file_rows(job: &mut Job, plan: &ResolvedResource) {
                 .map(|(index, track)| {
                     let id = index as u64 + 1;
                     job.audio_file_ids.insert(index, id);
-                    let mut file =
-                        item(id, FileKind::Audio, track.title.clone(), track, Some(track.disc));
+                    let mut file = item(
+                        id,
+                        FileKind::Audio,
+                        track.title.clone(),
+                        track,
+                        Some(track.disc),
+                    );
                     file.lyrics.clone_from(&initial_lyrics);
+                    if let Some(mut saved) = job.restored_files.remove(&track.id) {
+                        if saved.status == Status::Completed {
+                            saved.id = id;
+                            saved.generation = job.generation;
+                            if let Some(path) = &saved.path {
+                                job.paths.insert(index, path.clone());
+                            }
+                            file = saved;
+                        } else {
+                            file.attempt = saved.attempt;
+                        }
+                    }
                     file
                 })
                 .collect();
@@ -199,14 +223,23 @@ pub(super) fn lyric_file(job: &Job, index: usize) -> Option<u64> {
     })
 }
 
-
 pub(super) fn apply_album_plan(
     job: &mut Job,
     label: &str,
-    plan: Arc<ResolvedResource>,
+    mut plan: Arc<ResolvedResource>,
     subtitle: Option<String>,
     thumbnail: Option<Arc<str>>,
 ) {
+    if !job.restored_order.is_empty() {
+        let order: HashMap<_, _> = std::mem::take(&mut job.restored_order)
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| (id, index))
+            .collect();
+        Arc::make_mut(&mut plan)
+            .tracks
+            .sort_by_key(|track| order.get(&track.id).copied().unwrap_or(usize::MAX));
+    }
     job.dto.title.clone_from(&plan.title);
     job.dto.edition.clone_from(&plan.edition);
     job.dto.thumbnail = thumbnail;
@@ -268,84 +301,10 @@ pub(super) fn plan_assets(job: &mut Job, task: &RunTask) {
 }
 
 pub(super) fn plan_assets_for(job: &mut Job, task: &RunTask, album: Option<&str>) {
-    let mut cover_albums = BTreeSet::new();
-    let mut booklet_dirs = BTreeSet::new();
-    let mut proposed = Vec::new();
-    let requested = DeliveredQuality::requested(task.settings.output.quality);
-    for (index, track) in task.plan.tracks.iter().enumerate() {
-        if track.unavailable.is_some() || album.is_some_and(|album| track.album_id != album) {
-            continue;
-        }
-        let pinned = job.pinned.get(&track.album_id);
-        let Ok((_, layout)) = media::plan_output(
-            &task.root,
-            &task.settings.output,
-            track,
-            &requested,
-            pinned,
-            fallback_sequence(&task.plan, index),
-        ) else {
-            continue;
-        };
-        let directory = layout.cover_dir.clone().unwrap_or_default();
-        if job.dto.mode == JobMode::Audio
-            && task.settings.output.download_cover_art
-            && cover_albums.insert(track.album_id.as_str())
-        {
-            proposed.push((
-                FileKind::Artwork,
-                "Cover artwork".to_owned(),
-                None,
-                index,
-                Extra::Artwork {
-                    track: index,
-                    directory,
-                    basename: task.settings.output.cover_filename.clone(),
-                    final_target: pinned.is_some(),
-                },
-                layout.album_root.clone(),
-            ));
-        }
-        if booklet_dirs.insert((track.album_id.as_str(), layout.album_root.clone())) {
-            for source in media::resolve_booklets(&track.album, task.settings.output.safe_mode) {
-                proposed.push((
-                    FileKind::Booklet,
-                    source.name.clone(),
-                    None,
-                    index,
-                    Extra::Booklet {
-                        track: index,
-                        directory: layout.album_root.clone(),
-                        source,
-                    },
-                    layout.album_root.clone(),
-                ));
-            }
-        }
-    }
+    let proposed = proposed_assets(job, task, album);
     let mut relevant = BTreeSet::new();
     for (kind, title, disc, index, mut extra, asset_root) in proposed {
-        let existing = job.extras.iter().find_map(|(id, old)| {
-            let same = match (old, &extra) {
-                (Extra::Artwork { track: a, .. }, Extra::Artwork { track: b, .. }) => {
-                    task.plan.tracks[*a].album_id == task.plan.tracks[*b].album_id
-                }
-                (
-                    Extra::Booklet {
-                        track: a,
-                        source: x,
-                        ..
-                    },
-                    Extra::Booklet {
-                        track: b,
-                        source: y,
-                        ..
-                    },
-                ) => task.plan.tracks[*a].album_id == task.plan.tracks[*b].album_id && x.id == y.id,
-                _ => false,
-            };
-            same.then_some(*id)
-        });
+        let existing = existing_asset(job, task, &extra);
         let id = existing.unwrap_or_else(|| {
             let id = next_file(job);
             job.dto
@@ -465,4 +424,89 @@ pub(super) fn refresh_cover_warnings(job: &mut Job, plan: &ResolvedResource, alb
             file.reason.clone_from(&reason);
         }
     }
+}
+
+type PlannedAsset = (FileKind, String, Option<u32>, usize, Extra, PathBuf);
+
+fn proposed_assets(job: &Job, task: &RunTask, album: Option<&str>) -> Vec<PlannedAsset> {
+    let mut cover_albums = BTreeSet::new();
+    let mut booklet_dirs = BTreeSet::new();
+    let mut proposed = Vec::new();
+    let requested = DeliveredQuality::requested(task.settings.output.quality);
+    for (index, track) in task.plan.tracks.iter().enumerate() {
+        if track.unavailable.is_some() || album.is_some_and(|album| track.album_id != album) {
+            continue;
+        }
+        let pinned = job.pinned.get(&track.album_id);
+        let Ok((_, layout)) = media::plan_output(
+            &task.root,
+            &task.settings.output,
+            track,
+            &requested,
+            pinned,
+            fallback_sequence(&task.plan, index),
+        ) else {
+            continue;
+        };
+        let directory = layout.cover_dir.clone().unwrap_or_default();
+        if job.dto.mode == JobMode::Audio
+            && task.settings.output.download_cover_art
+            && cover_albums.insert(track.album_id.as_str())
+        {
+            proposed.push((
+                FileKind::Artwork,
+                "Cover artwork".to_owned(),
+                None,
+                index,
+                Extra::Artwork {
+                    track: index,
+                    directory,
+                    basename: task.settings.output.cover_filename.clone(),
+                    final_target: pinned.is_some(),
+                },
+                layout.album_root.clone(),
+            ));
+        }
+        if booklet_dirs.insert((track.album_id.as_str(), layout.album_root.clone())) {
+            for source in media::resolve_booklets(&track.album, task.settings.output.safe_mode) {
+                proposed.push((
+                    FileKind::Booklet,
+                    source.name.clone(),
+                    None,
+                    index,
+                    Extra::Booklet {
+                        track: index,
+                        directory: layout.album_root.clone(),
+                        source,
+                    },
+                    layout.album_root.clone(),
+                ));
+            }
+        }
+    }
+    proposed
+}
+
+fn existing_asset(job: &Job, task: &RunTask, extra: &Extra) -> Option<u64> {
+    job.extras.iter().find_map(|(id, old)| {
+        let same = match (old, extra) {
+            (Extra::Artwork { track: a, .. }, Extra::Artwork { track: b, .. }) => {
+                task.plan.tracks[*a].album_id == task.plan.tracks[*b].album_id
+            }
+            (
+                Extra::Booklet {
+                    track: a,
+                    source: x,
+                    ..
+                },
+                Extra::Booklet {
+                    track: b,
+                    source: y,
+                    ..
+                },
+            ) => task.plan.tracks[*a].album_id == task.plan.tracks[*b].album_id && x.id == y.id,
+            _ => false,
+        };
+        same.then_some(*id)
+    })
 }

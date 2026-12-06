@@ -6,28 +6,41 @@ use crate::{
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tauri::ipc::Channel;
 
 use super::{
-    FilePhase, Job, Phase, Queue, QueueEvent, QueueSnapshot, Status,
-    dto::release_progress,
-    runner::update_file,
-    scheduler::RunTask,
+    FilePhase, Job, Phase, Queue, QueueEvent, QueueSnapshot, Status, dto::release_progress,
+    runner::update_file, scheduler::RunTask,
 };
 
 #[derive(Default)]
 pub(crate) struct TransferMeter {
     pending_bytes: AtomicU64,
+    wake_latched: AtomicBool,
+    wake: OnceLock<Arc<tokio::sync::Notify>>,
 }
 
 impl TransferMeter {
+    pub(crate) fn set_wake(&self, wake: Arc<tokio::sync::Notify>) {
+        let _ = self.wake.set(wake);
+    }
+    pub(super) fn park(&self) -> bool {
+        self.wake_latched.store(false, Ordering::Release);
+        self.has_pending()
+    }
+
     pub(crate) fn record(&self, bytes: u64) {
         self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if !self.wake_latched.swap(true, Ordering::AcqRel)
+            && let Some(wake) = self.wake.get()
+        {
+            wake.notify_one();
+        }
     }
 
     pub(crate) fn drain(&self) -> u64 {
@@ -105,13 +118,28 @@ impl Queue {
         }
     }
 
-    pub fn subscribe(&mut self, channel: Channel<QueueEvent>) {
-        if channel.send(QueueEvent::Snapshot(self.snapshot())).is_ok() {
-            self.channels.push(channel);
-        }
+    pub fn subscribe(&mut self, channel: Channel<QueueEvent>) -> crate::error::Result<u32> {
+        let id = channel.id();
+        channel
+            .send(QueueEvent::Snapshot(self.snapshot()))
+            .map_err(|_| {
+                crate::error::AppError::new(
+                    "subscription_unavailable",
+                    "queue",
+                    "Live queue updates could not be connected.",
+                    true,
+                )
+            })?;
+        self.channels.push(channel);
+        Ok(id)
+    }
+
+    pub fn unsubscribe(&mut self, id: u32) {
+        self.channels.retain(|channel| channel.id() != id);
     }
 
     pub fn changed(&mut self) {
+        self.journal_dirty = true;
         self.revision += 1;
         if !self.channels.is_empty() {
             let snapshot = QueueEvent::Snapshot(self.snapshot());
@@ -120,7 +148,13 @@ impl Queue {
         self.wake.notify_one();
     }
 
-    pub(super) fn progress(&mut self, job_id: u64, generation: u64, file_id: u64, progress: TransferProgress) {
+    pub(super) fn progress(
+        &mut self,
+        job_id: u64,
+        generation: u64,
+        file_id: u64,
+        progress: TransferProgress,
+    ) {
         let Some(job) = self
             .jobs
             .get_mut(&job_id)
@@ -159,6 +193,7 @@ impl Queue {
         if file.attempt == progress.attempt && progress.received < file.received_bytes {
             return;
         }
+        let checkpoint_boundary = file.attempt != progress.attempt || file.phase != phase;
         file.status = Status::Downloading;
         file.phase = phase;
         file.progress = amount;
@@ -187,6 +222,10 @@ impl Queue {
             job_progress,
         };
         self.emit(event);
+        if checkpoint_boundary {
+            self.journal_dirty = true;
+            self.wake.notify_one();
+        }
     }
 
     pub(super) fn refresh_rate(&mut self, now: Instant) {
@@ -211,7 +250,7 @@ pub(super) fn progress<'a>(
 ) -> impl Fn(TransferProgress) + Send + Sync + 'a {
     let last = Mutex::new(None::<(Instant, u64, TransferPhase)>);
     move |progress| {
-        if task.cancel.is_cancelled() {
+        if task.cancel.is_cancelled() || !app.lifecycle.current(task.lifecycle_cycle) {
             return;
         }
         let mut last = last.lock().unwrap();
@@ -234,52 +273,60 @@ pub(super) fn transfer_context(app: &Arc<App>, task: &RunTask, id: u64) -> Trans
     let meter = app.meter.clone();
     let job_id = task.id;
     let generation = task.generation;
-    app.qobuz.recovery().transfer(
-        job_id,
-        generation,
-        task.settings.max_connections.limit(),
-        move |notice| {
-            if let RecoveryNotice::NetworkBytes { bytes } = notice {
-                meter.record(bytes);
-                return;
-            }
-            let mut state = owner.state();
-            let queue = &mut state.queue;
-            let Some(job) = queue
-                .jobs
-                .get_mut(&job_id)
-                .filter(|job| job.generation == generation && !job.cancel.is_cancelled())
-            else {
-                return;
-            };
-            update_file(job, id, |file| match notice {
-                RecoveryNotice::Transferring => {
-                    if file.status == Status::Retrying {
-                        file.progress = Some(0);
+    let epoch = task.account_epoch;
+    let cycle = task.lifecycle_cycle;
+    app.qobuz
+        .recovery()
+        .transfer(
+            job_id,
+            generation,
+            task.settings.max_connections.limit(),
+            move |notice| {
+                if let RecoveryNotice::NetworkBytes { bytes } = notice {
+                    meter.record(bytes);
+                    return;
+                }
+                let mut state = owner.state();
+                if state.account_epoch != epoch || !owner.lifecycle.current(cycle) {
+                    return;
+                }
+                let queue = &mut state.queue;
+                let Some(job) = queue
+                    .jobs
+                    .get_mut(&job_id)
+                    .filter(|job| job.generation == generation && !job.cancel.is_cancelled())
+                else {
+                    return;
+                };
+                update_file(job, id, |file| match notice {
+                    RecoveryNotice::Transferring => {
+                        if file.status == Status::Retrying {
+                            file.progress = Some(0);
+                        }
+                        file.status = Status::Downloading;
+                        if matches!(file.phase, FilePhase::Queued | FilePhase::Retrying) {
+                            file.phase = FilePhase::Connecting;
+                        }
+                        file.reason = None;
                     }
-                    file.status = Status::Downloading;
-                    if matches!(file.phase, FilePhase::Queued | FilePhase::Retrying) {
-                        file.phase = FilePhase::Connecting;
+                    RecoveryNotice::Retrying { reason } => {
+                        file.status = Status::Retrying;
+                        file.phase = FilePhase::Retrying;
+                        file.reason = Some(reason);
                     }
-                    file.reason = None;
-                }
-                RecoveryNotice::Retrying { reason } => {
-                    file.status = Status::Retrying;
-                    file.phase = FilePhase::Retrying;
-                    file.reason = Some(reason);
-                }
-                RecoveryNotice::RateLimited { seconds } => {
-                    file.status = Status::Retrying;
-                    file.phase = FilePhase::Retrying;
-                    file.reason = Some(format!(
-                        "This file host is limiting requests. Retrying in {seconds}s."
-                    ));
-                }
-                RecoveryNotice::NetworkBytes { .. } => {
-                    unreachable!("byte notices are handled before file state")
-                }
-            });
-            queue.changed();
-        },
-    )
+                    RecoveryNotice::RateLimited { seconds } => {
+                        file.status = Status::Retrying;
+                        file.phase = FilePhase::Retrying;
+                        file.reason = Some(format!(
+                            "This file host is limiting requests. Retrying in {seconds}s."
+                        ));
+                    }
+                    RecoveryNotice::NetworkBytes { .. } => {
+                        unreachable!("byte notices are handled before file state")
+                    }
+                });
+                queue.changed();
+            },
+        )
+        .with_suspend(task.suspend.clone())
 }

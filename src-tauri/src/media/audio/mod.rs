@@ -1,14 +1,14 @@
+mod finalize;
 mod inspect;
+mod lyrics;
 mod pipeline;
 mod receipt;
-#[cfg(test)]
-mod tests;
 
 use std::path::{Path, PathBuf};
 
 use super::{
-    ArtworkCache, AudioReplacement, DeliveredQuality, MediaError, OutputOptions,
-    ReleaseLayout, output_store::Stage,
+    ArtworkCache, AudioReplacement, DeliveredQuality, MediaError, OutputOptions, ReleaseLayout,
+    output_store::Stage,
 };
 use crate::qobuz::{Credentials, Lyrics, LyricsSource, QobuzClient, ResolvedTrack};
 use crate::recovery::TransferContext;
@@ -89,3 +89,5 @@ pub(super) enum AudioProperties {
     },
 }
 
+#[cfg(test)]
+mod tests;

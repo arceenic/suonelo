@@ -98,10 +98,19 @@ pub struct OutputSessionDto {
     pub access: OutputAccess,
     pub outcome: SessionOutcome,
     pub accepted_format: Option<PcmFormatDto>,
+    pub format_scope: OutputFormatScope,
+    pub shared_engine_format: Option<PcmFormatDto>,
+    pub physical_format: Option<PcmFormatDto>,
     pub format_evidence: FormatEvidence,
     pub processing: Vec<String>,
     pub decoder_exact_capable: bool,
     pub unity_gain: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormatScope {
+    ClientStream,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -159,6 +168,8 @@ pub enum PlayerPlaybackState {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerSnapshot {
+    #[serde(skip)]
+    pub(crate) checkpoint_origin: Option<(u64, PlayerTrackIdentity, u64, u32)>,
     pub revision: u64,
     pub command_id: u64,
     pub generation: u64,
@@ -179,6 +190,7 @@ pub struct PlayerSnapshot {
 impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
+            checkpoint_origin: None,
             revision: 0,
             command_id: 0,
             generation: 0,
@@ -243,12 +255,27 @@ impl PlayerSnapshot {
         self.clone()
     }
 
+    pub(crate) fn remember_origin(&mut self, frame: u64, rate: u32) {
+        if let Some(track) = self.track {
+            self.checkpoint_origin = Some((self.generation, track, frame, rate));
+        }
+    }
+
     pub fn checkpoint(&self) -> PlayerCheckpoint {
+        let mut clock = self.clock;
+        if clock.source_frame.is_none()
+            && let Some((generation, track, frame, rate)) = self.checkpoint_origin
+            && generation == self.generation
+            && Some(track) == self.track
+        {
+            clock.source_frame = Some(frame);
+            clock.source_sample_rate = Some(rate);
+        }
         PlayerCheckpoint {
             generation: self.generation,
             track: self.track,
             position_ms: self.position_ms,
-            clock: self.clock,
+            clock,
             device: self.device.clone(),
             bit_perfect_requested: self.bit_perfect_requested,
         }

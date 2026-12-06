@@ -14,9 +14,8 @@ pub fn list_bookmarks(app: Managed<'_>) -> Result<Vec<BookmarkDto>> {
 }
 
 #[tauri::command]
-pub fn subscribe_bookmarks(app: Managed<'_>, channel: Channel<BookmarksSnapshot>) -> Result<()> {
-    app.state().subscribe_bookmarks(channel);
-    Ok(())
+pub fn subscribe_bookmarks(app: Managed<'_>, channel: Channel<BookmarksSnapshot>) -> Result<u32> {
+    app.state().subscribe_bookmarks(channel)
 }
 
 #[derive(Deserialize)]
@@ -87,4 +86,9 @@ async fn delete_bookmarks(app: Arc<App>, ids: Option<Vec<u64>>) -> Result<()> {
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+pub fn unsubscribe_bookmarks(app: Managed<'_>, id: u32) {
+    app.state().unsubscribe_bookmarks(id);
 }

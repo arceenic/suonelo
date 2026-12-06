@@ -1,6 +1,7 @@
 mod account;
 mod bookmarks;
 mod explore;
+mod handler;
 mod lyrics;
 mod player;
 mod queue;
@@ -8,12 +9,10 @@ mod search;
 mod settings;
 mod system;
 
-#[cfg(test)]
-mod tests;
-
 pub use account::*;
 pub use bookmarks::*;
 pub use explore::*;
+pub(crate) use handler::application_handler;
 pub use lyrics::*;
 pub use player::*;
 pub use queue::*;
@@ -37,3 +36,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .await
         .map_err(AppError::task)?
 }
+
+#[cfg(test)]
+mod tests;

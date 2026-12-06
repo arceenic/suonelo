@@ -4,12 +4,12 @@ use crate::{
     recovery::RecoveryDto,
     storage::{DownloadMode, MaxConnections, Settings},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
 use super::{Job, Phase};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Queued,
@@ -22,7 +22,7 @@ pub enum Status {
     Cancelled,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileKind {
     Audio,
@@ -32,7 +32,7 @@ pub enum FileKind {
     Playlist,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FilePhase {
     Queued,
@@ -46,7 +46,7 @@ pub enum FilePhase {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobMode {
     Audio,
@@ -70,7 +70,7 @@ impl JobMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackLyricsState {
     Pending,
@@ -79,7 +79,7 @@ pub enum TrackLyricsState {
     Unavailable,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackLyricsDto {
     pub state: TrackLyricsState,
@@ -117,7 +117,7 @@ pub struct TrackLyricsSource {
     pub sidecar_path: Option<PathBuf>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDto {
     pub id: u64,
@@ -146,7 +146,7 @@ pub struct FileDto {
     pub lyrics: Option<TrackLyricsDto>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobDto {
     pub id: u64,
@@ -218,13 +218,13 @@ pub enum QueueEvent {
     },
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ClearReport {
     pub removed: usize,
     pub protected: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloseSummary {
     pub pending: bool,
@@ -232,7 +232,6 @@ pub struct CloseSummary {
     pub queued_jobs: usize,
     pub active_transfers: usize,
 }
-
 
 pub(super) fn aggregate(finished: usize, total: usize) -> Status {
     if finished == 0 {

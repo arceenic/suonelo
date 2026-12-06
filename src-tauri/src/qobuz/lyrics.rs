@@ -4,7 +4,7 @@ use super::{
 };
 use regex::{Captures, Regex};
 use reqwest::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{sync::LazyLock, time::Duration};
 
@@ -19,7 +19,7 @@ static LRC_TIMESTAMP_RE: LazyLock<Regex> =
 static LRC_META_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([A-Za-z]+):([^\]]*)\]$").expect("valid lrc metadata regex"));
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LyricsSource {
     Qobuz,
@@ -388,11 +388,26 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                LyricsLine { start_ms: Some(12_590), text: "First".into() },
-                LyricsLine { start_ms: Some(30_250), text: "Chorus".into() },
-                LyricsLine { start_ms: Some(62_595), text: "Second".into() },
-                LyricsLine { start_ms: Some(90_250), text: "Chorus".into() },
-                LyricsLine { start_ms: Some(120_250), text: "Third".into() },
+                LyricsLine {
+                    start_ms: Some(12_590),
+                    text: "First".into()
+                },
+                LyricsLine {
+                    start_ms: Some(30_250),
+                    text: "Chorus".into()
+                },
+                LyricsLine {
+                    start_ms: Some(62_595),
+                    text: "Second".into()
+                },
+                LyricsLine {
+                    start_ms: Some(90_250),
+                    text: "Chorus".into()
+                },
+                LyricsLine {
+                    start_ms: Some(120_250),
+                    text: "Third".into()
+                },
             ]
         );
     }
@@ -401,16 +416,31 @@ mod tests {
     fn parse_lrc_clamps_negative_offset_and_falls_back_to_untimed() {
         let (timed, lines) = parse_lrc("[offset:-5000]\n[00:02.00]Intro\n[00:10.00]");
         assert!(timed);
-        assert_eq!(lines, vec![LyricsLine { start_ms: Some(0), text: "Intro".into() }]);
+        assert_eq!(
+            lines,
+            vec![LyricsLine {
+                start_ms: Some(0),
+                text: "Intro".into()
+            }]
+        );
 
         let (timed, lines) = parse_lrc("[ar:Artist]\r\n\r\n[Chorus]\r\nLine one\r\nLine two\r\n");
         assert!(!timed);
         assert_eq!(
             lines,
             vec![
-                LyricsLine { start_ms: None, text: "[Chorus]".into() },
-                LyricsLine { start_ms: None, text: "Line one".into() },
-                LyricsLine { start_ms: None, text: "Line two".into() },
+                LyricsLine {
+                    start_ms: None,
+                    text: "[Chorus]".into()
+                },
+                LyricsLine {
+                    start_ms: None,
+                    text: "Line one".into()
+                },
+                LyricsLine {
+                    start_ms: None,
+                    text: "Line two".into()
+                },
             ]
         );
 

@@ -1,8 +1,12 @@
+mod validation;
+use validation::validate_candidate;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(all(test, windows))]
 mod tests;
 
+#[cfg(target_os = "macos")]
+use crate::vault::PreparedToken;
 use crate::{
     app::{App, AppState},
     error::{AppError, Result},
@@ -12,8 +16,6 @@ use crate::{
     },
     vault::{AccountDto, CredentialInput},
 };
-#[cfg(target_os = "macos")]
-use crate::vault::PreparedToken;
 #[cfg(target_os = "linux")]
 use linux::{LinuxAccountChange, linux_account_change, linux_vault_busy};
 use serde::Serialize;
@@ -184,9 +186,11 @@ pub(crate) fn focus_sign_in_window(handle: &AppHandle, app: &App) -> Result<()> 
 fn active_sign_in_window_label(app: &App) -> Result<String> {
     let state = app.state();
     state.ensure_open()?;
-    state.account_attempt.as_ref().and_then(|a| a.sign_in_window.clone()).ok_or_else(|| {
-        AppError::invalid("account", "No Qobuz sign-in window is currently open.")
-    })
+    state
+        .account_attempt
+        .as_ref()
+        .and_then(|a| a.sign_in_window.clone())
+        .ok_or_else(|| AppError::invalid("account", "No Qobuz sign-in window is currently open."))
 }
 
 pub(crate) fn begin_attempt(
@@ -202,10 +206,16 @@ pub(crate) fn begin_attempt(
         return Err(linux_vault_busy());
     }
     if state.validating || state.account_attempt.is_some() {
-        return Err(AppError::invalid("account", "A Qobuz validation is already in progress."));
+        return Err(AppError::invalid(
+            "account",
+            "A Qobuz validation is already in progress.",
+        ));
     }
     if attempt.is_empty() || attempt.len() > 64 {
-        return Err(AppError::invalid("account", "The Qobuz sign-in attempt is invalid."));
+        return Err(AppError::invalid(
+            "account",
+            "The Qobuz sign-in attempt is invalid.",
+        ));
     }
     let cancel = state.account_cancel.child_token();
     state.account_attempt = Some(AccountAttempt {
@@ -328,7 +338,10 @@ pub(crate) fn cancel_attempt(state: &mut AppState, id: &str) {
     {
         write.cancel.cancel();
     }
-    if state.account_attempt.as_ref().is_some_and(|current| current.id == id)
+    if state
+        .account_attempt
+        .as_ref()
+        .is_some_and(|current| current.id == id)
         && let Some(current) = state.account_attempt.take()
     {
         current.cancel.cancel();
@@ -336,7 +349,11 @@ pub(crate) fn cancel_attempt(state: &mut AppState, id: &str) {
 }
 
 pub(crate) fn take_attempt(state: &mut AppState, id: &str) -> Result<AccountAttempt> {
-    if state.account_attempt.as_ref().is_none_or(|current| current.id != id) {
+    if state
+        .account_attempt
+        .as_ref()
+        .is_none_or(|current| current.id != id)
+    {
         return Err(account_changed());
     }
     let attempt = state.account_attempt.take().ok_or_else(account_changed)?;
@@ -365,62 +382,6 @@ fn saved_token(state: &AppState) -> Result<PreparedToken> {
         ..PreparedToken::default()
     };
     Ok(input)
-}
-
-async fn validate_candidate(
-    app: &App,
-    input: &PreparedToken,
-    cancel: &CancellationToken,
-    phase: Option<&Channel<AuthPhase>>,
-) -> Result<ValidatedAccount> {
-    #[cfg(not(target_os = "macos"))]
-    let (credentials, retry_reused_pair) = input;
-    #[cfg(target_os = "macos")]
-    let credentials = &input.credentials;
-    app.qobuz.retry_account_connection(credentials);
-    let emit = |next: AuthPhase| {
-        if let Some(channel) = phase {
-            let _ = channel.send(next);
-        }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let validation = app
-        .qobuz
-        .validate_account_with_phase(credentials, *retry_reused_pair, emit);
-    #[cfg(target_os = "macos")]
-    let validation = app.qobuz.validate_account_with_phase(
-        credentials,
-        input.retry_reused_pair,
-        input.remembered_fallback.as_ref(),
-        emit,
-    );
-    tokio::pin!(validation);
-    let mut recovery = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(account_changed()),
-            result = &mut validation => return result
-                .map(|(credentials, id, summary)| ValidatedAccount {
-                    credentials,
-                    id,
-                    summary,
-                    #[cfg(target_os = "macos")]
-                    remember_pair: input.remember_pair,
-                })
-                .map_err(|error| AppError::qobuz(error, "account")),
-            _ = recovery.tick() => {
-                if app.qobuz.recovery_status(Some(credentials)).retry_connection {
-                    return Err(AppError::new(
-                        "connection_retry_required",
-                        "account",
-                        "Qobuz is still unavailable. Choose Retry validation to check the connection again.",
-                        true,
-                    ));
-                }
-            }
-        }
-    }
 }
 
 pub async fn validate_saved_account(app: Arc<App>) -> Result<AccountDto> {
@@ -457,7 +418,9 @@ pub async fn validate_saved_account(app: Arc<App>) -> Result<AccountDto> {
         })
         .await;
         match status {
-            Ok(result) => Ok(result.account.unwrap_or_else(|| app.state().account_status())),
+            Ok(result) => Ok(result
+                .account
+                .unwrap_or_else(|| app.state().account_status())),
             Err(error) => {
                 let mut state = app.state();
                 if state.account_epoch == epoch && !state.closing {
@@ -494,10 +457,7 @@ pub async fn validate_saved_account(app: Arc<App>) -> Result<AccountDto> {
     .await
 }
 
-fn check_saved_identity(
-    state: &AppState,
-    candidate: ValidatedAccount,
-) -> Result<ValidatedAccount> {
+fn check_saved_identity(state: &AppState, candidate: ValidatedAccount) -> Result<ValidatedAccount> {
     if state
         .vault
         .account_id()
@@ -526,7 +486,14 @@ fn commit_candidate(
         #[cfg(target_os = "macos")]
         candidate.remember_pair,
     )?;
-    Ok(activate_candidate(app, state, candidate.credentials, candidate.summary, fingerprint, confirmed))
+    Ok(activate_candidate(
+        app,
+        state,
+        candidate.credentials,
+        candidate.summary,
+        fingerprint,
+        confirmed,
+    ))
 }
 
 pub(crate) fn activate_candidate(
@@ -537,7 +504,10 @@ pub(crate) fn activate_candidate(
     fingerprint: String,
     confirmed: Option<AccountConfirmation>,
 ) -> AccountDto {
-    let replaces_live = state.account.as_ref().is_some_and(|account| account != &credentials);
+    let replaces_live = state
+        .account
+        .as_ref()
+        .is_some_and(|account| account != &credentials);
     if confirmed == Some(AccountConfirmation::Switch) {
         state.queue.shutdown();
         state.queue.reset_idle_pause(app.qobuz.recovery());
@@ -547,7 +517,10 @@ pub(crate) fn activate_candidate(
     }
     state.account = Some(credentials);
     state.account_summary = Some(summary);
-    state.fingerprint = Some(fingerprint);
+    state.fingerprint = Some(fingerprint.clone());
+    state.queue_journal_scopes.insert(fingerprint.clone());
+    app.lifecycle
+        .approve_queue(app.lifecycle.snapshot().cycle, state.account_epoch);
     state.account_error = None;
     if replaces_live || confirmed == Some(AccountConfirmation::Switch) || !state.queue.active() {
         account_waiting(state, replaces_live);
@@ -569,16 +542,25 @@ pub(crate) fn activate_candidate(
             .filter(|bookmark| {
                 bookmark.fingerprint.is_none()
                     && bookmark.dto.album_name.is_none()
-                    && bookmark
-                        .dto
-                        .reason
-                        .as_deref()
-                        .is_some_and(|reason| WAITING_PREFIXES.iter().any(|p| reason.starts_with(p)))
+                    && bookmark.dto.reason.as_deref().is_some_and(|reason| {
+                        WAITING_PREFIXES.iter().any(|p| reason.starts_with(p))
+                    })
             })
             .map(|bookmark| bookmark.dto.id),
     );
     for id in pending {
         app.resolve_bookmark(state, id);
+    }
+    if state.queue.jobs.is_empty() {
+        state.queue_restore_pending = true;
+        let restore_app = app.clone();
+        let restore_epoch = state.account_epoch;
+        let restore_revision = state.queue.revision();
+        app.tasks.spawn(async move {
+            restore_app
+                .restore_queue(restore_epoch, fingerprint, restore_revision)
+                .await;
+        });
     }
     let status = state.account_status();
     app.emit_account(status.clone());
@@ -593,5 +575,10 @@ pub(crate) fn account_waiting(state: &mut AppState, cancel_active: bool) {
 }
 
 pub(crate) fn account_changed() -> AppError {
-    AppError::new("account_changed", "account", "The account changed during validation. Validate the current credentials.", true)
+    AppError::new(
+        "account_changed",
+        "account",
+        "The account changed during validation. Validate the current credentials.",
+        true,
+    )
 }

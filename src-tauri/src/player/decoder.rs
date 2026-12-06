@@ -40,6 +40,7 @@ impl PlayerDecoder {
     pub fn channels(&self) -> u16 { match self { Self::Flac(f) => f.meta.info.spec.channels, Self::Mp3(m) => m.channels } }
     pub fn bits_per_sample(&self) -> u8 { match self { Self::Flac(f) => f.meta.info.bits_per_sample, Self::Mp3(_) => 16 } }
     pub fn total_samples(&self) -> u64 { match self { Self::Flac(f) => f.meta.info.total_samples.unwrap_or(0), Self::Mp3(m) => m.total_samples } }
+    pub fn exact_total_samples(&self) -> Option<u64> { let total = match self { Self::Flac(f) => f.meta.info.total_samples, Self::Mp3(m) => m.exact_total_samples }; total.filter(|&frames| frames != 0) }
     pub fn current_sample(&self) -> u64 { match self { Self::Flac(f) => f.current_sample, Self::Mp3(m) => m.current_sample } }
     pub fn seek_to_sample(&mut self, sample_index: u64) -> Result<(), String> { match self { Self::Flac(f) => f.seek_to_sample(sample_index), Self::Mp3(m) => m.seek_to_sample(sample_index) } }
     pub fn next_chunk(&mut self, max_frames: usize) -> Result<Option<AudioFrames<'_>>, String> { match self { Self::Flac(f) => f.next_chunk(max_frames), Self::Mp3(m) => m.next_chunk(max_frames) } }
@@ -77,7 +78,7 @@ fn looks_like_flac(path: &Path) -> Result<bool, String> {
 }
 
 fn f32_to_i32_exact(sample: f32, bits: u8) -> i32 {
-    let shift = bits.saturating_sub(1).min(30);
+    let shift = bits.saturating_sub(1).min(31);
     let scale = (1_u64 << shift) as f32;
     let max = (1_i64 << shift) - 1;
     let min = -(1_i64 << shift);
@@ -185,6 +186,7 @@ pub struct Mp3Track {
     sample_rate: u32,
     channels: u16,
     total_samples: u64,
+    exact_total_samples: Option<u64>,
     current_sample: u64,
     staged: Vec<f32>,
     staged_off: usize,
@@ -210,7 +212,7 @@ impl Mp3Track {
         });
         let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default())
             .map_err(|e| format!("MP3 decoder init failed: {e}"))?;
-        Ok(Self { format, decoder, track_id, sample_rate, channels, total_samples, current_sample: 0, staged: Vec::new(), staged_off: 0, sample_buf: None })
+        Ok(Self { format, decoder, track_id, sample_rate, channels, total_samples, exact_total_samples: params.n_frames, current_sample: 0, staged: Vec::new(), staged_off: 0, sample_buf: None })
     }
 
     fn decode_next_packet(&mut self) -> Result<Option<(u64, usize)>, String> {
@@ -278,3 +280,7 @@ impl Mp3Track {
 #[cfg(test)]
 #[path = "decoder_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "decoder_precision_tests.rs"]
+mod precision_tests;

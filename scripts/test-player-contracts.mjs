@@ -21,8 +21,8 @@ ${expose}`, {
   return exports;
 }
 function hook(desktop = {}) {
-  return load("lib/use-audio-player.ts", { "./desktop": { desktop, errorMessage: String } },
-    "exports.testApi = { applySnapshot, handleEvent, getSnapshot, getPositionMs, initialSnapshot };");
+  return load("lib/use-audio-player.ts", { "./desktop": { desktop, errorMessage: String, errorCode: error => error?.code ?? "unknown" } },
+    "exports.testApi = { applySnapshot, handleEvent, getSnapshot, getPositionMs, initialSnapshot, setNotify: notify => { activeNotify = notify; } };");
 }
 const track = id => ({ jobId: 1, fileId: id });
 function snapshot(api, overrides = {}) {
@@ -30,9 +30,9 @@ function snapshot(api, overrides = {}) {
     track: track(1), positionMs: 100, durationMs: 5000, ...overrides };
 }
 function deferred() {
-  let resolve;
-  const promise = new Promise(done => { resolve = done; });
-  return { promise, resolve };
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 test("late ticks, track acknowledgements and snapshot publications cannot replace current playback", () => {
@@ -143,6 +143,7 @@ test("unverified exclusive keeps unity gain while source and unknown output are 
   const sourceTrack = { bitDepth: 16, sampleRate: 44100, isPreview: false };
   const path = { mode: "exclusive_unverified", pcmBitrateKbps: 1411, bitDepth: 16, sampleRate: 44100, fallbackReason: null,
     session: { id: 1, access: "exclusive", outcome: "unverified", acceptedFormat: null,
+      formatScope: "client_stream", sharedEngineFormat: null, physicalFormat: null,
       formatEvidence: "unknown", decoderExactCapable: true, unityGain: true, processing: [] } };
   const badge = controls.formatSignalBadge(sourceTrack, path);
   assert.match(badge, /16-bit \/ 44.1 kHz/);
@@ -151,7 +152,8 @@ test("unverified exclusive keeps unity gain while source and unknown output are 
   const signal = controls.Signal({ track: sourceTrack, signalPath: path });
   const rows = signal.props.children;
   assert.equal(rows[0].props.children[1].props.children, "16-bit / 44.1 kHz");
-  assert.equal(rows.find(row => row.props.children[0].props.children === "Output").props.children[1].props.children, "Unknown");
+  assert.equal(rows.find(row => row.props.children[0].props.children === "Stream").props.children[1].props.children, "Unknown");
+  assert.equal(rows.find(row => row.props.children[0].props.children === "Device").props.children[1].props.children, "Unknown");
   const tools = controls.PlayerTools({ host: null, devices: [], device: null, bitPerfectRequested: true,
     signalPath: path, volume: 0.35, setVolume: () => {}, toggleMute: () => {}, setOutput: () => {} });
   assert.equal(tools.props.children[1].props.locked, true);
@@ -159,4 +161,65 @@ test("unverified exclusive keeps unity gain while source and unknown output are 
   assert.doesNotMatch(controls.formatSignalBadge(sourceTrack, missingFormat), /Bit-perfect/);
   const unproven = { ...path, session: { ...path.session, outcome: "exact", formatEvidence: "observed", decoderExactCapable: false } };
   assert.doesNotMatch(controls.formatSignalBadge(sourceTrack, unproven), /Bit-perfect/);
+  const client = { sampleRate: 44100, validBits: 32, containerBits: 32, channels: 2,
+    representation: "float", alignment: "packed", channelLayout: ["front_left", "front_right"], layoutEvidence: "observed" };
+  const shared = { ...path, session: { ...path.session, access: "shared", outcome: "shared",
+    acceptedFormat: client, sharedEngineFormat: { ...client, sampleRate: 48000 }, physicalFormat: null } };
+  const sharedRows = controls.Signal({ track: sourceTrack, signalPath: shared }).props.children;
+  const values = Object.fromEntries(sharedRows.map(row => row.props.children.map(cell => cell.props.children)));
+  assert.equal(values.Stream, "32-bit / 44.1 kHz");
+  assert.equal(values["Shared engine"], "32-bit / 48 kHz");
+  assert.equal(values.Device, "Unknown", "client/source rate must not stand in for hardware readback");
+});
+
+test("superseded transport replies stay silent and cannot retire a newer seek preview", async () => {
+  const older = deferred(), latest = deferred(), notices = [];
+  let calls = 0;
+  const module = hook({ playerSeek: () => ++calls === 1 ? older.promise : latest.promise,
+    playerTogglePause: async () => { throw { code: "player_superseded" }; } });
+  const api = module.testApi;
+  api.applySnapshot(snapshot(api));
+  api.setNotify((...notice) => notices.push(notice));
+  const controls = module.useAudioPlayer();
+  const oldResult = controls.seek(200), currentResult = controls.seek(400);
+  older.reject({ code: "player_superseded" });
+  assert.equal(await oldResult, null);
+  assert.equal(api.getPositionMs(), 400);
+  assert.equal(notices.length, 0);
+  latest.resolve(snapshot(api, { revision: 12, generation: 3, commandId: 5, positionMs: 400 }));
+  await currentResult;
+  await controls.togglePause();
+  assert.equal(notices.length, 0);
+});
+
+test("paused pinned-output issues retain context and report once until the issue clears", () => {
+  const module = hook(), api = module.testApi, notices = [];
+  api.setNotify((...notice) => notices.push(notice));
+  const reason = "Output unavailable. Choose an available output, then press Play. Selected endpoint is absent.";
+  const failed = snapshot(api, { state: "paused", device: "missing", positionMs: 2200, error: reason,
+    signalPath: { ...api.initialSnapshot.signalPath, fallbackReason: reason } });
+  api.applySnapshot(failed);
+  assert.equal(api.getSnapshot().track.fileId, 1);
+  assert.equal(api.getPositionMs(), 2200);
+  assert.equal(notices.length, 1);
+  api.applySnapshot({ ...failed, revision: 11, volume: 0.4 });
+  assert.equal(notices.length, 1, "a persistent volume snapshot cannot repeat the same issue");
+  const controls = load("components/player-controls.tsx", {});
+  const tools = controls.PlayerTools({ host: {}, devices: [], device: "missing", bitPerfectRequested: true,
+    signalPath: failed.signalPath, volume: 0.4, setVolume: () => {}, toggleMute: () => {}, setOutput: () => {} });
+  function findStatus(node) {
+    if (!node || typeof node !== "object") return null;
+    if (node.props?.role === "status") return node;
+    for (const child of [node.props?.children].flat()) { const found = findStatus(child); if (found) return found; }
+    return null;
+  }
+  const status = findStatus(tools);
+  assert.ok(status);
+  assert.equal(status.props.children[0].props.children, "Output inactive");
+  assert.equal(status.props.children[1].props.children, reason);
+  assert.doesNotMatch(controls.formatSignalBadge({ bitDepth: 24, sampleRate: 48000, isPreview: false }, failed.signalPath), /Bit-perfect/);
+  api.applySnapshot({ ...failed, revision: 12, error: null, signalPath: api.initialSnapshot.signalPath });
+  assert.equal(notices.length, 1, "ordinary paused or restored-paused state stays quiet");
+  api.applySnapshot({ ...failed, revision: 13 });
+  assert.equal(notices.length, 2, "a new occurrence after recovery is reported");
 });

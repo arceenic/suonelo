@@ -1,6 +1,24 @@
 use super::{AudioFrames, GainPolicy, PcmGain, PcmTarget, int_sample_to_f32, load_volume};
+use crate::player::dto::{PcmAlignment, PcmFormatDto, PcmRepresentation};
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
+
+pub(super) fn target_for_format(format: &PcmFormatDto) -> Option<PcmTarget> {
+    if format.representation == PcmRepresentation::Float {
+        return (format.valid_bits == 32 && format.container_bits == 32)
+            .then_some(PcmTarget::F32Le);
+    }
+    match (format.valid_bits, format.container_bits, format.alignment) {
+        (16, 16, _) => Some(PcmTarget::S16Le),
+        (24, 24, _) => Some(PcmTarget::S24PackedLe),
+        (16, 32, PcmAlignment::Msb) => Some(PcmTarget::S16In32MsbLe),
+        (16, 32, PcmAlignment::Lsb) => Some(PcmTarget::S16In32LsbLe),
+        (24, 32, PcmAlignment::Msb) => Some(PcmTarget::S24In32MsbLe),
+        (24, 32, PcmAlignment::Lsb) => Some(PcmTarget::S24In32LsbLe),
+        (32, 32, _) => Some(PcmTarget::S32Le),
+        _ => None,
+    }
+}
 
 fn encode_chunks<const N: usize, S: Copy>(
     dst: &mut [u8],
@@ -26,6 +44,13 @@ fn quantize(sample: f32, bits: u8) -> i32 {
     (f64::from(sample.clamp(-1.0, 1.0)) * scale)
         .round()
         .clamp(-scale, scale - 1.0) as i32
+}
+
+pub(super) fn encode_integer(slot: &mut [u8], value: i32, target: PcmTarget) {
+    let aligned = value
+        .wrapping_shl(u32::from(target.alignment_shift()))
+        .to_le_bytes();
+    slot.copy_from_slice(&aligned[..target.bytes_per_sample()]);
 }
 
 pub fn write_pcm_bytes(
@@ -61,7 +86,7 @@ pub fn write_pcm_bytes(
         }
         return;
     }
-    let valid_bits = if target == PcmTarget::S16Le { 16 } else { 24 };
+    let valid_bits = target.valid_bits();
     let integer = |index: usize| match frames {
         AudioFrames::I32 {
             samples,
@@ -83,13 +108,7 @@ pub fn write_pcm_bytes(
         .zip(start..end)
     {
         let value = integer(index);
-        match target {
-            PcmTarget::S16Le => slot.copy_from_slice(&(value as i16).to_le_bytes()),
-            PcmTarget::S24PackedLe => slot.copy_from_slice(&value.to_le_bytes()[..3]),
-            PcmTarget::S24In32MsbLe => slot.copy_from_slice(&(value << 8).to_le_bytes()),
-            PcmTarget::S24In32LsbLe => slot.copy_from_slice(&value.to_le_bytes()),
-            PcmTarget::F32Le => unreachable!(),
-        }
+        encode_integer(slot, value, target);
     }
 }
 
@@ -106,8 +125,12 @@ mod tests {
                 bytes[2],
                 if bytes[2] & 0x80 != 0 { 0xff } else { 0 },
             ]),
-            PcmTarget::S24In32LsbLe => i32::from_le_bytes(bytes.try_into().unwrap()),
+            PcmTarget::S24In32LsbLe | PcmTarget::S32Le => {
+                i32::from_le_bytes(bytes.try_into().unwrap())
+            }
             PcmTarget::S24In32MsbLe => i32::from_le_bytes(bytes.try_into().unwrap()) >> 8,
+            PcmTarget::S16In32MsbLe => i32::from_le_bytes(bytes.try_into().unwrap()) >> 16,
+            PcmTarget::S16In32LsbLe => i32::from_le_bytes(bytes.try_into().unwrap()),
             PcmTarget::F32Le => panic!("integer target required"),
         }
     }
@@ -120,6 +143,9 @@ mod tests {
             PcmTarget::S24PackedLe,
             PcmTarget::S24In32LsbLe,
             PcmTarget::S24In32MsbLe,
+            PcmTarget::S16In32MsbLe,
+            PcmTarget::S16In32LsbLe,
+            PcmTarget::S32Le,
         ];
         for bits in [16, 24] {
             let max = (1_i32 << (bits - 1)) - 1;
@@ -129,7 +155,7 @@ mod tests {
                 samples.extend([1 << bit, -(1 << bit)]);
             }
             for target in targets {
-                let valid = if target == PcmTarget::S16Le { 16 } else { 24 };
+                let valid = target.valid_bits();
                 let mut out = vec![0; samples.len() * target.bytes_per_sample()];
                 write_pcm_bytes(
                     &mut out,
@@ -148,7 +174,7 @@ mod tests {
                     .zip(out.chunks_exact(target.bytes_per_sample()))
                 {
                     let expected = if valid >= bits {
-                        source * (1 << (valid - bits))
+                        (i64::from(source) * (1_i64 << (valid - bits))) as i32
                     } else {
                         source >> (bits - valid)
                     };

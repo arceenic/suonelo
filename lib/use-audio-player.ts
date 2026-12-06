@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { Notify } from "@/components/toast";
-import { desktop, errorMessage, type AudioDeviceDto, type PlayerEvent, type PlayerSnapshot, type PlayerTrackIdentity } from "./desktop";
+import { desktop, errorCode, errorMessage, type AudioDeviceDto, type PlayerEvent, type PlayerSnapshot, type PlayerTrackIdentity } from "./desktop";
+import { observeActivity } from "./application-activity";
 
 const unknownClock = { quality: "unknown" as const, sourceFrame: null, sourceSampleRate: null,
   submittedFrames: null, renderedFrames: null, downstreamQueueFrames: null, converterDelayFrames: null };
@@ -15,6 +16,7 @@ let currentPositionMs = 0, currentOpen = false, lastNonZeroVolume = 0.7, latestS
 let latestActionSeq = 0, actionPending = false;
 let volumeInFlight = false, pendingVolume: { value: number; persist: boolean } | null = null;
 let currentLaunchFocus: HTMLElement | null = null, activeNotify: Notify | undefined, lastReportedError: string | null = null;
+let playerUiActive = false;
 const snapshotListeners = new Set<() => void>(), positionListeners = new Set<() => void>();
 const noopSubscribe = () => () => {}, zeroPosition = () => 0, alwaysFalse = () => false;
 const emit = (set: Set<() => void>) => { for (const fn of set) fn(); };
@@ -41,9 +43,9 @@ function applySnapshot(next: PlayerSnapshot | null | undefined, syncPosition = t
     currentPositionMs = next.positionMs;
     emit(positionListeners);
   }
-  if (next.state === "error" && next.error && next.error !== lastReportedError) {
+  if ((next.state === "error" || next.state === "paused") && next.error && next.error !== lastReportedError) {
     lastReportedError = next.error; activeNotify?.(next.error, "error");
-  } else if (next.state !== "error") lastReportedError = null;
+  } else if (!next.error) lastReportedError = null;
   emit(snapshotListeners);
 }
 
@@ -117,10 +119,31 @@ export function useAudioPlayer(notify?: Notify) {
   }, []);
 
   useEffect(() => {
-    void refreshDevices();
-    if (subscribed) return;
-    subscribed = true;
-    void desktop.subscribePlayer(handleEvent).then(s => applySnapshot(s, true)).catch(() => { subscribed = false; });
+    let alive = true, revision = 0;
+    const stop = observeActivity(activity => {
+      const ticket = ++revision;
+      playerUiActive = activity.active;
+      if (!activity.active) {
+        latestActionSeq += 1; latestSeekSeq += 1;
+        seekPending = false; actionPending = false;
+        return;
+      }
+      const accept = () => alive && playerUiActive && revision === ticket;
+      void desktop.playerListDevices().then(list => { if (accept() && Array.isArray(list)) setDevices(list); }).catch(() => {});
+      if (!subscribed) {
+        subscribed = true;
+        // This generic subscription remains renderer-owned across visibility changes.
+        void desktop.subscribePlayer(event => { if (playerUiActive) handleEvent(event); })
+          .then(value => { if (accept()) applySnapshot(value, true); }).catch(() => { subscribed = false; });
+      } else {
+        void desktop.playerSnapshot().then(value => { if (accept()) applySnapshot(value, true); }).catch(() => {});
+      }
+    });
+    return () => {
+      alive = false; revision += 1; playerUiActive = false;
+      latestActionSeq += 1; latestSeekSeq += 1; seekPending = false; actionPending = false;
+      stop();
+    };
   }, [refreshDevices]);
 
   const runAction = useCallback(async (action: () => Promise<PlayerSnapshot>) => {
@@ -128,7 +151,10 @@ export function useAudioPlayer(notify?: Notify) {
     latestSeekSeq += 1; seekPending = false;
     actionPending = true;
     try { const next = await action(); if (seq !== latestActionSeq) return null; applySnapshot(next, true); return next; }
-    catch (error) { activeNotify?.(errorMessage(error), "error"); return null; }
+    catch (error) {
+      if (seq === latestActionSeq && errorCode(error) !== "player_superseded") activeNotify?.(errorMessage(error), "error");
+      return null;
+    }
     finally { if (seq === latestActionSeq) actionPending = false; }
   }, []);
 
@@ -161,7 +187,7 @@ export function useAudioPlayer(notify?: Notify) {
       return snap;
     } catch (error) {
       if (seq === latestSeekSeq) seekPending = false;
-      activeNotify?.(errorMessage(error), "error");
+      if (seq === latestSeekSeq && errorCode(error) !== "player_superseded") activeNotify?.(errorMessage(error), "error");
       return null;
     }
   }, []);
