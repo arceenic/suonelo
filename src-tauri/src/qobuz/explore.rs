@@ -193,8 +193,9 @@ fn parse_album_item_inner(value: &Value, allow_undisplayable: bool) -> Option<Ex
     let award = value["awards"].as_array().and_then(|awards| {
         awards.iter().find_map(|e| clean_text(&e["name"]).or_else(|| clean_text(&e["award"]["name"])).or_else(|| clean_text(e)))
     });
-    let artwork = thumbnail_source(value).and_then(|s| validate_qobuz_artwork_url(&s));
-    let detail_artwork = album_hires_artwork(value).or_else(|| artwork.clone());
+    let artwork = album_hires_artwork(value)
+        .or_else(|| thumbnail_source(value).and_then(|s| validate_qobuz_artwork_url(&s)));
+    let detail_artwork = artwork.clone();
     Some(ExploreItem {
         id: identity(&value["id"])?, kind: ExploreItemKind::Album, title: clean_text(&value["title"])?,
         byline: clean_text(&value["artist"]["name"]), date: clean_text(&value["release_date_original"]),
@@ -215,7 +216,9 @@ fn parse_album_item(value: &Value) -> Option<ExploreItem> {
 
 fn parse_playlist_item(value: &Value) -> Option<ExploreItem> {
     let first_genre = value["genres"].as_array().and_then(|g| g.first());
-    let artwork = playlist_hires_artwork(value);
+    let artwork = playlist_artwork_fields(value,
+        &["image_rectangle_mini", "image_rectangle", "images300", "images", "images150"]);
+    let detail_artwork = playlist_hires_artwork(value).or_else(|| artwork.clone());
     Some(ExploreItem {
         id: identity(&value["id"])?, kind: ExploreItemKind::Playlist,
         title: clean_text(&value["name"]).or_else(|| clean_text(&value["title"]))?,
@@ -225,7 +228,7 @@ fn parse_playlist_item(value: &Value) -> Option<ExploreItem> {
         track_count: u32_value(&value["tracks_count"]), duration: u32_value(&value["duration"]),
         bit_depth: None, sample_rate: None, hires: None, explicit: None, streamable: None,
         description: nonempty(&value["description"]).and_then(strip_html),
-        detail_artwork: artwork.clone(),
+        detail_artwork,
         artwork,
     })
 }
@@ -425,7 +428,7 @@ mod tests {
         assert_eq!(pl_page.items[0].kind, ExploreItemKind::Playlist);
         assert_eq!(pl_page.items[0].genre.as_deref(), Some("Jazz"));
         assert_eq!(pl_page.items[0].description.as_deref(), Some("Smooth evening picks & ballads."));
-        assert_eq!(pl_page.items[0].artwork.as_deref(), Some("https://static.qobuz.com/img/rect-hires.jpg"));
+        assert_eq!(pl_page.items[0].artwork.as_deref(), Some("https://static.qobuz.com/img/rect-mini.jpg"));
         assert_eq!(pl_page.items[0].detail_artwork.as_deref(), Some("https://static.qobuz.com/img/rect-hires.jpg"));
         assert!(pl_page.items[1].artwork.is_none());
         assert!(validate_qobuz_artwork_url("https://user:pass@static.qobuz.com/a.jpg").is_none());

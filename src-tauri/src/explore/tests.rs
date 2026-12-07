@@ -2,7 +2,7 @@ use super::*;
 use crate::{app::Destination, qobuz::search::{Kind, row}};
 use serde_json::json;
 
-fn sample_album(id: &str, title: &str) -> ExploreItem {
+pub(super) fn sample_album(id: &str, title: &str) -> ExploreItem {
     ExploreItem {
         id: id.into(),
         kind: ExploreItemKind::Album,
@@ -219,11 +219,14 @@ async fn sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categorie
     };
     cache::save_feed(&app.storage, "acct-fp-1", &populated);
     cache::save_feed(&app.storage, "acct-fp-1", &empty_awards);
+    let mut legacy_png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1,1).write_to(&mut legacy_png,image::ImageFormat::Png).unwrap();
+    let legacy_uri = format!("data:image/png;base64,{}",base64::Engine::encode(&base64::engine::general_purpose::STANDARD,legacy_png.get_ref()));
     cache::save_artwork(
         &app.storage,
         "https://static.qobuz.com/images/cover.jpg",
         false,
-        "data:image/png;base64,iVBORw0KGgo=",
+        &legacy_uri,
     );
 
     // Account isolation: another fingerprint must not see acct-fp-1 feeds.
@@ -250,12 +253,15 @@ async fn sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categorie
     assert_eq!(loaded.items.len(), 1);
     assert_eq!(loaded.items[0].id, "pl1");
 
-    // explore::artwork serves directly from SQLite artwork cache and seeds in-memory cache.
+    // The formerly truncated PNG fixture is now decodable so legacy offline migration exercises codecs.
     let art = artwork(&app, ExploreItemKind::Album, "pl1".into(), false)
         .await
         .unwrap();
-    assert_eq!(art.as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
-    assert!(app.media.cached_thumbnail("https://static.qobuz.com/images/cover.jpg", false).is_some());
+    let art = art.unwrap();
+    assert_eq!(art.variants.len(), 1);
+    assert_eq!((art.variants[0].width, art.variants[0].height), (1, 1));
+    assert!(art.variants[0].encoded_bytes > 0);
+    assert!(cache::load_artwork(&app.storage,"https://static.qobuz.com/images/cover.jpg",false).is_none());
 
     cache::clear_feeds(&app.storage);
     assert!(cache::load_feed(&app.storage, "acct-fp-1", ExploreCategory::Playlists, &[]).is_none());

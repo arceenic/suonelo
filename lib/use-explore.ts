@@ -7,6 +7,7 @@ import {
 } from "./desktop";
 import { isPreviewEligible, loadSearchGenres } from "./use-catalog-search";
 import { useRequestActivity } from "./use-request-activity";
+import { ExploreFeedCache, canonicalExploreGenres, exploreGenreKey } from "./explore-feed-cache";
 import { useExploreArtwork } from "./use-explore-artwork";
 export { exploreArtworkKey } from "./use-explore-artwork";
 
@@ -52,12 +53,18 @@ export function useExplore({
   const shelfScroll = useRef(0);
   const loadingMoreRef = useRef(false);
   const feedRef = useRef<ExploreFeed | undefined>(undefined);
+  const emptySequence = useRef(0);
   const emptyRef = useRef<ExploreCategory[]>([]);
   const categoryRef = useRef<ExploreCategory>(category);
   const genresRef = useRef<number[]>(selectedGenres);
+  const warmFeeds = useRef(new ExploreFeedCache());
+  const warmEpoch = useRef(account?.epoch ?? 0);
   const feedEpoch = useRef<number | undefined>(undefined);
   const accountReady = account === undefined || account.state === "ready";
   const accountEpoch = account?.epoch ?? 0;
+  if (warmEpoch.current !== accountEpoch || !accountReady) {
+    warmFeeds.current.clear(); warmEpoch.current = accountEpoch;
+  }
 
   feedRef.current = feed;
   emptyRef.current = emptyCategories;
@@ -70,9 +77,10 @@ export function useExplore({
     setLoading(false); setRefreshing(false); setLoadingMore(false); setDetailLoading(false);
   }, accountReady);
   const artworkState = useExploreArtwork(accountEpoch, accountReady, activity);
-  const { artwork, loadArtwork } = artworkState;
+  const { getArtwork, loadArtwork } = artworkState;
 
   const resetDetail = useCallback((item?: ExploreItem) => {
+    artworkState.releaseDetail();
     setOpeningItem(item); setDetail(undefined); setDetailError(""); setSelectedTracks([]); setWholeItem(false);
   }, []);
 
@@ -83,13 +91,18 @@ export function useExplore({
     loadingMoreRef.current = false;
     setLoadingMore(false);
     setLoadMoreError("");
-    if (isRefresh) setRefreshing(true); else setLoading(true);
+    const warm = warmFeeds.current.get(accountEpoch, cat, genreIds);
+    setFeed(warm?.feed);
+    if (isRefresh) setRefreshing(true); else setLoading(!warm);
+    const staleWarm = Boolean(warm && Date.now() - warm.at >= 600_000);
     setError("");
     try {
       const result = await desktop.exploreFeed({
-        sequence: request, category: cat, genres: genreIds, offset: 0, refresh: isRefresh,
+        sequence: request, category: cat, genres: genreIds, offset: 0, refresh: isRefresh || staleWarm,
       });
       if (!accept() || seq.current !== request) return;
+      warmFeeds.current.put(accountEpoch, result, warm && !staleWarm && !isRefresh ? warm.at : Date.now());
+      artworkState.keepWarm(cat, result.items.slice(0, cat === "playlists" ? 6 : 12));
       if (result.items.length === 0) {
         const nextEmpty = emptyRef.current.includes(cat) ? emptyRef.current : [...emptyRef.current, cat];
         emptyRef.current = nextEmpty;
@@ -115,14 +128,16 @@ export function useExplore({
     } finally {
       if (accept() && seq.current === request) { setLoading(false); setRefreshing(false); }
     }
-  }, []);
+  }, [accountEpoch]);
 
   const syncEmptyCategories = useCallback(async (genreIds: number[]) => {
     const accept = activity.capture();
     if (!accept()) return;
+    const filter = exploreGenreKey(genreIds);
+    const request = emptySequence.current;
     try {
       const known = await desktop.exploreEmptyCategories(genreIds);
-      if (!accept() || !Array.isArray(known)) return;
+      if (!accept() || filter !== exploreGenreKey(genresRef.current) || request !== emptySequence.current || !Array.isArray(known)) return;
       const merged = Array.from(new Set([...emptyRef.current, ...known]));
       if (merged.length !== emptyRef.current.length || merged.some((id, i) => emptyRef.current[i] !== id)) {
         emptyRef.current = merged;
@@ -198,6 +213,7 @@ export function useExplore({
 
   useEffect(() => {
     nextSeq(); resetDetail(); setFeed(undefined);
+    emptySequence.current += 1;
     emptyRef.current = []; setEmptyCategories([]);
     if (!accountReady) {
       nextSeq(); setFeed(undefined); setError(""); setLoadMoreError(""); setLoadingMore(false); setGenresOpen(false);
@@ -213,7 +229,7 @@ export function useExplore({
     void loadSearchGenres().then(value => { if (accept()) setGenres(value); }).catch(() => undefined);
     void syncEmptyCategories(genresRef.current);
     if (!accountChanged && openingItem) { if (!detail) void loadDetail(openingItem); }
-    else void fetchFeed(categoryRef.current, genresRef.current);
+    else if (accountChanged || !feedRef.current) void fetchFeed(categoryRef.current, genresRef.current);
     let stopListen: (() => void) | undefined;
     void listen("explore-updated", () => {
       if (accept()) void syncEmptyCategories(genresRef.current);
@@ -235,14 +251,17 @@ export function useExplore({
   }, [openingItem, scrollPane]);
 
   const selectCategory = (next: ExploreCategory) => {
+    categoryRef.current = next;
     setCategory(next); setGenresOpen(false); opener.current = undefined; resetDetail();
-    setFeed(undefined); setLoadMoreError(""); setLoadingMore(false);
+    setFeed(warmFeeds.current.get(accountEpoch, next, selectedGenres)?.feed); setLoadMoreError(""); setLoadingMore(false);
     scrollPane.current?.scrollTo({ top: 0, behavior: "instant" });
     void fetchFeed(next, selectedGenres);
   };
 
   const changeGenres = (ids: number[]) => {
-    setSelectedGenres(ids); setFeed(undefined); setLoadMoreError(""); setLoadingMore(false);
+    ids = canonicalExploreGenres(ids); genresRef.current = ids;
+    setSelectedGenres(ids); setFeed(warmFeeds.current.get(accountEpoch, category, ids)?.feed); setLoadMoreError(""); setLoadingMore(false);
+    emptySequence.current += 1;
     emptyRef.current = []; setEmptyCategories([]);
     void syncEmptyCategories(ids);
     void fetchFeed(category, ids);
@@ -253,7 +272,10 @@ export function useExplore({
     setGenresOpen(false); resetDetail(item); void loadDetail(item);
   };
 
-  const back = () => { nextSeq(); resetDetail(); };
+  const back = () => {
+    const sequence = nextSeq(); resetDetail();
+    void desktop.exploreCloseDetail(sequence, accountEpoch).catch(() => undefined);
+  };
 
   const submit = async (item: ExploreItem, destination: Destination, trackIds?: string[], whole?: boolean) => {
     if (submitting) return;
@@ -287,12 +309,20 @@ export function useExplore({
   return {
     accountReady, category, visibleCategories, genres, genreLabels, selectedGenres, genresOpen, setGenresOpen,
     feed: visibleFeed, loading, loadingMore, loadMoreError, refreshing, error, openingItem, detail, detailLoading, detailError,
-    selectedTracks, setSelectedTracks, wholeItem, setWholeItem, submitting, artwork,
+    selectedTracks, setSelectedTracks, wholeItem, setWholeItem, submitting, getArtwork,
     previewEligible: isPreviewEligible(account), shelf, titleRef,
     selectCategory, changeGenres, openItem, back, loadArtwork, loadMore, submit,
     refresh: () => {
+      emptySequence.current += 1;
       emptyRef.current = []; setEmptyCategories([]);
       void fetchFeed(category, selectedGenres, true);
+    },
+    keepWarmViewport: (ids: string[]) => {
+      const current = feedRef.current;
+      if (!current) return;
+      const items = current.items.slice(0, 24).filter(item => ids.includes(item.id));
+      artworkState.keepWarm(category, items);
+      if (!selectedGenres.length) void desktop.explorePinArtwork(category, items.map(item => item.id)).catch(() => undefined);
     },
     retryDetail: () => { if (openingItem) void loadDetail(openingItem); },
   };

@@ -358,6 +358,18 @@ export type AuthPhase =
 export type ExploreCategory = "new_releases" | "playlists" | "essentials" | "top_albums" | "awards";
 export type ExploreItemKind = "album" | "playlist";
 
+export interface ExploreArtworkVariant {
+  width: number;
+  height: number;
+  encodedBytes: number;
+  url: string;
+}
+
+export interface ExploreArtwork {
+  revision: string;
+  variants: ExploreArtworkVariant[];
+}
+
 export interface ExploreItem {
   id: string;
   kind: ExploreItemKind;

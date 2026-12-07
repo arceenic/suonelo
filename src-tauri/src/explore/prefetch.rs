@@ -1,22 +1,18 @@
+use std::{collections::HashSet, sync::Arc, time::Instant};
+
+use futures_util::stream::{self, StreamExt};
+use tauri::Emitter;
+use tokio_util::sync::CancellationToken;
+
 use super::{
+    artwork::{self, Target},
     cache::{self, CachedFeedRecord},
     fetch_feed_batch,
 };
 use crate::{
     app::{App, AppState},
-    qobuz::{
-        Credentials,
-        explore::{ExploreCategory, ExploreItemKind},
-    },
+    qobuz::{Credentials, explore::ExploreCategory},
 };
-use futures_util::stream::{self, StreamExt};
-use std::{
-    collections::HashSet,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tauri::Emitter;
-use tokio_util::sync::CancellationToken;
 
 pub(super) const ALL_CATEGORIES: [ExploreCategory; 5] = [
     ExploreCategory::NewReleases,
@@ -26,9 +22,6 @@ pub(super) const ALL_CATEGORIES: [ExploreCategory; 5] = [
     ExploreCategory::Awards,
 ];
 
-const FEED_PREFETCH_CONCURRENCY: usize = 5;
-const ARTWORK_PREFETCH_CONCURRENCY: usize = 4;
-
 pub(crate) fn spawn_prefetch(app: Arc<App>, state: &AppState) {
     if app.handle.get().is_none()
         || state.closing
@@ -36,23 +29,20 @@ pub(crate) fn spawn_prefetch(app: Arc<App>, state: &AppState) {
     {
         return;
     }
-    let Some(account) = state.account.clone() else {
-        return;
-    };
-    let Some(account_fp) = state.fingerprint.clone() else {
+    let (Some(account), Some(account_fp)) = (state.account.clone(), state.fingerprint.clone())
+    else {
         return;
     };
     let epoch = state.account_epoch;
     let cancel = state.account_cancel.clone();
-    let tracker = app.tasks.clone();
-    tracker.spawn(async move {
+    app.tasks.clone().spawn(async move {
         run_prefetch(app, account, account_fp, epoch, cancel).await;
     });
 }
 
 pub(super) fn spawn_artwork_prefetch(
     app: Arc<App>,
-    targets: Vec<(String, bool)>,
+    targets: Vec<Target>,
     epoch: u64,
     cancel: CancellationToken,
 ) {
@@ -62,10 +52,9 @@ pub(super) fn spawn_artwork_prefetch(
     {
         return;
     }
-    let tracker = app.tasks.clone();
-    tracker.spawn(async move {
-        prefetch_artwork_urls(app, targets, epoch, cancel).await;
-    });
+    app.tasks
+        .clone()
+        .spawn(prefetch_artwork(app, targets, epoch, cancel));
 }
 
 async fn run_prefetch(
@@ -78,170 +67,105 @@ async fn run_prefetch(
     let Some(admission) = app.lifecycle.speculative_admission() else {
         return;
     };
-    let cycle = admission.cycle;
-    let Some((present, mut artwork_targets)) =
-        hydrate_prefetch(&app, &account_fp, epoch, &admission).await
+    let Some((present, mut targets)) = hydrate_prefetch(&app, &account_fp, epoch, &admission).await
     else {
         return;
     };
-    // Phase 2: Concurrently fetch missing/stale root feeds from Qobuz and persist to SQLite.
-    let missing: Vec<ExploreCategory> = ALL_CATEGORIES
+    let missing: Vec<_> = ALL_CATEGORIES
         .into_iter()
-        .filter(|cat| !present.contains(cat))
+        .filter(|category| !present.contains(category))
         .collect();
-
-    if !missing.is_empty() {
-        let fetched_urls = Arc::new(std::sync::Mutex::new(
-            Vec::<(usize, Vec<(String, bool)>)>::new(),
-        ));
-        let results_urls = fetched_urls.clone();
-        stream::iter(missing.into_iter().enumerate())
-            .for_each_concurrent(FEED_PREFETCH_CONCURRENCY, |(idx, category)| {
-                let app = app.clone();
-                let account = account.clone();
-                let account_fp = account_fp.clone();
-                let cancel = cancel.clone();
-                let admission = admission.clone();
-                let results_urls = results_urls.clone();
-                async move {
-                    if cancel.is_cancelled() || app.stop.is_cancelled() {
-                        return;
-                    }
-                    let fetched = tokio::select! {
-                        biased;
-                        _ = admission.cancel.cancelled() => return,
-                        _ = cancel.cancelled() => return,
-                        _ = app.stop.cancelled() => return,
-                        res = fetch_feed_batch(&app, category, &[], 0, &account) => res,
-                    };
-                    let Ok((items, total, next_offset, has_more)) = fetched else {
-                        return;
-                    };
-                    let urls = item_artwork_targets(&items);
-                    let record = CachedFeedRecord {
-                        category,
-                        genres: Vec::new(),
-                        items: items.clone(),
-                        total,
-                        next_offset,
-                        has_more,
-                    };
-                    {
-                        let mut state = app.state();
-                        if state.account_epoch != epoch
-                            || state.closing
-                            || !app.lifecycle.current(cycle)
-                            || admission.cancel.is_cancelled()
-                        {
-                            return;
-                        }
-                        state.explore.hydrate_feed(
-                            category,
-                            Vec::new(),
-                            items,
-                            total,
-                            next_offset,
-                            has_more,
-                            Instant::now(),
-                        );
-                    }
-                    let storage = app.storage.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        cache::save_feed(&storage, &account_fp, &record);
-                    })
-                    .await;
-                    if let Ok(mut guard) = results_urls.lock() {
-                        guard.push((idx, urls));
-                    }
-                    emit_explore_updated(&app);
-                }
-            })
-            .await;
-
-        artwork_targets.extend(collected_artwork(&fetched_urls));
+    let results = stream::iter(missing)
+        .map(|category| {
+            fetch_root(
+                &app,
+                &account,
+                &account_fp,
+                epoch,
+                &cancel,
+                &admission,
+                category,
+            )
+        })
+        .buffered(5)
+        .collect::<Vec<_>>()
+        .await;
+    for items in results {
+        targets.extend(items);
     }
-
-    // Phase 3: Silently prefetch card cover art concurrently into memory + SQLite.
-    prefetch_artwork_urls(app, artwork_targets, epoch, cancel).await;
+    prefetch_artwork(app, targets, epoch, cancel).await;
 }
 
-async fn prefetch_artwork_urls(
+async fn fetch_root(
+    app: &Arc<App>,
+    account: &Credentials,
+    account_fp: &str,
+    epoch: u64,
+    cancel: &CancellationToken,
+    admission: &crate::lifecycle::Admission,
+    category: ExploreCategory,
+) -> Vec<Target> {
+    let fetched = tokio::select! { biased;
+        _ = admission.cancel.cancelled() => return Vec::new(),
+        _ = cancel.cancelled() => return Vec::new(),
+        _ = app.stop.cancelled() => return Vec::new(),
+        result = fetch_feed_batch(app, category, &[], 0, account) => result,
+    };
+    let Ok((items, total, next_offset, has_more)) = fetched else {
+        return Vec::new();
+    };
+    let targets = artwork::targets(&items);
+    let record = CachedFeedRecord {
+        category,
+        genres: Vec::new(),
+        items: items.clone(),
+        total,
+        next_offset,
+        has_more,
+    };
+    {
+        let mut state = app.state();
+        if state.account_epoch != epoch
+            || state.closing
+            || !app.lifecycle.current(admission.cycle)
+            || admission.cancel.is_cancelled()
+        {
+            return Vec::new();
+        }
+        state.explore.hydrate_feed(
+            category,
+            Vec::new(),
+            items,
+            total,
+            next_offset,
+            has_more,
+            Instant::now(),
+        );
+    }
+    let storage = app.storage.clone();
+    let account_fp = account_fp.to_owned();
+    let _ =
+        tokio::task::spawn_blocking(move || cache::save_feed(&storage, &account_fp, &record)).await;
+    emit_explore_updated(app);
+    targets
+}
+
+async fn prefetch_artwork(
     app: Arc<App>,
-    raw_targets: Vec<(String, bool)>,
+    targets: Vec<Target>,
     epoch: u64,
     cancel: CancellationToken,
 ) {
-    let Some(admission) = app.lifecycle.speculative_admission() else {
-        return;
-    };
-    let cycle = admission.cycle;
-    if raw_targets.is_empty() || cancel.is_cancelled() || app.stop.is_cancelled() {
-        return;
-    }
-    let mut seen = HashSet::new();
-    let unique: Vec<(String, bool)> = raw_targets
-        .into_iter()
-        .filter(|t| seen.insert(t.clone()))
-        .collect();
-    let storage = app.storage.clone();
-    let check_targets = unique.clone();
-    let cached_hashes = tokio::task::spawn_blocking(move || {
-        cache::existing_artwork_hashes(&storage, &check_targets)
-    })
-    .await
-    .unwrap_or_default();
-
-    let to_fetch: Vec<(String, bool)> = unique
-        .into_iter()
-        .filter(|(url, hires)| {
-            !cached_hashes.contains(&cache::artwork_hash(url, *hires))
-                && app.media.cached_thumbnail(url, *hires).is_none()
-        })
-        .collect();
-
-    if to_fetch.is_empty() {
-        return;
-    }
-
-    stream::iter(to_fetch)
-        .for_each_concurrent(ARTWORK_PREFETCH_CONCURRENCY, |(url, hires)| {
+    let targets = artwork::plan_targets(targets);
+    stream::iter(targets)
+        .for_each_concurrent(4, |target| {
             let app = app.clone();
             let cancel = cancel.clone();
-                let admission = admission.clone();
             async move {
                 if cancel.is_cancelled() || app.stop.is_cancelled() {
                     return;
                 }
-                if app.state().account_epoch != epoch {
-                    return;
-                }
-                if app.state().queue.active() {
-                    tokio::select! {
-                        biased;
-                        _ = admission.cancel.cancelled() => return,
-                        _ = cancel.cancelled() => return,
-                        _ = app.stop.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_millis(180)) => {}
-                    }
-                }
-                let image = tokio::select! {
-                    biased;
-                    _ = admission.cancel.cancelled() => return,
-                        _ = cancel.cancelled() => return,
-                    _ = app.stop.cancelled() => return,
-                    img = async {
-                        if hires { app.media.hires_thumbnail(&url).await } else { app.media.thumbnail(&url).await }
-                    } => img,
-                };
-                if admission.cancel.is_cancelled() || !app.lifecycle.current(cycle) || app.state().account_epoch != epoch { return; }
-                if let Some(data_uri) = image {
-                    let storage = app.storage.clone();
-                    let data = data_uri.as_ref().to_owned();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        cache::save_artwork(&storage, &url, hires, &data);
-                    })
-                    .await;
-                }
+                let _ = artwork::ensure(&app, target, epoch, false).await;
             }
         })
         .await;
@@ -258,19 +182,16 @@ async fn hydrate_prefetch(
     account_fp: &str,
     epoch: u64,
     admission: &crate::lifecycle::Admission,
-) -> Option<(HashSet<ExploreCategory>, Vec<(String, bool)>)> {
-    // Phase 1: Hydrate fresh root feeds immediately from SQLite cache.
+) -> Option<(HashSet<ExploreCategory>, Vec<Target>)> {
     let storage = app.storage.clone();
-    let fp_clone = account_fp.to_owned();
-    let hydrated = tokio::task::spawn_blocking(move || {
-        cache::load_all_feeds_for_genres(&storage, &fp_clone, &[])
-    })
-    .await
-    .unwrap_or_default();
-
+    let fp = account_fp.to_owned();
+    let records =
+        tokio::task::spawn_blocking(move || cache::load_all_feeds_for_genres(&storage, &fp, &[]))
+            .await
+            .unwrap_or_default();
     let mut present = HashSet::new();
-    let mut artwork_targets: Vec<(String, bool)> = Vec::new();
-    if !hydrated.is_empty() {
+    let mut targets = Vec::new();
+    {
         let mut state = app.state();
         if state.account_epoch != epoch
             || state.closing
@@ -279,20 +200,9 @@ async fn hydrate_prefetch(
         {
             return None;
         }
-        let now = Instant::now();
-        for record in hydrated {
+        for record in records {
             present.insert(record.category);
-            for item in &record.items {
-                let is_pl = item.kind == ExploreItemKind::Playlist;
-                let url = if is_pl {
-                    item.detail_artwork.as_ref().or(item.artwork.as_ref())
-                } else {
-                    item.artwork.as_ref()
-                };
-                if let Some(url) = url {
-                    artwork_targets.push((url.clone(), is_pl));
-                }
-            }
+            targets.extend(artwork::targets(&record.items));
             state.explore.hydrate_feed(
                 record.category,
                 record.genres,
@@ -300,42 +210,18 @@ async fn hydrate_prefetch(
                 record.total,
                 record.next_offset,
                 record.has_more,
-                now,
+                Instant::now(),
             );
         }
-        drop(state);
-        emit_explore_updated(app);
     }
-
-    Some((present, artwork_targets))
+    // Re-establish membership/pins for databases created by older builds, including offline login.
+    let storage = app.storage.clone();
+    let fp = account_fp.to_owned();
+    let _ = tokio::task::spawn_blocking(move || cache::register_cached_roots(&storage, &fp)).await;
+    emit_explore_updated(app);
+    Some((present, targets))
 }
 
-type ArtworkBatches = Vec<(usize, Vec<(String, bool)>)>;
-
-fn collected_artwork(fetched_urls: &std::sync::Mutex<ArtworkBatches>) -> Vec<(String, bool)> {
-    let mut artwork_targets = Vec::new();
-    if let Ok(mut batches) = fetched_urls.lock() {
-        batches.sort_by_key(|(idx, _)| *idx);
-        for (_, urls) in batches.drain(..) {
-            artwork_targets.extend(urls);
-        }
-    }
-    artwork_targets
-}
-
-pub(super) fn item_artwork_targets(
-    items: &[crate::qobuz::explore::ExploreItem],
-) -> Vec<(String, bool)> {
-    items
-        .iter()
-        .filter_map(|item| {
-            let playlist = item.kind == ExploreItemKind::Playlist;
-            let url = if playlist {
-                item.detail_artwork.as_ref().or(item.artwork.as_ref())
-            } else {
-                item.artwork.as_ref()
-            }?;
-            Some((url.clone(), playlist))
-        })
-        .collect()
+pub(super) fn item_artwork_targets(items: &[crate::qobuz::explore::ExploreItem]) -> Vec<Target> {
+    artwork::targets(items)
 }

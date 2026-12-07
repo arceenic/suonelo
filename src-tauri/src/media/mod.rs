@@ -1,12 +1,16 @@
 mod assets;
 mod audio;
 mod codec;
+pub(crate) mod explore_artwork;
+pub(crate) mod jpeg_rows;
 pub(crate) mod metadata;
 mod output_store;
 mod playlist;
 mod template;
 mod thumbnail;
 mod transfer;
+#[cfg(all(test, feature = "artwork-qualification"))]
+pub(crate) use transfer::qualification::DownloadLoad;
 
 pub use assets::{
     ArtworkCache, ArtworkResolution, BookletSource, resolve_booklets, validate_cover_filename,

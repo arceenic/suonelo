@@ -33,13 +33,28 @@ pub async fn explore_detail(
 }
 
 #[tauri::command]
+pub fn explore_close_detail(app: Managed<'_>, sequence: u64, epoch: u64) -> Result<()> {
+    crate::explore::close_detail(&app, sequence, epoch)
+}
+
+#[tauri::command]
 pub async fn explore_artwork(
     app: Managed<'_>,
     kind: ExploreItemKind,
     id: String,
     hires: Option<bool>,
-) -> Result<Option<String>> {
-    crate::explore::artwork(&app, kind, id, hires.unwrap_or(false)).await
+) -> Result<Option<crate::explore::ExploreArtwork>> {
+    crate::explore::artwork(app.inner(), kind, id, hires.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn explore_pin_artwork(app: Managed<'_>, request: crate::explore::artwork::pins::ArtworkPinRequest) -> Result<()> {
+    crate::explore::artwork::pins::pin_viewport(app.inner(),request).await
+}
+
+#[tauri::command]
+pub(crate) async fn explore_artwork_diagnostics(app: Managed<'_>) -> Result<crate::explore::artwork::diagnostics::ArtworkDiagnostics> {
+    crate::explore::artwork::diagnostics::snapshot(app.inner()).await
 }
 
 #[tauri::command]

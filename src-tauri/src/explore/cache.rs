@@ -6,12 +6,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(super) const EXPLORE_CACHE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+#[cfg(test)]
 const MAX_ARTWORK_ROWS: i64 = 400;
+#[cfg(test)]
 const MAX_ARTWORK_BYTES: i64 = 48 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -75,11 +76,7 @@ impl From<&ExploreItem> for StoredExploreItem {
 
 impl From<StoredExploreItem> for ExploreItem {
     fn from(s: StoredExploreItem) -> Self {
-        let artwork = if s.kind == ExploreItemKind::Playlist {
-            s.detail_artwork.clone().or(s.artwork)
-        } else {
-            s.artwork
-        };
+        let artwork = s.artwork;
         Self {
             id: s.id,
             kind: s.kind,
@@ -125,16 +122,17 @@ pub(crate) fn migrate(tx: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_explore_artwork_fetched
             ON explore_artwork_cache (fetched_at);",
-    )
+    )?;
+    super::artwork_store::migrate(tx)
 }
 
-fn now_secs() -> i64 {
+pub(super) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn category_key(category: ExploreCategory) -> &'static str {
+pub(super) fn category_key(category: ExploreCategory) -> &'static str {
     match category {
         ExploreCategory::NewReleases => "new_releases",
         ExploreCategory::Playlists => "playlists",
@@ -286,10 +284,13 @@ pub(super) fn save_feed(storage: &Storage, account_fp: &str, record: &CachedFeed
             .map_err(crate::error::AppError::database)?;
         stmt.execute(params![account_fp, cat_key, g_key, items_json, total, next_offset, has_more, now])
             .map_err(crate::error::AppError::database)?;
+        super::artwork::register_items(db, account_fp, &record.items,
+            record.genres.is_empty().then_some(cat_key)).map_err(crate::error::AppError::database)?;
         Ok(())
     });
 }
 
+#[cfg(test)]
 pub(super) fn load_artwork(storage: &Storage, url: &str, hires: bool) -> Option<String> {
     let hash = artwork_hash(url, hires);
     let cutoff = now_secs().saturating_sub(EXPLORE_CACHE_TTL_SECS);
@@ -297,10 +298,11 @@ pub(super) fn load_artwork(storage: &Storage, url: &str, hires: bool) -> Option<
         .with_db(|db| {
             let mut stmt = db
                 .prepare_cached(
-                    "SELECT data_uri FROM explore_artwork_cache WHERE url_hash=?1 AND fetched_at>?2",
+                    "SELECT data_uri FROM explore_artwork_cache WHERE url_hash=?1 AND fetched_at>?2
+                     AND byte_len>0 AND byte_len<=?3 AND length(data_uri)<=?3",
                 )
                 .map_err(crate::error::AppError::database)?;
-            stmt.query_row(params![hash, cutoff], |r| r.get::<_, String>(0))
+            stmt.query_row(params![hash, cutoff, (8_i64*1024*1024+2)/3*4+64], |r| r.get::<_, String>(0))
                 .optional()
                 .map_err(crate::error::AppError::database)
         })
@@ -308,31 +310,18 @@ pub(super) fn load_artwork(storage: &Storage, url: &str, hires: bool) -> Option<
         .flatten()
 }
 
-pub(super) fn existing_artwork_hashes(storage: &Storage, items: &[(String, bool)]) -> HashSet<String> {
-    if items.is_empty() {
-        return HashSet::new();
-    }
-    let hashes: HashSet<String> = items.iter().map(|(u, h)| artwork_hash(u, *h)).collect();
-    let cutoff = now_secs().saturating_sub(EXPLORE_CACHE_TTL_SECS);
-    storage
-        .with_db(|db| {
-            let mut stmt = db
-                .prepare_cached("SELECT url_hash FROM explore_artwork_cache WHERE fetched_at>?1")
-                .map_err(crate::error::AppError::database)?;
-            let mut found = HashSet::new();
-            let rows = stmt
-                .query_map([cutoff], |r| r.get::<_, String>(0))
-                .map_err(crate::error::AppError::database)?;
-            for h in rows.flatten() {
-                if hashes.contains(&h) {
-                    found.insert(h);
-                }
-            }
-            Ok(found)
-        })
-        .unwrap_or_default()
+pub(super) fn latest_legacy_artwork(storage:&Storage,url:&str)->Option<String> {
+    let standard=artwork_hash(url,false);let hires=artwork_hash(url,true);
+    storage.with_db(|db| {
+        db.prepare_cached("SELECT data_uri FROM explore_artwork_cache
+            WHERE url_hash IN (?1,?2) AND fetched_at>?3 AND byte_len>0 AND byte_len<=?4 AND length(data_uri)<=?4
+            ORDER BY fetched_at DESC,CASE WHEN url_hash=?2 THEN 1 ELSE 0 END DESC LIMIT 1")
+            .map_err(crate::error::AppError::database)?.query_row(params![standard,hires,now_secs()-EXPLORE_CACHE_TTL_SECS,(8_i64*1024*1024+2)/3*4+64],|row|row.get(0))
+            .optional().map_err(crate::error::AppError::database)
+    }).ok().flatten()
 }
 
+#[cfg(test)]
 pub(super) fn save_artwork(storage: &Storage, url: &str, hires: bool, data_uri: &str) {
     let hash = artwork_hash(url, hires);
     let byte_len = i64::try_from(data_uri.len()).unwrap_or(0);
@@ -358,6 +347,7 @@ pub(super) fn save_artwork(storage: &Storage, url: &str, hires: bool, data_uri: 
     });
 }
 
+#[cfg(test)]
 fn prune_artwork(tx: &Connection) -> rusqlite::Result<()> {
     let cutoff = now_secs().saturating_sub(EXPLORE_CACHE_TTL_SECS);
     let mut expire = tx.prepare_cached("DELETE FROM explore_artwork_cache WHERE fetched_at<=?1")?;
@@ -395,4 +385,14 @@ pub(crate) fn clear_feeds(storage: &Storage) {
             .map_err(crate::error::AppError::database)?;
         Ok(())
     });
+}
+
+
+pub(super) fn register_cached_roots(storage: &Storage, account: &str) {
+    for record in load_all_feeds_for_genres(storage, account, &[]) {
+        let _ = storage.with_db(|db| {
+            super::artwork::register_items(db, account, &record.items, Some(category_key(record.category)))
+                .map_err(crate::error::AppError::database)
+        });
+    }
 }

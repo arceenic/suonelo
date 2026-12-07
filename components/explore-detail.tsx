@@ -1,8 +1,8 @@
-import { Disc3 } from "lucide-react";
 import { useEffect, useMemo, useState, type RefObject } from "react";
-import type { Destination, ExploreDetail, ExploreItem, ExploreItemKind, SearchRow } from "@/lib/desktop";
+import type { ExploreArtwork, Destination, ExploreDetail, ExploreItem, SearchRow } from "@/lib/desktop";
 import { CatalogDetailHeader, CatalogTableHeading, ResultRow } from "./catalog-shared";
-import { CoverArt } from "./explore";
+import { CoverArt } from "./explore-cover";
+import type { LoadExploreArtwork } from "@/lib/use-explore-artwork";
 import { Button } from "./ui/primitives";
 
 function countWords(text: string): number {
@@ -58,9 +58,9 @@ export function ExploreTracks({
   retry: () => void;
   back: () => void;
   titleRef: RefObject<HTMLHeadingElement | null>;
-  cardArtworkUrl?: string | null;
-  hiresArtworkUrl?: string | null;
-  loadArtwork: (kind: ExploreItemKind, id: string, hires?: boolean) => void;
+  cardArtworkUrl?: ExploreArtwork | null;
+  hiresArtworkUrl?: ExploreArtwork | null;
+  loadArtwork: LoadExploreArtwork;
   genreLabels: Map<number, string>;
   previewEligible: boolean;
   previewOnly: boolean;
@@ -85,15 +85,9 @@ export function ExploreTracks({
   );
   const canSubmit = (wholeItem || selectedTracks.length > 0) && !submitting;
   const wholeDisabled = submitting || (item.kind === "album" && !previewEligible && item.streamable === false);
-  const artworkLoading = displayArtwork === undefined;
-
-  const artwork = item.kind === "playlist" ? (
-    <span className="search-art explore-detail-playlist-art">
+  const artwork = (
+    <span className={item.kind === "playlist" ? "search-art explore-detail-playlist-art" : "search-art"}>
       <CoverArt item={item} artwork={displayArtwork} loadArtwork={loadArtwork} hires />
-    </span>
-  ) : (
-    <span className="search-art" data-loading={artworkLoading || undefined} aria-hidden>
-      {displayArtwork ? <img src={displayArtwork} alt="" loading="lazy" decoding="async" /> : !artworkLoading ? <Disc3 /> : null}
     </span>
   );
 

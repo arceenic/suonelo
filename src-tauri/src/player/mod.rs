@@ -10,6 +10,8 @@ mod ledger;
 mod library;
 mod output;
 mod transport;
+#[cfg(all(test, feature = "artwork-qualification"))]
+pub(crate) mod artwork_qualification;
 
 use crate::error::{AppError, Result};
 use dto::{AudioDeviceDto, LocalTrackEntry, PlayerEvent, PlayerSnapshot};

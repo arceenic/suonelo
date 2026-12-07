@@ -12,7 +12,6 @@ use url::Url;
 use super::{Media, assets::image_data_info};
 
 const MAX_IMAGE_BYTES: usize = 512 * 1024;
-const MAX_HIRES_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 256;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -150,28 +149,9 @@ impl Media {
         hasher.finalize().into()
     }
 
-    pub fn cached_thumbnail(&self, source: &str, hires: bool) -> Option<Option<Arc<str>>> {
-        let _url = source_url(source)?;
-        let prefix: &[u8] = if hires { b"hires:" } else { b"" };
-        self.thumbnails.get(&Self::thumbnail_key(source, prefix))
-    }
-
-    pub fn seed_thumbnail(&self, source: &str, hires: bool, data_uri: Arc<str>) {
-        if source_url(source).is_none() {
-            return;
-        }
-        let prefix: &[u8] = if hires { b"hires:" } else { b"" };
-        self.thumbnails
-            .put(Self::thumbnail_key(source, prefix), Some(data_uri));
-    }
-
     /// The webview only receives a bounded image data URI, never its source URL.
     pub async fn thumbnail(&self, source: &str) -> Option<Arc<str>> {
         self.thumbnail_bounded(source, b"", MAX_IMAGE_BYTES, 1_200).await
-    }
-
-    pub async fn hires_thumbnail(&self, source: &str) -> Option<Arc<str>> {
-        self.thumbnail_bounded(source, b"hires:", MAX_HIRES_IMAGE_BYTES, 4_096).await
     }
 
     async fn thumbnail_bounded(
@@ -211,7 +191,12 @@ impl Media {
         }
     }
 
-    async fn fetch_thumbnail(&self, mut url: Url, max_bytes: usize, max_dim: u32) -> Option<Arc<str>> {
+    async fn fetch_thumbnail(&self, url: Url, max_bytes: usize, max_dim: u32) -> Option<Arc<str>> {
+        let bytes = self.fetch_image_bytes(url, max_bytes).await?;
+        data_uri_bounded(&bytes, max_bytes, max_dim)
+    }
+
+    pub(crate) async fn fetch_image_bytes(&self, mut url: Url, max_bytes: usize) -> Option<Vec<u8>> {
         for _ in 0..=5 {
             let mut response = self
                 .client
@@ -247,7 +232,7 @@ impl Media {
                 }
                 body.extend_from_slice(&chunk);
             }
-            return data_uri_bounded(&body, max_bytes, max_dim);
+            return Some(body);
         }
         None
     }

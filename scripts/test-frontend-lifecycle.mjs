@@ -190,41 +190,43 @@ test("Explore parks requests while preserving warm feed/detail/artwork and ignor
   const { useExplore } = loadTs("lib/use-explore.ts", {
     react: host.react, "./use-request-activity": { useRequestActivity },
     "./use-explore-artwork": artworkModule,
+    "./explore-feed-cache": loadTs("lib/explore-feed-cache.ts"),
     "@tauri-apps/api/event": { listen: async () => { eventListeners += 1; return () => { eventListeners -= 1; }; } },
     "./use-catalog-search": { isPreviewEligible: () => true, loadSearchGenres: async () => [] },
     "./desktop": desktopModule,
   });
   const item = { kind: "album", id: "1", title: "Warm album" };
+  const art = revision => ({ revision, variants: [{ width: 192, height: 192, encodedBytes: 100, url: revision }] });
   const account = { state: "ready", epoch: 1 };
   const render = () => host.render(() => useExplore({ account, scrollPane: { current: null }, notify() {} }));
   let explore = render(); assert.equal(feedReads.length, 0);
   activity({ active: true }); explore = render(); await settle();
   assert.equal(feedReads.length, 1);
-  feedReads[0].resolve({ category: "new_releases", items: [item], hasMore: false }); await settle();
-  explore = render(); explore.loadArtwork("album", "1"); artReads[0].resolve("warm-art"); await settle();
+  feedReads[0].resolve({ category: "new_releases", genres: [], items: [item], hasMore: false }); await settle();
+  explore = render(); explore.loadArtwork("album", "1"); artReads[0].resolve(art("warm-art")); await settle();
   explore.openItem(item); detailReads[0].resolve({ item, tracks: [] }); await settle();
   explore = render(); explore.loadArtwork("album", "2");
-  activity({ active: false }); artReads[1].resolve("stale-art"); await settle();
+  activity({ active: false }); artReads[1].resolve(art("stale-art")); await settle();
   explore = render(); assert.equal(explore.feed.items[0].id, "1"); assert.equal(explore.detail.item.id, "1");
-  assert.equal(explore.artwork["album:1"], "warm-art"); assert.equal(explore.artwork["album:2"], undefined);
+  assert.equal(explore.getArtwork("album:1")?.revision, "warm-art"); assert.equal(explore.getArtwork("album:2"), undefined);
   explore.loadArtwork("album", "3"); await explore.loadMore(); explore.retryDetail();
   assert.equal(artReads.length, 2); assert.equal(detailReads.length, 1); assert.equal(feedReads.length, 1);
   activity({ active: true }); explore = render(); await settle();
   assert.equal(detailReads.length, 1, "a warm open detail does not refetch unnecessarily");
-  explore.loadArtwork("album", "2"); artReads[2].resolve("fresh-art"); await settle();
-  explore = render(); assert.equal(explore.artwork["album:2"], "fresh-art", "cancelled visible artwork can retry on wake");
+  explore.loadArtwork("album", "2"); artReads[2].resolve(art("fresh-art")); await settle();
+  explore = render(); assert.equal(explore.getArtwork("album:2")?.revision, "fresh-art", "cancelled visible artwork can retry on wake");
   explore.refresh(); assert.equal(feedReads.length, 2);
   explore.retryDetail(); assert.equal(detailReads.length, 2);
   account.epoch = 2; explore = render(); await settle();
   assert.equal(feedReads.length, 3, "account switch refreshes even while the old cached detail is open");
-  feedReads[1].resolve({ category: "new_releases", items: [{ ...item, id: "stale" }] }); await settle();
+  feedReads[1].resolve({ category: "new_releases", genres: [], items: [{ ...item, id: "stale" }] }); await settle();
   detailReads[1].resolve({ item: { ...item, id: "stale-detail" }, tracks: [] }); await settle();
   explore = render(); assert.notEqual(explore.feed?.items[0]?.id, "stale");
   assert.equal(explore.detail, undefined);
-  feedReads[2].resolve({ category: "new_releases", items: [{ ...item, id: "new account" }] }); await settle();
+  feedReads[2].resolve({ category: "new_releases", genres: [], items: [{ ...item, id: "new account" }] }); await settle();
   explore = render(); assert.equal(explore.feed.items[0].id, "new account"); assert.equal(explore.detail, undefined);
   explore.loadArtwork("album", "4");
-  account.state = "unvalidated"; explore = render(); artReads[3].resolve("old-ready-account-art"); await settle();
-  explore = render(); assert.equal(explore.artwork["album:4"], undefined);
+  account.state = "unvalidated"; explore = render(); artReads[3].resolve(art("old-ready-account-art")); await settle();
+  explore = render(); assert.equal(explore.getArtwork("album:4"), undefined);
   host.unmount(); await settle(); assert.equal(stopped, 1); assert.equal(eventListeners, 0);
 });

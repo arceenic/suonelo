@@ -1,7 +1,7 @@
 use std::{fs::{self, File}, io::{BufReader, Read, Write}, path::Path};
 
 use image::{DynamicImage, ImageReader, Limits, RgbImage, imageops::FilterType};
-use jpegli::encoder::{ChromaSubsampling, EncoderConfig, PixelLayout, Unstoppable};
+use jpegli::encoder::{ChromaSubsampling, EncoderConfig};
 use tokio_util::sync::CancellationToken;
 
 use super::super::{Media, MediaError, blocking, cancellable, output_store::{CheckCancelled, Stage}};
@@ -175,29 +175,10 @@ fn encode_jpegli_progressive(
     subsampling: ChromaSubsampling,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, MediaError> {
-    cancel.check()?;
-    let (width, height) = rgb.dimensions();
-    let mut encoder = EncoderConfig::new(quality, subsampling)
-        .progressive(true)
-        .encode_from_bytes(width, height, PixelLayout::Rgb8Srgb)
-        .map_err(|_| embed_error())?;
-    let raw = rgb.as_raw();
-    let row_bytes = width as usize * 3;
-    // jpegli 0.8 re-exports Stop/Unstoppable without enough::StopReason, so check cancel per 16-row strip.
-    const STRIP_ROWS: usize = 16;
-    let total_rows = height as usize;
-    for row in (0..total_rows).step_by(STRIP_ROWS) {
-        cancel.check()?;
-        let chunk_rows = (total_rows - row).min(STRIP_ROWS);
-        let start = row * row_bytes;
-        encoder
-            .push(&raw[start..start + chunk_rows * row_bytes], chunk_rows, row_bytes, Unstoppable)
-            .map_err(|_| embed_error())?;
-    }
-    cancel.check()?;
-    let jpeg = encoder.finish().map_err(|_| embed_error())?;
-    cancel.check()?;
-    Ok(jpeg)
+    crate::media::jpeg_rows::encode(
+        rgb.as_raw(), rgb.dimensions(),
+        EncoderConfig::new(quality, subsampling).progressive(true), cancel,
+    ).map_err(|error| if error.code == "cancelled" { error } else { embed_error() })
 }
 
 fn embed_error() -> MediaError {

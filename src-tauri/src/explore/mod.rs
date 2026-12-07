@@ -1,11 +1,17 @@
 mod cache;
+pub(crate) mod artwork;
+mod artwork_store;
+mod artwork_worker;
 mod prefetch;
 mod session;
+mod feeds;
+pub use feeds::feed;
 mod submit;
 
 pub(crate) use cache::{clear_feeds as clear_cached_feeds, migrate as migrate_cache};
 pub(crate) use prefetch::spawn_prefetch;
 pub use session::ExploreSession;
+pub use artwork::{ExploreArtwork, artwork};
 pub use submit::{ExploreSubmissionReport, ExploreSubmissionRequest, submit};
 
 use crate::{
@@ -21,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     future::Future,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -164,28 +169,37 @@ async fn fetch_feed_batch(
     Ok((Vec::new(), None, offset, false))
 }
 
+fn check_account(state: &AppState, epoch: u64, fingerprint: &str) -> Result<()> {
+    if state.closing || state.account_epoch != epoch || state.fingerprint.as_deref() != Some(fingerprint) {
+        return Err(stale());
+    }
+    Ok(())
+}
+
 pub async fn empty_categories(app: &App, genres: Vec<u32>) -> Result<Vec<ExploreCategory>> {
     let genres = canonical_genres(genres)?;
-    let (account_fp, mut empty, in_mem_count) = {
+    let (account_fp, epoch, mut empty, in_mem_count) = {
         let state = app.state();
         state.ensure_open()?;
         let now = Instant::now();
         let empty = state.explore.known_empty_categories(&genres, now);
         let in_mem = state.explore.fresh_feed_count(&genres, now);
-        (state.fingerprint.clone(), empty, in_mem)
+        (state.fingerprint.clone(), state.account_epoch, empty, in_mem)
     };
     if in_mem_count < prefetch::ALL_CATEGORIES.len()
         && let Some(fp) = account_fp
     {
         let storage = app.storage.clone();
+        let expected_fp = fp.clone();
         let g = genres.clone();
         let rows = tokio::task::spawn_blocking(move || {
             cache::load_all_feeds_for_genres(&storage, &fp, &g)
         })
         .await
         .unwrap_or_default();
+        let mut state = app.state();
+        check_account(&state, epoch, &expected_fp)?;
         if !rows.is_empty() {
-            let mut state = app.state();
             let now = Instant::now();
             for rec in rows {
                 state.explore.hydrate_feed(
@@ -204,185 +218,13 @@ pub async fn empty_categories(app: &App, genres: Vec<u32>) -> Result<Vec<Explore
     Ok(empty)
 }
 
-pub async fn feed(app: &Arc<App>, request: ExploreFeedRequest) -> Result<ExploreFeed> {
-    let admission = app.lifecycle.speculative_admission().ok_or_else(stale)?;
-    let genres = canonical_genres(request.genres.clone())?;
-    let (stop, account, account_fp, epoch, acct_cancel) = {
-        let mut state = app.state();
-        state.ensure_open()?;
-        let account = require_account(&state)?;
-        let stop = state.explore.start(request.sequence)?;
-        if request.offset == 0
-            && !request.refresh
-            && let Some(cached) =
-                state
-                    .explore
-                    .cached_feed(request.category, &genres, Instant::now())
-        {
-            return Ok(cached);
-        }
-        (
-            stop,
-            account,
-            state.fingerprint.clone(),
-            state.account_epoch,
-            state.account_cancel.clone(),
-        )
-    };
-    if request.offset == 0
-        && !request.refresh
-        && let Some(fp) = account_fp.clone()
-    {
-        let storage = app.storage.clone();
-        let g = genres.clone();
-        let cat = request.category;
-        let db_hit = tokio::task::spawn_blocking(move || cache::load_feed(&storage, &fp, cat, &g))
-            .await
-            .ok()
-            .flatten();
-        if let Some(rec) = db_hit {
-            let mut state = app.state();
-            if !app.lifecycle.current(admission.cycle) || admission.cancel.is_cancelled() {
-                return Err(stale());
-            }
-            state.explore.check(request.sequence)?;
-            let targets: Vec<(String, bool)> = rec
-                .items
-                .iter()
-                .filter_map(|i| {
-                    let is_pl = i.kind == ExploreItemKind::Playlist;
-                    let url = if is_pl {
-                        i.detail_artwork.as_ref().or(i.artwork.as_ref())
-                    } else {
-                        i.artwork.as_ref()
-                    }?;
-                    Some((url.clone(), is_pl))
-                })
-                .collect();
-            state.explore.store_feed(
-                rec.category,
-                rec.genres.clone(),
-                rec.items.clone(),
-                rec.total,
-                rec.next_offset,
-                rec.has_more,
-                Instant::now(),
-            );
-            drop(state);
-            prefetch::spawn_artwork_prefetch(app.clone(), targets, epoch, acct_cancel);
-            return Ok(ExploreFeed {
-                category: rec.category,
-                genres: rec.genres,
-                items: rec.items,
-                total: rec.total,
-                next_offset: rec.next_offset,
-                has_more: rec.has_more,
-                cached: true,
-            });
-        }
-    }
-    fetch_network_feed(
-        app,
-        request,
-        genres,
-        FeedWork {
-            stop,
-            account,
-            account_fp,
-            epoch,
-            acct_cancel,
-            admission,
-        },
-    )
-    .await
-}
-
-struct FeedWork {
-    stop: tokio_util::sync::CancellationToken,
-    account: Credentials,
-    account_fp: Option<String>,
-    epoch: u64,
-    acct_cancel: tokio_util::sync::CancellationToken,
-    admission: crate::lifecycle::Admission,
-}
-
-async fn fetch_network_feed(
-    app: &Arc<App>,
-    request: ExploreFeedRequest,
-    genres: Vec<u32>,
-    work: FeedWork,
-) -> Result<ExploreFeed> {
-    let FeedWork {
-        stop,
-        account,
-        account_fp,
-        epoch,
-        acct_cancel,
-        admission,
-    } = work;
-    let (items, total, next_offset, has_more) = tokio::select! {
-        biased;
-        _ = admission.cancel.cancelled() => return Err(stale()),
-        _ = stop.cancelled() => return Err(stale()),
-        res = fetch_feed_batch(app, request.category, &genres, request.offset, &account) => res?,
-    };
-    let targets: Vec<(String, bool)> = items
-        .iter()
-        .filter_map(|i| {
-            let is_pl = i.kind == ExploreItemKind::Playlist;
-            let url = if is_pl {
-                i.detail_artwork.as_ref().or(i.artwork.as_ref())
-            } else {
-                i.artwork.as_ref()
-            }?;
-            Some((url.clone(), is_pl))
-        })
-        .collect();
-    let db_record = {
-        let mut state = app.state();
-        if !app.lifecycle.current(admission.cycle) || admission.cancel.is_cancelled() {
-            return Err(stale());
-        }
-        state.explore.check(request.sequence)?;
-        if request.offset == 0 {
-            state.explore.store_feed(
-                request.category,
-                genres.clone(),
-                items.clone(),
-                total,
-                next_offset,
-                has_more,
-                Instant::now(),
-            );
-        } else {
-            state.explore.append_feed(
-                request.category,
-                genres.clone(),
-                &items,
-                total,
-                next_offset,
-                has_more,
-                Instant::now(),
-            );
-        }
-        state.explore.feed_record(request.category, &genres)
-    };
-    if let (Some(fp), Some(record)) = (account_fp, db_record) {
-        let storage = app.storage.clone();
-        let _ = tokio::task::spawn_blocking(move || cache::save_feed(&storage, &fp, &record)).await;
-    }
-    if !targets.is_empty() {
-        prefetch::spawn_artwork_prefetch(app.clone(), targets, epoch, acct_cancel);
-    }
-    Ok(ExploreFeed {
-        category: request.category,
-        genres,
-        items,
-        total,
-        next_offset,
-        has_more,
-        cached: false,
-    })
+pub fn close_detail(app: &App, sequence: u64, epoch: u64) -> Result<()> {
+    let mut state = app.state();
+    state.ensure_open()?;
+    if state.account_epoch != epoch { return Err(stale()); }
+    state.explore.start(sequence)?;
+    state.explore.close_detail();
+    Ok(())
 }
 
 pub async fn detail(app: &App, request: ExploreDetailRequest) -> Result<ExploreDetail> {
@@ -529,63 +371,6 @@ async fn fetch_detail_uncancelled(
     }
 }
 
-pub async fn artwork(
-    app: &App,
-    kind: ExploreItemKind,
-    id: String,
-    hires: bool,
-) -> Result<Option<String>> {
-    let admission = app.lifecycle.speculative_admission().ok_or_else(stale)?;
-    let effective_hires = hires || kind == ExploreItemKind::Playlist;
-    let (url, cancel) = {
-        let state = app.state();
-        state.ensure_open()?;
-        (
-            state.explore.artwork_url(kind, &id, effective_hires),
-            state.account_cancel.clone(),
-        )
-    };
-    let Some(url) = url else { return Ok(None) };
-    if let Some(hit) = app.media.cached_thumbnail(&url, effective_hires) {
-        return Ok(hit.map(|v| v.as_ref().to_owned()));
-    }
-    let storage = app.storage.clone();
-    let lookup_url = url.clone();
-    let db_hit = tokio::task::spawn_blocking(move || {
-        cache::load_artwork(&storage, &lookup_url, effective_hires)
-    })
-    .await
-    .ok()
-    .flatten();
-    if !app.lifecycle.current(admission.cycle) || admission.cancel.is_cancelled() {
-        return Err(stale());
-    }
-    if let Some(data_uri) = db_hit {
-        app.media
-            .seed_thumbnail(&url, effective_hires, Arc::from(data_uri.as_str()));
-        return Ok(Some(data_uri));
-    }
-    let image = tokio::select! {
-        _ = admission.cancel.cancelled() => return Err(stale()),
-        _ = cancel.cancelled() => return Err(stale()),
-        image = async {
-            if effective_hires { app.media.hires_thumbnail(&url).await } else { app.media.thumbnail(&url).await }
-        } => image,
-    };
-    if !app.lifecycle.current(admission.cycle) || admission.cancel.is_cancelled() {
-        return Err(stale());
-    }
-    if let Some(data) = &image {
-        let storage = app.storage.clone();
-        let save_url = url;
-        let save_data = data.as_ref().to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
-            cache::save_artwork(&storage, &save_url, effective_hires, &save_data)
-        })
-        .await;
-    }
-    Ok(image.map(|v| v.as_ref().to_owned()))
-}
 
 #[cfg(test)]
 mod tests;

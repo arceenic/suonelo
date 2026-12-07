@@ -52,7 +52,7 @@ fn main() {
         }
     };
     preload::mark("profile_lock_acquired_storage_ready", serde_json::json!({}));
-    let builder = tauri::Builder::default()
+    let builder = explore::artwork::register(tauri::Builder::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init());
     #[cfg(not(target_os = "macos"))]

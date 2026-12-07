@@ -49,7 +49,7 @@ pub struct Storage {
     inner: Arc<Mutex<Option<StorageConnection>>>,
 }
 
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 impl Storage {
     pub fn pending() -> Self {

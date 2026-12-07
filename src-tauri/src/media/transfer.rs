@@ -288,3 +288,6 @@ fn media_response() -> MediaError {
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "artwork-qualification"))]
+pub(crate) mod qualification;

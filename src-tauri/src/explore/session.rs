@@ -12,11 +12,13 @@ use tokio_util::sync::CancellationToken;
 struct CachedEntry<T> {
     value: T,
     fetched_at: Instant,
+    used_at: Instant,
 }
 
 #[derive(Clone)]
 struct CachedFeed {
     items: Vec<ExploreItem>,
+    cached_len: usize,
     total: Option<usize>,
     next_offset: usize,
     has_more: bool,
@@ -24,26 +26,39 @@ struct CachedFeed {
 
 #[derive(Default)]
 pub struct ExploreSession {
+    artwork_session: Option<String>,
     sequence: u64,
     cancel: CancellationToken,
     feeds: HashMap<(ExploreCategory, Vec<u32>), CachedEntry<CachedFeed>>,
     details: HashMap<(ExploreItemKind, String), CachedEntry<ExploreDetail>>,
-    artwork: HashMap<(ExploreItemKind, String), String>,
-    detail_artwork: HashMap<(ExploreItemKind, String), String>,
+    active_feed: Option<(ExploreCategory, Vec<u32>)>,
+    open_detail: Option<(ExploreItemKind, String)>,
 }
 
 impl ExploreSession {
+    pub(super) fn root_artwork_targets(
+        &self,
+        category: ExploreCategory,
+        ids: &[String],
+    ) -> Result<Vec<super::artwork::Target>> {
+        let entry = self.feeds.get(&(category, Vec::new())).ok_or_else(stale)?;
+        super::artwork::pins::root_targets(&entry.value.items, ids)
+    }
+    pub(super) fn artwork_session(&self) -> String {
+        self.artwork_session.clone().unwrap_or_default()
+    }
     pub(crate) fn cancel_pending(&mut self) {
         self.cancel.cancel();
     }
 
     pub fn clear(&mut self) {
+        self.artwork_session = None;
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         self.feeds.clear();
         self.details.clear();
-        self.artwork.clear();
-        self.detail_artwork.clear();
+        self.active_feed = None;
+        self.open_detail = None;
     }
 
     pub(super) fn start(&mut self, sequence: u64) -> Result<CancellationToken> {
@@ -62,14 +77,9 @@ impl ExploreSession {
             .ok_or_else(stale)
     }
 
-    fn record_artwork(&mut self, item: &ExploreItem) {
-        if let Some(url) = &item.artwork {
-            self.artwork
-                .insert((item.kind, item.id.clone()), url.clone());
-        }
-        if let Some(url) = &item.detail_artwork {
-            self.detail_artwork
-                .insert((item.kind, item.id.clone()), url.clone());
+    fn record_artwork(&mut self, _item: &ExploreItem) {
+        if self.artwork_session.is_none() {
+            self.artwork_session = Some(hex::encode(rand::random::<[u8; 32]>()));
         }
     }
 
@@ -79,19 +89,53 @@ impl ExploreSession {
         genres: &[u32],
         now: Instant,
     ) -> Option<ExploreFeed> {
+        self.cached_page(cat, genres, 0, now)
+    }
+
+    pub(super) fn select_feed(&mut self, cat: ExploreCategory, genres: &[u32]) {
+        self.active_feed = Some((cat, genres.to_vec()));
+        self.open_detail = None;
+        self.prune();
+    }
+
+    pub(super) fn cached_page(
+        &mut self,
+        cat: ExploreCategory,
+        genres: &[u32],
+        offset: usize,
+        now: Instant,
+    ) -> Option<ExploreFeed> {
+        let start = if offset == 0 {
+            0
+        } else {
+            offset.checked_sub(CACHED_OFFSET)?
+        };
         let key = (cat, genres.to_vec());
-        let entry = self.feeds.get(&key)?;
+        let entry = self.feeds.get_mut(&key)?;
         if now.duration_since(entry.fetched_at) >= FEED_TTL {
             self.feeds.remove(&key);
+            self.prune();
             return None;
         }
+        if start >= entry.value.items.len() && start != 0 {
+            return None;
+        }
+        entry.used_at = now;
+        let end = start
+            .saturating_add(crate::qobuz::explore::EXPLORE_PAGE_SIZE)
+            .min(entry.value.items.len());
+        let cached_tail = end < entry.value.cached_len;
         Some(ExploreFeed {
             category: cat,
-            genres: key.1,
-            items: entry.value.items.clone(),
+            genres: genres.to_vec(),
+            items: entry.value.items[start..end].to_vec(),
             total: entry.value.total,
-            next_offset: entry.value.next_offset,
-            has_more: entry.value.has_more,
+            next_offset: if cached_tail {
+                CACHED_OFFSET + end
+            } else {
+                entry.value.next_offset
+            },
+            has_more: cached_tail || entry.value.has_more,
             cached: true,
         })
     }
@@ -137,7 +181,6 @@ impl ExploreSession {
         let key = (cat, genres.clone());
         if let Some(existing) = self.feeds.get(&key)
             && now.duration_since(existing.fetched_at) < FEED_TTL
-            && existing.value.items.len() >= items.len()
         {
             return;
         }
@@ -176,14 +219,17 @@ impl ExploreSession {
             (cat, genres),
             CachedEntry {
                 value: CachedFeed {
+                    cached_len: items.len(),
                     items,
                     total,
                     next_offset,
                     has_more,
                 },
                 fetched_at: now,
+                used_at: now,
             },
         );
+        self.prune();
     }
 
     pub(super) fn append_feed(
@@ -212,6 +258,8 @@ impl ExploreSession {
                     entry.value.items.push(item.clone());
                 }
             }
+            entry.value.cached_len = entry.value.items.len();
+            entry.used_at = now;
             entry.value.total = total.or(entry.value.total);
             entry.value.next_offset = next_offset;
             entry.value.has_more = has_more;
@@ -221,15 +269,23 @@ impl ExploreSession {
                 key,
                 CachedEntry {
                     value: CachedFeed {
+                        cached_len: page_items.len(),
                         items: page_items.to_vec(),
                         total,
                         next_offset,
                         has_more,
                     },
                     fetched_at: now,
+                    used_at: now,
                 },
             );
         }
+        self.prune();
+    }
+
+    pub(super) fn close_detail(&mut self) {
+        self.open_detail = None;
+        self.prune();
     }
 
     pub(super) fn cached_detail(
@@ -239,23 +295,30 @@ impl ExploreSession {
         now: Instant,
     ) -> Option<ExploreDetail> {
         let key = (kind, id.to_owned());
-        let entry = self.details.get(&key)?;
-        if now.duration_since(entry.fetched_at) >= FEED_TTL {
+        let entry = self.details.get_mut(&key)?;
+        if now.duration_since(entry.fetched_at) >= FEED_TTL
+            && self.open_detail.as_ref() != Some(&key)
+        {
             self.details.remove(&key);
             return None;
         }
+        entry.used_at = now;
+        self.open_detail = Some(key);
         Some(entry.value.clone())
     }
 
     pub(super) fn store_detail(&mut self, detail: ExploreDetail, now: Instant) {
         self.record_artwork(&detail.item);
+        self.open_detail = Some((detail.item.kind, detail.item.id.clone()));
         self.details.insert(
             (detail.item.kind, detail.item.id.clone()),
             CachedEntry {
                 value: detail,
                 fetched_at: now,
+                used_at: now,
             },
         );
+        self.prune();
     }
 
     pub(super) fn detail_tracks(
@@ -286,20 +349,63 @@ impl ExploreSession {
         id: &str,
         hires: bool,
     ) -> Option<String> {
+        let item = self.find_item(kind, id)?;
         if hires {
-            self.detail_artwork
-                .get(&(kind, id.to_owned()))
-                .cloned()
-                .or_else(|| {
-                    self.find_item(kind, id)
-                        .and_then(|i| i.detail_artwork.clone())
-                })
-                .or_else(|| self.artwork_url(kind, id, false))
+            item.detail_artwork.clone().or_else(|| item.artwork.clone())
         } else {
-            self.artwork
-                .get(&(kind, id.to_owned()))
-                .cloned()
-                .or_else(|| self.find_item(kind, id).and_then(|i| i.artwork.clone()))
+            item.artwork.clone()
         }
     }
+
+    fn prune(&mut self) {
+        // Five unfiltered roots stay warm; only the active shelf retains its full history.
+        while self
+            .feeds
+            .keys()
+            .filter(|(_, genres)| !genres.is_empty())
+            .count()
+            > 5
+        {
+            let victim = self
+                .feeds
+                .iter()
+                .filter(|(key, _)| !key.1.is_empty() && Some(*key) != self.active_feed.as_ref())
+                .min_by_key(|(_, entry)| entry.used_at)
+                .map(|(key, _)| key.clone());
+            if let Some(key) = victim {
+                self.feeds.remove(&key);
+            } else {
+                break;
+            }
+        }
+        for (key, entry) in &mut self.feeds {
+            if Some(key) != self.active_feed.as_ref() {
+                entry
+                    .value
+                    .items
+                    .truncate(crate::qobuz::explore::EXPLORE_PAGE_SIZE);
+            }
+        }
+        while self.details.len() > 4 {
+            let victim = self
+                .details
+                .iter()
+                .filter(|(key, _)| Some(*key) != self.open_detail.as_ref())
+                .min_by_key(|(_, entry)| entry.used_at)
+                .map(|(key, _)| key.clone());
+            if let Some(key) = victim {
+                self.details.remove(&key);
+            } else {
+                break;
+            }
+        }
+        // Artwork URLs live only in these retained items, never in independent growing maps.
+    }
 }
+
+// Legacy records contain unique visible items plus one final raw cursor, not page boundaries.
+// Cache-only cursors are JS-safe and never sent upstream; the final slice restores the raw cursor.
+pub(super) const CACHED_OFFSET: usize = 1 << 32;
+
+#[cfg(test)]
+mod tests;

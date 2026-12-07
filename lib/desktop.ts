@@ -3,7 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   Account, ApplicationLifecycle, AudioDeviceDto, AuthPhase, Bookmark, BookmarkScope, BookmarkSnapshot, Bootstrap,
   CloseDecision, ConnectionLimit, Credentials, DataFolderMode, Destination, ExploreCategory,
-  ExploreDetail, ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind,
+  ExploreArtwork, ExploreDetail, ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind,
   ExploreSubmissionReport, ExploreSubmissionRequest, LargePlan, LinkFileInspection, LyricsPreview,
   MetadataField, PlayerEvent, PlayerGainAck, PlayerSnapshot, QueueEvent, QueueSnapshot, RecentSearch, SearchDetail,
   SearchGenre, SearchId, SearchQuery, SearchReview, SearchSnapshot, SearchSubmission,
@@ -87,9 +87,12 @@ export const desktop = {
   exploreFeed: (request: ExploreFeedRequest) => invoke<ExploreFeed>("explore_feed", { request }),
   exploreEmptyCategories: (genres?: number[]) =>
     invoke<ExploreCategory[]>("explore_empty_categories", { genres }),
+  exploreCloseDetail: (sequence: number, epoch: number) => invoke<void>("explore_close_detail", { sequence, epoch }),
   exploreDetail: (request: ExploreDetailRequest) => invoke<ExploreDetail>("explore_detail", { request }),
   exploreArtwork: (kind: ExploreItemKind, id: string, hires = false) =>
-    invoke<string | null>("explore_artwork", { kind, id, hires }),
+    invoke<ExploreArtwork | null>("explore_artwork", { kind, id, hires }),
+  explorePinArtwork: (category: ExploreCategory, ids: string[]) =>
+    invoke<void>("explore_pin_artwork", { request: { category, ids } }),
   exploreSubmit: (request: ExploreSubmissionRequest) =>
     invoke<ExploreSubmissionReport>("explore_submit", { request }),
 

@@ -39,6 +39,7 @@ pub struct App {
     pub media: Media,
     pub qobuz: QobuzClient,
     pub lyrics_preview: crate::lyrics_preview::LyricsPreviewCache,
+    pub(crate) explore_artwork: crate::explore::artwork::ArtworkService,
     pub player: Arc<crate::player::Player>,
     pub(crate) lifecycle: Arc<crate::lifecycle::Lifecycle>,
     power: Mutex<Option<crate::platform::power::Registration>>,
