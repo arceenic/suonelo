@@ -13,7 +13,7 @@ if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $version) {
 }
 $stage = Join-Path $OutputRoot "suonelo-$version-windows-x64"
 $zip = Join-Path $OutputRoot "suonelo-$version-windows-x64.zip"
-if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) {
+if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) {
     throw 'A package already exists at this location. Use a new output root for the candidate.'
 }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -25,6 +25,11 @@ $files = [ordered]@{
     'DECIBRI-APACHE-2.0.txt' = (Join-Path $appRoot 'licenses/DECIBRI-APACHE-2.0.txt')
     'JPEGLI-RS-AGPL-3.0.txt' = (Join-Path $appRoot 'licenses/JPEGLI-RS-AGPL-3.0.txt')
     'SYMPHONIA-MPL-2.0.txt' = (Join-Path $appRoot 'licenses/SYMPHONIA-MPL-2.0.txt')
+    'RTRB-MIT.txt' = (Join-Path $appRoot 'licenses/RTRB-MIT.txt')
+    'RUBATO-MIT.txt' = (Join-Path $appRoot 'licenses/RUBATO-MIT.txt')
+    'FAST-IMAGE-RESIZE-MIT.txt' = (Join-Path $appRoot 'FAST-IMAGE-RESIZE-MIT.txt')
+    'MOXCMS-BSD-3-CLAUSE.txt' = (Join-Path $appRoot 'MOXCMS-BSD-3-CLAUSE.txt')
+    'ZUNE-MIT.txt' = (Join-Path $appRoot 'ZUNE-MIT.txt')
     'LUCIDE-LICENSE.txt' = (Join-Path $appRoot 'licenses/LUCIDE-LICENSE.txt')
     'SPACE-GROTESK-OFL.txt' = (Join-Path $appRoot 'licenses/SPACE-GROTESK-OFL.txt')
     'ASSET-NOTICES.md' = (Join-Path $appRoot 'docs/ASSET-NOTICES.windows.md')

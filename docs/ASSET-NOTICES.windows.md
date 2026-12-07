@@ -9,6 +9,10 @@ The application's software license and the licenses of its bundled assets apply 
 - The Rust FLAC decoder `decibri-decode` and its dependency `decibri-resampler` retain the Decibri copyright and Apache License 2.0 in `DECIBRI-APACHE-2.0.txt`.
 - The pure-Rust JPEG encoder `jpegli-rs` is licensed under AGPL-3.0-or-later (`JPEGLI-RS-AGPL-3.0.txt`).
 - The pure-Rust audio decoder `symphonia` is licensed under MPL-2.0 (`SYMPHONIA-MPL-2.0.txt`).
+- The bounded audio-slot ring `rtrb` 0.3.5 is used under its MIT option (`RTRB-MIT.txt`); it has no runtime dependencies.
+- The converted-output resampler `rubato` 0.15.0 is MIT-licensed (`RUBATO-MIT.txt`). Only its sinc resampler is enabled; the optional FFT stack is disabled. Both audio dependencies were evaluated independently and no WaveFlow implementation is incorporated.
+- Explore artwork uses `fast_image_resize` 6.2.0 under its MIT option (`FAST-IMAGE-RESIZE-MIT.txt`), with default CPU dispatch and no image bridge or Rayon. Its default `std` dependencies retain their upstream notices.
+- Color profiles in Explore artwork are converted with `moxcms` 0.8.1 under BSD-3-Clause (`MOXCMS-BSD-3-CLAUSE.txt`). The existing image decoder's `zune-core` 0.5.3 and `zune-jpeg` 0.5.15 are also used directly for profile-aware CMYK JPEG input, under their MIT option (`ZUNE-MIT.txt`).
 - The four quality-selector SVG exports were supplied through the project owner's Figma design, node 60:3. They are distributed unchanged and retain their original rights.
 - FRONTEND-LICENSES.txt in the portable package contains available notices for the installed direct frontend dependencies.
 
