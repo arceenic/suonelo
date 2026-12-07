@@ -56,12 +56,36 @@ jobs:
           sha256sum -c "$deb.sha256"
           sha256sum "$zip" "$dmg_intel" "$dmg_arm64" "$deb" > SHA256SUMS.txt
           title="suonelo $GITHUB_REF_NAME"
-          notes="Windows x64 portable ZIP, unsigned macOS Apple Silicon (arm64) and Intel (x86_64) DMGs, and Linux x86-64 Debian package. SHA256SUMS.txt covers all four downloads."
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          if ! HEADER="## [$version] -" awk '
+            BEGIN { header = ENVIRON["HEADER"] }
+            { sub(/\r$/, "") }
+            !found && index($0, header) == 1 {
+              found = 1
+              print
+              next
+            }
+            found {
+              if ($0 ~ /^##([ \t]|$)/) exit
+              if ($0 ~ /^[ \t]*$/) {
+                blanks = blanks $0 "\n"
+              } else {
+                printf "%s%s\n", blanks, $0
+                blanks = ""
+              }
+            }
+            END { if (!found) exit 1 }
+          ' ../docs/CHANGELOG.md > "$notes_file"; then
+            rm -f "$notes_file"
+            echo "Missing changelog entry for version $version in docs/CHANGELOG.md" >&2
+            exit 1
+          fi
+          test -s "$notes_file"
           # A newer tag push can supersede a running build.
           test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$(git rev-parse HEAD)"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "$zip" "$dmg_intel" "$dmg_arm64" "$deb" SHA256SUMS.txt --clobber
-            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes "$notes"
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file "$notes_file"
           else
-            gh release create "$GITHUB_REF_NAME" "$zip" "$dmg_intel" "$dmg_arm64" "$deb" SHA256SUMS.txt --verify-tag --title "$title" --notes "$notes"
+            gh release create "$GITHUB_REF_NAME" "$zip" "$dmg_intel" "$dmg_arm64" "$deb" SHA256SUMS.txt --verify-tag --title "$title" --notes-file "$notes_file"
           fi
