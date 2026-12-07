@@ -8,7 +8,7 @@ if [[ "$(uname -sm)" != 'Linux x86_64' ]]; then
 fi
 
 target=x86_64-unknown-linux-gnu
-export CARGO_TARGET_DIR="$PWD/src-tauri/target"
+export CARGO_TARGET_DIR="$PWD/target"
 export NEXT_PUBLIC_SUONELO_PLATFORM=linux NEXT_TELEMETRY_DISABLED=1
 export CARGO_ENCODED_RUSTFLAGS
 printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s\x1f%s' \
@@ -18,7 +18,7 @@ mkdir -p -- "$CARGO_TARGET_DIR"
 exec 9>"$CARGO_TARGET_DIR/build-linux.lock"
 flock 9
 
-version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+version=$(node -p 'require("./tauri.conf.json").version')
 npm ci --no-audit
 npm run tauri -- build --target "$target" --no-bundle -- --locked
 npm run tauri -- bundle --target "$target" --bundles deb,appimage \

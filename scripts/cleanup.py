@@ -13,15 +13,16 @@ import sys
 
 
 TARGET_FOLDERS = (
-    Path(".next"),
+    Path("src") / "frontend" / ".next",
+    Path("src") / "frontend" / "out",
     Path("node_modules"),
-    Path("out"),
-    Path("src-tauri") / "target",
+    Path("gen"),
+    Path("target"),
 )
 
-# User-populated QA data that may live under src-tauri/target must not be deleted.
+# User-populated QA data that may live under target must not be deleted.
 PROTECTED_PATHS = (
-    Path("src-tauri") / "target" / "native-qa" / "data",
+    Path("target") / "native-qa" / "data",
 )
 
 

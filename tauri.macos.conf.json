@@ -1,0 +1,13 @@
+{
+  "build": {
+    "beforeBuildCommand": "npm run build -- --webpack"
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": ["src/icons/icon.png", "src/icons/icon.icns"],
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  }
+}

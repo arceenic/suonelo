@@ -8,7 +8,7 @@ const react = { useCallback: fn => fn, useEffect: () => {}, useState: value => [
   useSyncExternalStore: (_, get) => get(), useMemo: fn => fn(), useRef: current => ({ current }), useId: () => "volume" };
 const jsx = (type, props) => ({ type, props });
 function load(file, dependencies, expose = "") {
-  const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  const source = readFileSync(new URL(`../src/frontend/${file}`, import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
   } });

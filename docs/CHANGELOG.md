@@ -4,20 +4,21 @@
 
 ### Added
 
-- [win] Added display-sized Explore JPEG artwork with automatic density selection, separate playlist card/detail images, and offline cache migration.
+- [win/mac/linux] Added adaptive display-sized Explore JPEG artwork (`jpegli` Butteraugli `-d 1.50`, baseline sequential, balanced effort) with automatic density selection across all Explore tabs and offline cache migration.
+- [win/mac/linux] Added a **Pre-fetch Explore** toggle in **Settings → General** (off by default) to control background Explore pre-loading and save memory.
 
 ### Changed
 
-- [win] Kept warm Explore category pages available while bounding artwork and inactive feed/detail retention and preserving cached pagination.
-- [win] Displayed accepted client and physical output formats separately, with clear converted, fallback, and unverified playback reasons.
+- [win/mac/linux] Optimized CPU and memory usage across Explore and the desktop app by batching SQLite cache writes, indexing artwork lookups, unloading far off-screen cover bitmaps, clearing inactive Explore tabs while preserving the active tab's scroll spot, bounding player artwork cache memory, and isolating high-frequency UI updates.
+- [win/mac/linux] Displayed accepted client and physical output formats separately, with clear converted, fallback, and unverified playback reasons.
 
 ### Fixed
 
-- [win] Preserved the heard playback position on suspend, released audio ownership, and restored playback paused on wake.
-- [win] Recovered unfinished transfers after wake without discarding completed files or receipts, while parking idle and hidden speculative work.
-- [win] Fixed 16-bit PCM widening, stale seek/output changes, and processed volume handoff.
-
-Windows x64 validation: production export/release build, typecheck, 40 frontend tests and 317 native tests passed; 13 existing native tests remain ignored. Clippy introduced no new diagnostics. The tested artwork workload stayed below 250 ms per complete set. Physical audio/power and rendered memory/latency qualification remain open. macOS and Linux: Not verified (other OS).
+- [mac] Fixed a crash when opening the Explore tab caused by dispatching artwork protocol and prefetch tasks outside the Tokio runtime.
+- [win/mac/linux] Fixed blown-up cover art on Explore and Catalog Search track listing pages.
+- [win/mac/linux] Fixed low-resolution, non-adaptive covers in Explore Playlists and upgraded legacy low-resolution cached Explore feeds to full-resolution sources.
+- [win/mac/linux] Preserved the heard playback position on suspend, released audio ownership, restored playback paused on wake, and recovered unfinished transfers without discarding completed files or receipts while parking idle and hidden speculative work.
+- [win/mac/linux] Fixed 16-bit PCM widening, stale seek/output changes, and processed volume handoff.
 
 ### Note
 

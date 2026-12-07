@@ -3,8 +3,8 @@
   "version": "1.0.13",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "next dev src/frontend",
+    "build": "next build src/frontend",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri"
   },

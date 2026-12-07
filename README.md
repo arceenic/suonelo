@@ -81,7 +81,7 @@ Install PowerShell 7 and Visual Studio Build Tools with **Desktop development wi
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
-pwsh -File build-portable.ps1 -OutputRoot src-tauri/target/my-candidate
+pwsh -File scripts/build-portable.ps1 -OutputRoot target/my-candidate
 ```
 
 The script builds the portable ZIP and a SHA-256 checksum in the output folder. Pick a fresh output folder for each build.
@@ -104,7 +104,7 @@ Run only the target command for your Mac, then build the app.
 bash scripts/build-macos.sh --app
 ```
 
-The script builds and tests the app and writes a locally signed `suonelo.app` to `src-tauri/target/<rust-target>/release/bundle/macos/`.
+The script builds and tests the app and writes a locally signed `suonelo.app` to `target/<rust-target>/release/bundle/macos/`.
 
 ### Linux x86-64
 

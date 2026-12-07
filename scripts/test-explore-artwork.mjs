@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 import { controlledClock, hookHost, loadTs } from "./helpers/frontend-test-runtime.mjs";
 
@@ -9,9 +10,19 @@ test("slot selection uses actual width, capped DPR, source clamp and both aspect
   assert.equal(selectArtworkVariant(album,178,1).width,192);
   assert.equal(selectArtworkVariant(album,178,2).width,384);
   assert.equal(selectArtworkVariant(album,178,4).width,384);
+  assert.equal(selectArtworkVariant(album,160,1).width,192);
+  assert.equal(selectArtworkVariant(album,160,2).width,320);
   assert.equal(selectArtworkVariant(playlist,470,2).width,960);
+  assert.equal(selectArtworkVariant(playlist,356,2).width,768);
   assert.equal(selectArtworkVariant(playlist,254,2).width,512);
   assert.equal(selectArtworkVariant({ variants: [{ width: 300 }] },470,2).width,300);
+});
+
+test("track listing cover container establishes positioning context for adaptive and search artwork", () => {
+  const searchCss = fs.readFileSync(new URL("../src/frontend/app/styles/search.css", import.meta.url), "utf8");
+  const artBlock = searchCss.match(/\.search-art\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(artBlock, /position:\s*relative\s*;/);
+  assert.match(searchCss, /\.search-art\s*>\s*img\s*\{[^}]*position:\s*absolute[^}]*inset:\s*0/);
 });
 
 function imageEnvironment(clock) {

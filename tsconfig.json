@@ -23,21 +23,23 @@
     ],
     "paths": {
       "@/*": [
-        "./*"
+        "./src/frontend/*"
       ]
     },
     "allowJs": true
   },
   "include": [
-    "next-env.d.ts",
-    "**/*.ts",
-    "**/*.tsx",
-    ".next/types/**/*.ts",
-    ".next/dev/types/**/*.ts"
+    "src/frontend/next-env.d.ts",
+    "src/frontend/**/*.ts",
+    "src/frontend/**/*.tsx",
+    "src/frontend/.next/types/**/*.ts",
+    "src/frontend/.next/dev/types/**/*.ts"
   ],
   "exclude": [
     "node_modules",
     "docs",
-    "src-tauri/target"
+    "target",
+    "src/target",
+    "src/frontend/out"
   ]
 }

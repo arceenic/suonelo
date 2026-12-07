@@ -4,7 +4,7 @@
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Run qualification only on the current Windows host.' }
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$fixtureRoot = Join-Path $projectRoot 'src-tauri/target/v1.0.13-phase04a-logs/fixtures'
+$fixtureRoot = Join-Path $projectRoot 'target/v1.0.13-phase04a-logs/fixtures'
 New-Item -ItemType Directory -Force -Path $fixtureRoot | Out-Null
 $sources = @(
     @{ File='cover-photo.jpg'; Url='https://static.qobuz.com/images/covers/05/46/0088807234605_600.jpg'; Sha256='03728a3ed014ed31b4df14795c71cfbd71bb07a8efceee2534d8597c4437e8e9'; Credit='Qobuz catalog cover; rights remain with its owner; test-only local input.' },

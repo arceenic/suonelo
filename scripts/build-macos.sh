@@ -147,9 +147,9 @@ const app = require("./package.json");
 const lock = require("./package-lock.json");
 const cargoVersion = file => fs.readFileSync(file, "utf8")
   .match(/name = "suonelo"\r?\nversion = "([^"]+)"/)?.[1];
-const tauri = require("./src-tauri/tauri.conf.json");
-const versions = [lock.version, lock.packages[""].version, cargoVersion("src-tauri/Cargo.toml"),
-  cargoVersion("src-tauri/Cargo.lock"), tauri.version];
+const tauri = require("./tauri.conf.json");
+const versions = [lock.version, lock.packages[""].version, cargoVersion("Cargo.toml"),
+  cargoVersion("Cargo.lock"), tauri.version];
 const [major, minor] = process.versions.node.split(".").map(Number);
 if (process.platform !== "darwin" || process.arch !== expectedArch || major < 20 || (major === 20 && minor < 9)) {
   throw Error("Use native " + expectedArch + " Node satisfying " + app.engines.node);
@@ -161,18 +161,18 @@ console.log("suonelo " + app.version + " using Node " + process.version);
 NODE
 
 # Generated output stays in this checkout. Use a disposable source copy for QA.
-export CARGO_TARGET_DIR="$PWD/src-tauri/target"
+export CARGO_TARGET_DIR="$PWD/target"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 export NEXT_PUBLIC_SUONELO_PLATFORM=darwin
 
 if [[ "$mode" == --app ]]; then
-  [[ -f src-tauri/tauri.macos.conf.json ]] || fail 'The macOS Tauri overlay is missing.'
+  [[ -f tauri.macos.conf.json ]] || fail 'The macOS Tauri overlay is missing.'
   node - <<'NODE'
 const fs = require("node:fs");
-const config = require("./src-tauri/tauri.macos.conf.json");
+const config = require("./tauri.macos.conf.json");
 const icons = config.bundle?.icon || [];
 if (config.bundle?.active !== true || config.bundle?.macOS?.minimumSystemVersion !== "13.0" ||
-    !icons.some(icon => icon.endsWith(".icns") && fs.existsSync("src-tauri/" + icon))) {
+    !icons.some(icon => icon.endsWith(".icns") && fs.existsSync(icon))) {
   throw Error("The macOS overlay must enable bundling, set macOS 13.0 and include a generated ICNS.");
 }
 NODE
@@ -187,10 +187,10 @@ else
   npm run build -- --webpack
 fi
 if [[ "$arch" == "$host_arch" ]]; then
-  cargo test --locked --target "$target" --manifest-path src-tauri/Cargo.toml
+  cargo test --locked --target "$target" --manifest-path Cargo.toml
 else
   printf 'suonelo: cross-compiling %s on %s; compiling tests without executing.\n' "$target" "$host_arch"
-  cargo test --no-run --locked --target "$target" --manifest-path src-tauri/Cargo.toml
+  cargo test --no-run --locked --target "$target" --manifest-path Cargo.toml
 fi
 if [[ "$mode" == --check ]]; then exit 0; fi
 
@@ -205,7 +205,7 @@ version="$(node -p "require('./package.json').version")"
 [[ "$(plist_value LSMinimumSystemVersion)" == "$MACOSX_DEPLOYMENT_TARGET" ]] ||
   fail 'Bundle deployment target differs from the configured floor.'
 [[ "$(plist_value CFBundleIconFile)" == icon.icns ]] &&
-  cmp -s src-tauri/icons/icon.icns "$bundle/Contents/Resources/icon.icns" ||
+  cmp -s src/icons/icon.icns "$bundle/Contents/Resources/icon.icns" ||
   fail 'The bundled icon differs from the configured icon.'
 binary="$bundle/Contents/MacOS/$(plist_value CFBundleExecutable)"
 [[ -x "$binary" && "$(lipo -archs "$binary")" == "$arch" ]] ||

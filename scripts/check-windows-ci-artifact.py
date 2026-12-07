@@ -16,10 +16,12 @@ PRIVATE_PATTERNS = (
     rb"github_pat_[a-z0-9_]{22,}|gh[pousr]_[a-z0-9]{30,}",
 )
 SOURCE_INPUTS = (
-    "app", "components", "lib", "public", "src-tauri/src", "src-tauri/tests", "src-tauri/icons",
-    "src-tauri/capabilities", "src-tauri/tauri.conf.json", "src-tauri/build.rs",
-    "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "package.json",
-    "package-lock.json", "next.config.ts", "postcss.config.mjs", "tsconfig.json",
+    "src/frontend/app", "src/frontend/components", "src/frontend/lib", "src/frontend/public",
+    "src/frontend/next.config.ts", "src/frontend/postcss.config.mjs", "src/frontend/tsconfig.json",
+    "src/backend", "src/tests", "src/icons", "src/capabilities",
+    "tauri.conf.json", "src/build.rs",
+    "Cargo.toml", "Cargo.lock", "package.json",
+    "package-lock.json", "tsconfig.json",
 )
 
 
@@ -139,10 +141,10 @@ def main():
                 for path in payload_files(Path(source)):
                     safe_payload(path, markers)
         elif args.mode == "frontend":
-            if not Path("out/index.html").is_file():
+            if not Path("src/frontend/out/index.html").is_file():
                 raise ValueError("The frontend export is missing its entry point.")
             files = {}
-            for path in payload_files(Path("out")):
+            for path in payload_files(Path("src/frontend/out")):
                 if path.suffix.lower() == ".map":
                     raise ValueError("The frontend export contains a source map.")
                 payload = safe_payload(path, markers)

@@ -41,7 +41,7 @@ jobs:
         run: |
           python scripts/check-windows-ci-artifact.py source
           if ($LASTEXITCODE -ne 0) { throw 'Build input privacy check failed.' }
-          $rust = python -c "import tomllib; print(tomllib.load(open('src-tauri/Cargo.toml', 'rb'))['package']['rust-version'])"
+          $rust = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['rust-version'])"
           if ($LASTEXITCODE -ne 0 -or $rust -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Rust toolchain version.' }
           rustup toolchain install "$rust" --profile minimal --target "$env:RUST_TARGET"
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
@@ -76,7 +76,7 @@ jobs:
 
       - name: Test and compile the Windows binary
         run: |
-          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'src-tauri/target'
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
           $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
           $remaps = [ordered]@{
@@ -93,18 +93,18 @@ jobs:
             }
           }
           $env:CARGO_ENCODED_RUSTFLAGS = ($flags + @('-C', 'debuginfo=0', '-C', 'link-arg=/DEBUG:NONE')) -join [char]31
-          cargo fetch --locked --target "$env:RUST_TARGET" --manifest-path src-tauri/Cargo.toml
+          cargo fetch --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'Locked Rust dependency fetch failed.' }
-          cargo test --release --locked --target "$env:RUST_TARGET" --manifest-path src-tauri/Cargo.toml
+          cargo test --release --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'Windows Rust tests failed.' }
-          cargo build --release --locked --target "$env:RUST_TARGET" --manifest-path src-tauri/Cargo.toml --bin suonelo
+          cargo build --release --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml --bin suonelo
           if ($LASTEXITCODE -ne 0) { throw 'Windows compilation failed.' }
           python scripts/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json" --verify
           if ($LASTEXITCODE -ne 0) { throw 'Embedded frontend verification failed.' }
 
       - name: Verify and stage the executable
         run: |
-          $binary = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target/$env:RUST_TARGET/release/suonelo.exe"
+          $binary = Join-Path $env:GITHUB_WORKSPACE "target/$env:RUST_TARGET/release/suonelo.exe"
           $destination = Join-Path $env:RUNNER_TEMP 'suonelo-artifact'
           New-Item -ItemType Directory -Path $destination | Out-Null
           $stagedExe = Join-Path $destination 'suonelo.exe'
@@ -126,10 +126,10 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid app version.' }
           $peVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($stagedExe).ProductVersion
           if ($peVersion -notin @($version, "$version.0")) { throw 'Executable version differs from package.json.' }
-          ./package-portable.ps1 -OutputRoot $destination
+          ./scripts/package-portable.ps1 -OutputRoot $destination
 
       - name: Verify lockfiles stayed unchanged
-        run: git diff --exit-code HEAD -- package-lock.json src-tauri/Cargo.lock
+        run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
 
       - name: Upload Windows CI artifact
         if: github.event_name != 'pull_request'
@@ -148,4 +148,4 @@ jobs:
         run: |
           cargo install cargo-audit --version 0.22.0 --locked
           if ($LASTEXITCODE -ne 0) { throw 'Rust advisory checker installation failed.' }
-          cargo audit --file src-tauri/Cargo.lock
+          cargo audit --file Cargo.lock

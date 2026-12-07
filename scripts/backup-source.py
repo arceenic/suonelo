@@ -21,7 +21,7 @@ IGNORED_DIRECTORIES = {
     ".git", ".agent-backups", ".aws", ".next", ".venv", "__pycache__", "node_modules",
     "profile-backups",
 }
-IGNORED_ROOT_DIRECTORIES = {"build", "data", "dist", "out", "portable", "target"}
+IGNORED_ROOT_DIRECTORIES = {"build", "data", "dist", "gen", "out", "portable", "target"}
 IGNORED_FILES = {".ds_store", "next-env.d.ts", "credentials.json", "secrets.json", "id_rsa", "id_ed25519"}
 RELEASE_PATTERNS = ("suonelo-*-windows-x64", "suonelo-*-linux-x86_64*", "portable-*")
 PLAN_DIRECTORIES = {"plan", "plans", "planning"}
@@ -63,7 +63,8 @@ def excludes(path, output_path, extra, include_plans):
         IGNORED_DIRECTORIES.intersection(parts)
         or parts[0] in IGNORED_ROOT_DIRECTORIES
         or parts[0].startswith(".source-backup-")
-        or parts[:2] in {("src-tauri", "gen"), ("src-tauri", "target")}
+        or parts[:2] in {("src", "gen"), ("src", "target"), ("src-tauri", "gen"), ("src-tauri", "target")}
+        or parts[:3] == ("src", "frontend", "out")
         or any(fnmatchcase(parts[0], pattern) for pattern in RELEASE_PATTERNS)
     ):
         return True

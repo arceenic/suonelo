@@ -28,32 +28,25 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /app/
-            /components/
-            /lib/
-            /public/
+            /src/frontend/
             /.gitignore
-            /next.config.ts
-            /next-env.d.ts
             /package.json
             /package-lock.json
-            /postcss.config.mjs
             /tsconfig.json
+            /Cargo.toml
+            /Cargo.lock
             /scripts/build-macos.sh
             /scripts/build-macos-stable.py
             /scripts/scan-macos-release-privacy.py
-            /src-tauri/src/
-            /src-tauri/capabilities/
-            /src-tauri/icons/
-            /src-tauri/tests/
-            /src-tauri/build.rs
-            /src-tauri/Cargo.toml
-            /src-tauri/Cargo.lock
-            /src-tauri/deny.toml
-            /src-tauri/tauri.conf.json
-            /src-tauri/tauri.macos.conf.json
+            /src/backend/
+            /src/capabilities/
+            /src/icons/
+            /src/tests/
+            /src/build.rs
+            /src/deny.toml
+            /tauri.conf.json
+            /tauri.macos.conf.json
             /docs/CHANGELOG.md
-            /ASSET-NOTICES.md
             /LICENSE
             /licenses/
 
@@ -68,7 +61,7 @@ jobs:
         id: rust
         run: |
           test "$(uname -m)" = arm64
-          rust_version="$(python3 -c 'import tomllib; print(tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["rust-version"])')"
+          rust_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
           [[ "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           rustup toolchain install "$rust_version" --profile minimal --target "$RUST_TARGET"
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$rust_version" >> "$GITHUB_ENV"
@@ -90,22 +83,22 @@ jobs:
         run: |
           cargo install cargo-deny --version 0.20.2 --locked --root "$RUNNER_TEMP/cargo-deny"
           "$RUNNER_TEMP/cargo-deny/bin/cargo-deny" \
-            --manifest-path "$GITHUB_WORKSPACE/src-tauri/Cargo.toml" \
-            --config "$GITHUB_WORKSPACE/src-tauri/deny.toml" \
+            --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
+            --config "$GITHUB_WORKSPACE/src/deny.toml" \
             --locked --target "$RUST_TARGET" check advisories
 
       - name: Test and bundle the native app
         run: python3 scripts/build-macos-stable.py --cpu amd64
 
       - name: Verify lockfiles stayed unchanged
-        run: git diff --exit-code HEAD -- package-lock.json src-tauri/Cargo.lock
+        run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
 
       - name: Package, verify and launch the app from the unsigned DMG
         id: package
         run: |
           version="$(node -p 'require("./package.json").version')"
           artifact="suonelo-$version-macos-x86_64"
-          app="src-tauri/target/$RUST_TARGET/release/bundle/macos/suonelo.app"
+          app="target/$RUST_TARGET/release/bundle/macos/suonelo.app"
           staging="$(mktemp -d "$RUNNER_TEMP/dmg-source.XXXXXX")"
           mount="$(mktemp -d "$RUNNER_TEMP/dmg-mount.XXXXXX")"
           output="$RUNNER_TEMP/suonelo-release"
@@ -114,7 +107,7 @@ jobs:
           ditto --norsrc --noextattr --noqtn "$app" "$staging/suonelo.app"
           ln -s /Applications "$staging/Applications"
           mkdir "$staging/Notices"
-          cp docs/CHANGELOG.md ASSET-NOTICES.md LICENSE licenses/*.txt "$staging/Notices/"
+          cp docs/CHANGELOG.md licenses/ASSET-NOTICES.md LICENSE licenses/*.txt "$staging/Notices/"
           sync
           hdiutil create -quiet -volname suonelo -fs APFS -srcfolder "$staging" -format UDZO "$dmg"
           hdiutil verify -quiet "$dmg"
