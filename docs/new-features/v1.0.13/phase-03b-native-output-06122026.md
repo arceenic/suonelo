@@ -61,7 +61,7 @@ The tone/sweep region is the stated passband; no claim is made that the converte
 
 ## Validation
 
-Logs are local under `src-tauri/target/v1.0.13-phase03b-logs/`. Command-scoped `CARGO_INCREMENTAL=0` is used for native checks. All native commands target **x86_64-pc-windows-msvc** on the current Windows host.
+Logs are local under `docs/new-features/v1.0.13/log/v1.0.13-phase03b-logs/`. Command-scoped `CARGO_INCREMENTAL=0` is used for native checks. All native commands target **x86_64-pc-windows-msvc** on the current Windows host.
 
 The initial complete combined check set passed: `npm run typecheck`; `npm run build -- --webpack`; `node --test scripts/test-player-contracts.mjs` (6 passed); native `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets`, `cargo test --locked` (247 passed, 13 ignored, 0 failed; 41.69 seconds), and `cargo build --release --locked --bin suonelo` (1 minute 10 seconds), each with the target/manifest arguments above. Focused output checks passed 21 tests. A constructor split's visibility/import error and the adaptive test's initially incomplete nominal-lookahead diagnostic were corrected before these passes; neither tests nor acceptance criteria were weakened.
 

@@ -1,0 +1,12 @@
+{
+  "baseline": 26,
+  "current": 25,
+  "removed": "stream_once argument warning after ReadContext extraction",
+  "relocations": [
+    "tag_and_publish: pipeline.rs -> finalize.rs",
+    "two existing bool assertions: storage/tests.rs -> storage/theme_tests.rs"
+  ],
+  "added": [],
+  "unexplained_missing": [],
+  "status": "PASS"
+}

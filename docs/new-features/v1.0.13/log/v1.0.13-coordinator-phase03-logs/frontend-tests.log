@@ -1,0 +1,38 @@
+✔ initial lifecycle snapshot survives initial publish, newer events beat in-flight reads (57.1595ms)
+✔ hidden startup does no refresh, show reconciles before activation, cleanup cancels late registration (13.1923ms)
+✔ a hanging visibility snapshot cannot delay hide admission and older reads cannot reopen it (11.8768ms)
+✔ failed lifecycle listener reconnects with bounded deadlines and receives later power events (9.7916ms)
+✔ failed initial lifecycle snapshot retries without visibility and healthy state never polls (6.1992ms)
+✔ essential lifecycle retry backs off, cleanup cancels it, and hidden content stays parked (6.6781ms)
+✔ failed initial visibility admission retries before issuing the lifecycle snapshot (7.0773ms)
+✔ partial subscription failure disposes early and late handles, retry recovers and stops fallback (9.3027ms)
+✔ park invalidates old fallback and async subscriptions; wake takes one fresh snapshot (12.2714ms)
+✔ late success after a sibling failure cannot leak a subscription and retries cap their frequency (7.626ms)
+✔ application bootstrap waits for account listener, applies initial state and cleans the session (53.3869ms)
+✔ bootstrap cleanup rejects late startup and folder setup keeps account prompts suppressed (21.2056ms)
+✔ close requests coalesce, preserve the prior prompt, and shut down only after confirmed flush (9.1959ms)
+✔ navigation shortcuts respect modals, interactive targets, view scope and validation ownership (7.8555ms)
+✔ owned Tauri channels unregister immediately on abort and dispose late native success (44.6049ms)
+✔ failed and successful owned subscriptions both release callback/native ownership exactly once (9.5812ms)
+✔ one shared activity observer serves all hooks and cleans both listener surfaces (25.4526ms)
+✔ queue reconciliation rejects old bookmarks, parked snapshots and old-account callbacks (19.2143ms)
+✔ old gap fetch cannot mutate a new queue session or block its missing-event repair (13.0325ms)
+✔ an awake-only new cycle refreshes once, replaces handles and rejects old callbacks and snapshots (12.9772ms)
+✔ player visibility parks UI ticks, refreshes once per activation and keeps one generic subscription (17.9529ms)
+✔ Explore parks requests while preserving warm feed/detail/artwork and ignores old completions (31.2674ms)
+✔ late ticks, track acknowledgements and snapshot publications cannot replace current playback (72.2389ms)
+✔ live volume coalesces latest values into small acknowledgements and persists final once (22.8032ms)
+✔ keyboard and mute actions use the persistent final-volume command (15.0831ms)
+✔ late action and seek replies cannot overwrite a newer track (12.3469ms)
+✔ an old seek completion cannot release a newer seek preview guard (13.0445ms)
+✔ unverified exclusive keeps unity gain while source and unknown output are displayed separately (40.2655ms)
+✔ superseded transport replies stay silent and cannot retire a newer seek preview (11.6307ms)
+✔ paused pinned-output issues retain context and report once until the issue clears (29.3401ms)
+ℹ tests 30
+ℹ suites 0
+ℹ pass 30
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 489.0119

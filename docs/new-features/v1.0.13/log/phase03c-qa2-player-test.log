@@ -1,0 +1,8 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.35s
+     Running unittests src\main.rs (src-tauri\target\x86_64-pc-windows-msvc\debug\deps\suonelo-4d35d6ba1e23d258.exe)
+
+running 1 test
+test player::engine_tests::sleep::wake_output_preferences_keep_device_released_until_explicit_play_at_saved_frame ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.12s
+

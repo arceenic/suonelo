@@ -1,0 +1,12 @@
+{
+  "default": {
+    "baselineWarnings": 47,
+    "currentWarnings": 47,
+    "newWarnings": []
+  },
+  "feature": {
+    "baselineWarnings": 49,
+    "currentWarnings": 47,
+    "newWarnings": []
+  }
+}

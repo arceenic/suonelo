@@ -1,0 +1,210 @@
+{
+  "oversizedFunctions": [],
+  "files": [
+    {
+      "path": "src-tauri/src/app/mod.rs",
+      "lines": 487,
+      "maxFunctionLines": 86
+    },
+    {
+      "path": "src-tauri/src/app/startup.rs",
+      "lines": 261,
+      "maxFunctionLines": 73
+    },
+    {
+      "path": "src-tauri/src/commands/explore.rs",
+      "lines": 62,
+      "maxFunctionLines": 8
+    },
+    {
+      "path": "src-tauri/src/commands/handler.rs",
+      "lines": 96,
+      "maxFunctionLines": 0
+    },
+    {
+      "path": "src-tauri/src/explore/artwork.rs",
+      "lines": 241,
+      "maxFunctionLines": 44
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/diagnostics.rs",
+      "lines": 83,
+      "maxFunctionLines": 58
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/pins.rs",
+      "lines": 82,
+      "maxFunctionLines": 36
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/qualification.rs",
+      "lines": 89,
+      "maxFunctionLines": 75
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/request.rs",
+      "lines": 482,
+      "maxFunctionLines": 84
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/request/priority_tests.rs",
+      "lines": 96,
+      "maxFunctionLines": 87
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/serving.rs",
+      "lines": 140,
+      "maxFunctionLines": 60
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/source.rs",
+      "lines": 79,
+      "maxFunctionLines": 42
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/tests.rs",
+      "lines": 186,
+      "maxFunctionLines": 41
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/tests/concurrency.rs",
+      "lines": 234,
+      "maxFunctionLines": 51
+    },
+    {
+      "path": "src-tauri/src/explore/artwork/tests/persistence.rs",
+      "lines": 324,
+      "maxFunctionLines": 87
+    },
+    {
+      "path": "src-tauri/src/explore/artwork_store.rs",
+      "lines": 336,
+      "maxFunctionLines": 45
+    },
+    {
+      "path": "src-tauri/src/explore/artwork_worker.rs",
+      "lines": 222,
+      "maxFunctionLines": 57
+    },
+    {
+      "path": "src-tauri/src/explore/cache.rs",
+      "lines": 398,
+      "maxFunctionLines": 41
+    },
+    {
+      "path": "src-tauri/src/explore/mod.rs",
+      "lines": 515,
+      "maxFunctionLines": 91
+    },
+    {
+      "path": "src-tauri/src/explore/prefetch.rs",
+      "lines": 227,
+      "maxFunctionLines": 53
+    },
+    {
+      "path": "src-tauri/src/explore/session.rs",
+      "lines": 317,
+      "maxFunctionLines": 45
+    },
+    {
+      "path": "src-tauri/src/explore/tests.rs",
+      "lines": 270,
+      "maxFunctionLines": 91
+    },
+    {
+      "path": "src-tauri/src/main.rs",
+      "lines": 146,
+      "maxFunctionLines": 89
+    },
+    {
+      "path": "src-tauri/src/media/assets/vorbis_cover.rs",
+      "lines": 190,
+      "maxFunctionLines": 40
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/cmyk.rs",
+      "lines": 55,
+      "maxFunctionLines": 45
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/decode.rs",
+      "lines": 182,
+      "maxFunctionLines": 80
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/mod.rs",
+      "lines": 203,
+      "maxFunctionLines": 60
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/orient.rs",
+      "lines": 149,
+      "maxFunctionLines": 72
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/qualification/fixtures.rs",
+      "lines": 179,
+      "maxFunctionLines": 99
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/qualification/load.rs",
+      "lines": 43,
+      "maxFunctionLines": 35
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/qualification/mod.rs",
+      "lines": 200,
+      "maxFunctionLines": 88
+    },
+    {
+      "path": "src-tauri/src/media/explore_artwork/tests.rs",
+      "lines": 370,
+      "maxFunctionLines": 57
+    },
+    {
+      "path": "src-tauri/src/media/jpeg_rows.rs",
+      "lines": 48,
+      "maxFunctionLines": 32
+    },
+    {
+      "path": "src-tauri/src/media/mod.rs",
+      "lines": 522,
+      "maxFunctionLines": 33
+    },
+    {
+      "path": "src-tauri/src/media/thumbnail.rs",
+      "lines": 266,
+      "maxFunctionLines": 40
+    },
+    {
+      "path": "src-tauri/src/media/transfer.rs",
+      "lines": 293,
+      "maxFunctionLines": 83
+    },
+    {
+      "path": "src-tauri/src/media/transfer/qualification.rs",
+      "lines": 107,
+      "maxFunctionLines": 47
+    },
+    {
+      "path": "src-tauri/src/player/artwork_qualification.rs",
+      "lines": 158,
+      "maxFunctionLines": 46
+    },
+    {
+      "path": "src-tauri/src/player/mod.rs",
+      "lines": 292,
+      "maxFunctionLines": 60
+    },
+    {
+      "path": "src-tauri/src/qobuz/explore.rs",
+      "lines": 458,
+      "maxFunctionLines": 73
+    },
+    {
+      "path": "src-tauri/src/storage/mod.rs",
+      "lines": 516,
+      "maxFunctionLines": 57
+    }
+  ]
+}

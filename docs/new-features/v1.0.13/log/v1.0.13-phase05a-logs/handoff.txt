@@ -1,0 +1,11 @@
+Status: Complete / frozen.
+Modified: package-portable.ps1; docs/ASSET-NOTICES.windows.md.
+Added/renamed/deleted source files: none.
+Payload: five existing runtime licenses added, all previous payload retained; Windows notices match root notices.
+Safety: existing stage, ZIP or SHA sidecar causes refusal; no cleanup or overwrite of prior releases.
+Validation: see checks.txt and payload-inventory.json. Windows x64 only. No foreign checks. No application changes or rebuilds in this subtask. No final package created.
+Backup reused as instructed: .agent-backups/20261207T002557Z-full-source-v1.0.13-release-packaging.zip
+SHA256: 91fe8f4dabc528be6c4cb9078c847913fcd44d08cc3ed3bbb97f677efa5f853e
+Coordinator verified 494 files, exact safe/unique membership, all hashes/lengths, isolated restore and live inventory PASS before handoff; all writers frozen.
+Assumption: final release changelog, app QA, package generation, staging and commits remain coordinator-owned.
+No profiles accessed, migrated or deleted. No existing docs or user files changed beyond the two owned files. No staging/commits/pushes.

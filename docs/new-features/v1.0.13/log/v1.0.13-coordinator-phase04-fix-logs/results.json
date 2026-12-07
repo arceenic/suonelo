@@ -1,0 +1,92 @@
+[
+  {
+    "step": "check",
+    "command": [
+      "cargo",
+      "check",
+      "--all-targets",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml"
+    ],
+    "exit": 0,
+    "seconds": 3.42
+  },
+  {
+    "step": "clippy",
+    "command": [
+      "cargo",
+      "clippy",
+      "--all-targets",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--message-format=json"
+    ],
+    "exit": 0,
+    "seconds": 3.56
+  },
+  {
+    "step": "clippy-qualification",
+    "command": [
+      "cargo",
+      "clippy",
+      "--all-targets",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--features",
+      "artwork-qualification",
+      "--message-format=json"
+    ],
+    "exit": 0,
+    "seconds": 3.47
+  },
+  {
+    "step": "tests",
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml"
+    ],
+    "exit": 0,
+    "seconds": 44.33
+  },
+  {
+    "step": "release",
+    "command": [
+      "cargo",
+      "build",
+      "--release",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--bin",
+      "suonelo"
+    ],
+    "exit": 0,
+    "seconds": 3.14
+  },
+  {
+    "step": "diff",
+    "command": [
+      "git",
+      "diff",
+      "--check"
+    ],
+    "exit": 0,
+    "seconds": 0.09
+  }
+]

@@ -1,0 +1,347 @@
+    Checking suonelo v1.0.12 (E:\Documents\sandbox\suonelo-app\src-tauri)
+warning: large size difference between variants
+  --> src\account\mod.rs:60:1
+   |
+60 | / enum FinishedAttempt {
+61 | |     Confirm(ValidationResult),
+   | |     ------------------------- the second-largest variant contains at least 144 bytes
+62 | |     Commit(ValidatedAccount, AccountAttempt),
+   | |     ---------------------------------------- the largest variant contains at least 416 bytes
+63 | | }
+   | |_^ the entire enum is at least 416 bytes
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#large_enum_variant
+   = note: `#[warn(clippy::large_enum_variant)]` on by default
+help: consider boxing the large fields or introducing indirection in some other way to reduce the total size of the enum
+   |
+62 -     Commit(ValidatedAccount, AccountAttempt),
+62 +     Commit(ValidatedAccount, Box<AccountAttempt>),
+   |
+
+warning: this function has too many arguments (8/7)
+   --> src\explore\session.rs:127:5
+    |
+127 | /     pub(super) fn hydrate_feed(
+128 | |         &mut self,
+129 | |         cat: ExploreCategory,
+130 | |         genres: Vec<u32>,
+...   |
+135 | |         now: Instant,
+136 | |     ) {
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+    = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: this function has too many arguments (8/7)
+   --> src\explore\session.rs:162:5
+    |
+162 | /     pub(super) fn store_feed(
+163 | |         &mut self,
+164 | |         cat: ExploreCategory,
+165 | |         genres: Vec<u32>,
+...   |
+170 | |         now: Instant,
+171 | |     ) {
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+   --> src\explore\session.rs:189:5
+    |
+189 | /     pub(super) fn append_feed(
+190 | |         &mut self,
+191 | |         cat: ExploreCategory,
+192 | |         genres: Vec<u32>,
+...   |
+197 | |         now: Instant,
+198 | |     ) {
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: manual `!RangeInclusive::contains` implementation
+  --> src\media\assets\validate.rs:86:8
+   |
+86 |     if len > ART_LIMIT || len < 12 {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `!(12..=ART_LIMIT).contains(&len)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_range_contains
+   = note: `#[warn(clippy::manual_range_contains)]` on by default
+
+warning: this expression creates a reference which is immediately dereferenced by the compiler
+   --> src\media\assets\validate.rs:189:37
+    |
+189 |             ("jpg", jpeg_dimensions(&data))
+    |                                     ^^^^^ help: change this to: `data`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_borrow
+    = note: `#[warn(clippy::needless_borrow)]` on by default
+
+warning: this expression creates a reference which is immediately dereferenced by the compiler
+   --> src\media\assets\validate.rs:214:38
+    |
+214 |             ("webp", webp_dimensions(&data))
+    |                                      ^^^^^ help: change this to: `data`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_borrow
+
+warning: this function has too many arguments (10/7)
+   --> src\media\assets\mod.rs:303:5
+    |
+303 | /     pub async fn prestage_artwork(
+304 | |         &self,
+305 | |         track: &ResolvedTrack,
+306 | |         candidate: &Path,
+...   |
+313 | |         progress: impl Fn(TransferProgress) + Send + Sync,
+314 | |     ) -> Result<(), MediaError> {
+    | |_______________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+   --> src\media\assets\mod.rs:355:5
+    |
+355 | /     pub(super) async fn artwork_for_embedding(
+356 | |         &self,
+357 | |         track: &ResolvedTrack,
+358 | |         directory: &Path,
+...   |
+365 | |         target_format: AudioFormat,
+366 | |     ) -> Result<PathBuf, MediaError> {
+    | |____________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (9/7)
+   --> src\media\assets\mod.rs:425:5
+    |
+425 | /     pub async fn download_artwork(
+426 | |         &self,
+427 | |         track: &ResolvedTrack,
+428 | |         directory: &Path,
+...   |
+434 | |         progress: impl Fn(TransferProgress) + Send + Sync,
+435 | |     ) -> Result<ArtworkOutput, MediaError> {
+    | |__________________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: using `map_err` over `inspect_err`
+   --> src\media\assets\mod.rs:627:16
+    |
+627 |         result.map_err(|error| {
+    |                ^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_inspect
+    = note: `#[warn(clippy::manual_inspect)]` on by default
+help: try
+    |
+627 ~         result.inspect_err(|error| {
+628 |             if error.code == "disk_full" {
+629 |                 transfer.disk_full(error.path.as_deref().unwrap_or(directory));
+630 ~             }
+    |
+
+warning: this function has too many arguments (8/7)
+   --> src\media\assets\mod.rs:693:5
+    |
+693 | /     async fn stream_asset(
+694 | |         &self,
+695 | |         url: &Url,
+696 | |         stage: &super::Stage,
+...   |
+701 | |         progress: &(impl Fn(TransferProgress) + Send + Sync),
+702 | |     ) -> Result<(), MediaError> {
+    | |_______________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+   --> src\media\audio\finalize.rs:181:5
+    |
+181 | /     pub(super) async fn tag_and_publish(
+182 | |         &self,
+183 | |         request: AudioRequest<'_>,
+184 | |         path: &Path,
+...   |
+189 | |         cancel: &CancellationToken,
+190 | |     ) -> Result<bool, MediaError> {
+    | |_________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this `if` statement can be collapsed
+   --> src\media\audio\pipeline.rs:280:13
+    |
+280 | /             if let Some(quality) = existing_quality {
+281 | |                 if let Some(enrichment) =
+282 | |                     self.verify_audio(request, &path, &quality, cancel).await?
+...   |
+295 | |             }
+    | |_____________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+280 ~             if let Some(quality) = existing_quality
+281 ~                 && let Some(enrichment) =
+282 |                     self.verify_audio(request, &path, &quality, cancel).await?
+...
+293 |                     ));
+294 ~                 }
+    |
+
+warning: useless conversion to the same type: `std::path::PathBuf`
+  --> src\media\codec\encoder.rs:78:13
+   |
+78 |             PathBuf::from(parent.canonicalize().map_err(MediaError::disk)?).join(name)
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider removing `PathBuf::from()`: `parent.canonicalize().map_err(MediaError::disk)?`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#useless_conversion
+   = note: `#[warn(clippy::useless_conversion)]` on by default
+
+warning: using `chunks_exact` with a constant chunk size
+  --> src\media\codec\rice.rs:59:28
+   |
+59 |     let mut chunks = bytes.chunks_exact(8);
+   |                            ^^^^^^^^^^^^^^^
+   |
+help: consider using `as_chunks::<8>()` instead
+  --> src\media\codec\rice.rs:59:28
+   |
+59 |     let mut chunks = bytes.chunks_exact(8);
+   |                            ^^^^^^^^^^^^^^^
+   = note: you can access the chunks using `chunks.0.iter()`, and the remainder using `chunks.1`
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#chunks_exact_to_as_chunks
+   = note: `#[warn(clippy::chunks_exact_to_as_chunks)]` on by default
+
+warning: the loop variable `order` is used to index `sums`
+   --> src\media\codec\rice.rs:376:18
+    |
+376 |     for order in 1..=max_fixed {
+    |                  ^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+    |
+376 -     for order in 1..=max_fixed {
+376 +     for (order, <item>) in sums.iter_mut().enumerate().take(max_fixed + 1).skip(1) {
+    |
+
+warning: this function has too many arguments (8/7)
+  --> src\media\playlist.rs:15:5
+   |
+15 | /     pub async fn write_playlist(
+16 | |         &self,
+17 | |         title: &str,
+18 | |         playlist_id: &str,
+...  |
+23 | |         cancel: &CancellationToken,
+24 | |     ) -> Result<PathBuf, MediaError> {
+   | |____________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this method chain can be written more clearly with `if .. else ..`
+   --> src\media\template\mod.rs:441:25
+    |
+441 |           let disc_dirs = (total_discs > 1)
+    |  _________________________^
+442 | |             .then(|| {
+443 | |                 (1..=total_discs)
+444 | |                     .map(|disc| (disc, album_root.join(format!("Disc {disc}"))))
+445 | |                     .collect()
+446 | |             })
+447 | |             .unwrap_or_default();
+    | |________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#obfuscated_if_else
+    = note: `#[warn(clippy::obfuscated_if_else)]` on by default
+help: try
+    |
+441 ~         let disc_dirs = if total_discs > 1 { {
+442 +                 (1..=total_discs)
+443 +                     .map(|disc| (disc, album_root.join(format!("Disc {disc}"))))
+444 +                     .collect()
+445 ~             } } else { Default::default() };
+    |
+
+warning: redundant reference in `format!` argument
+  --> src\qobuz\hosted.rs:53:87
+   |
+53 |         let callback = Url::parse(&format!("http://localhost:43871/suonelo/qobuz/{}", &*state))
+   |                                                                                       ^^^^^^^ help: remove the redundant `&`: `*state`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#useless_borrows_in_formatting
+   = note: `#[warn(clippy::useless_borrows_in_formatting)]` on by default
+
+warning: redundant reference in `format!` argument
+  --> src\qobuz\hosted.rs:82:58
+   |
+82 |         let label = format!("{SIGN_IN_WINDOW_PREFIX}{}", &*self.state);
+   |                                                          ^^^^^^^^^^^^ help: remove the redundant `&`: `*self.state`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#useless_borrows_in_formatting
+
+warning: manual checked division
+   --> src\queue\telemetry.rs:179:16
+    |
+179 |             if total == 0 {
+    |                ^^^^^^^^^^ check performed here
+...
+182 |                 (progress.received.saturating_mul(100) / total).min(99) as u8
+    |                 ----------------------------------------------- division performed here
+    |
+    = help: consider using `checked_div`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_checked_ops
+    = note: `#[warn(clippy::manual_checked_ops)]` on by default
+
+warning: `suonelo` (bin "suonelo") generated 22 warnings (run `cargo clippy --fix --bin "suonelo" -p suonelo -- ` to apply 9 suggestions)
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\search\tests.rs:392:5
+    |
+392 |     detail_pages.total = Some(0);
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `search::Candidates { total: Some(0), ..Default::default() }` and removing relevant reassignments
+   --> src\search\tests.rs:391:5
+    |
+391 |     let mut detail_pages = Candidates::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#field_reassign_with_default
+    = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: used `assert_eq!` with a literal bool
+  --> src\storage\theme_tests.rs:40:13
+   |
+40 |             assert_eq!(saved.output.tags["qobuzAlbumId"], false);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#bool_assert_comparison
+   = note: `#[warn(clippy::bool_assert_comparison)]` on by default
+help: replace it with `assert!(..)`
+   |
+40 -             assert_eq!(saved.output.tags["qobuzAlbumId"], false);
+40 +             assert!(!saved.output.tags["qobuzAlbumId"]);
+   |
+
+warning: used `assert_eq!` with a literal bool
+  --> src\storage\theme_tests.rs:41:13
+   |
+41 |             assert_eq!(saved.output.tags["qobuzTrackId"], true);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#bool_assert_comparison
+help: replace it with `assert!(..)`
+   |
+41 -             assert_eq!(saved.output.tags["qobuzTrackId"], true);
+41 +             assert!(saved.output.tags["qobuzTrackId"]);
+   |
+
+warning: `suonelo` (bin "suonelo" test) generated 25 warnings (22 duplicates) (run `cargo clippy --fix --bin "suonelo" -p suonelo --tests -- ` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.22s

@@ -1,0 +1,12 @@
+{
+  "status": "PASS",
+  "message_count": 47,
+  "unique_diagnostic_count": 25,
+  "added": [],
+  "missing": [],
+  "baseline_changes": [
+    "Removed stream_once too_many_arguments (src/media/mod.rs:403) by ReadContext extraction",
+    "Moved tag_and_publish too_many_arguments src/media/audio/pipeline.rs:546 -> src/media/audio/finalize.rs",
+    "Moved two bool_assert_comparison diagnostics storage/tests.rs -> storage/theme_tests.rs; exact tests/module names preserved"
+  ]
+}

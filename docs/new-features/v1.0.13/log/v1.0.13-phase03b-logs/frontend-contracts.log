@@ -1,0 +1,16 @@
+✔ late ticks, track acknowledgements and snapshot publications cannot replace current playback (62.659ms)
+✔ live volume coalesces latest values into small acknowledgements and persists final once (18.7754ms)
+✔ keyboard and mute actions use the persistent final-volume command (12.943ms)
+✔ late action and seek replies cannot overwrite a newer track (10.9612ms)
+✔ an old seek completion cannot release a newer seek preview guard (11.22ms)
+✔ unverified exclusive keeps unity gain while source and unknown output are displayed separately (36.9717ms)
+✔ superseded transport replies stay silent and cannot retire a newer seek preview (13.7978ms)
+✔ paused pinned-output issues retain context and report once until the issue clears (28.3255ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 458.0238

@@ -1,0 +1,13 @@
+   Compiling suonelo v1.0.12 (E:\Documents\sandbox\suonelo-app\src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 26.34s
+     Running unittests src\main.rs (src-tauri\target\x86_64-pc-windows-msvc\debug\deps\suonelo-eaa2198fa587daa4.exe)
+
+running 5 tests
+test queue::journal::tests::journal_keeps_pause_playlist_membership_and_original_row_ids ... ok
+test queue::journal::tests::checkpoint_strips_query_credentials_and_restores_track_order_and_completed_rows ... ok
+test queue::journal::tests::older_captured_checkpoint_cannot_overwrite_a_later_user_cancel ... ok
+test queue::journal::tests::clean_shutdown_and_late_writer_do_not_resurrect_queue_history ... ok
+test queue::journal::tests::restore_rejects_wrong_account_and_a_queue_cleared_after_capture ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 287 filtered out; finished in 0.03s
+

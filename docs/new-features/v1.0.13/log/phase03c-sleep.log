@@ -1,0 +1,16 @@
+   Compiling suonelo v1.0.12 (E:\Documents\sandbox\suonelo-app\src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.89s
+     Running unittests src\main.rs (src-tauri\target\x86_64-pc-windows-msvc\debug\deps\suonelo-eaa2198fa587daa4.exe)
+
+running 8 tests
+test queue::tests::sleep::user_cancel_wins_over_sleep_recovery ... ok
+test queue::tests::sleep::suspended_attempt_preserves_completed_files_and_user_pause ... ok
+test lifecycle::tests::completed_bound_work_retires_all_linkers_without_sleep_or_shutdown ... ok
+test queue::tests::sleep::admitted_but_drive_or_connection_blocked_work_has_no_periodic_deadline ... ok
+test queue::tests::sleep::only_verified_publication_can_settle_old_cycle_and_it_settles_once ... ok
+test player::engine_tests::sleep::sleep_ack_waits_for_superseded_open_to_release_its_native_handle ... ok
+test player::engine_tests::sleep::paused_fractional_millisecond_origin_survives_unknown_query_at_suspend ... ok
+test player::engine_tests::sleep::sleep_retains_heard_frame_three_after_final_query_fails_and_wake_stays_silent ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 279 filtered out; finished in 0.47s
+

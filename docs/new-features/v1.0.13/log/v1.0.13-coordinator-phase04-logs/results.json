@@ -1,0 +1,158 @@
+[
+  {
+    "step": "frontend-build",
+    "command": [
+      "npm.cmd",
+      "run",
+      "build"
+    ],
+    "exit": 0,
+    "seconds": 5.98
+  },
+  {
+    "step": "typecheck",
+    "command": [
+      "npm.cmd",
+      "run",
+      "typecheck"
+    ],
+    "exit": 0,
+    "seconds": 2.28
+  },
+  {
+    "step": "frontend-tests",
+    "command": [
+      "node",
+      "--test",
+      "scripts/test-player-contracts.mjs",
+      "scripts/test-activity-recovery.mjs",
+      "scripts/test-frontend-lifecycle.mjs",
+      "scripts/test-app-orchestration.mjs",
+      "scripts/test-explore-artwork.mjs",
+      "scripts/test-explore-cache.mjs"
+    ],
+    "exit": 0,
+    "seconds": 0.59
+  },
+  {
+    "step": "native-check",
+    "command": [
+      "cargo",
+      "check",
+      "--all-targets",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml"
+    ],
+    "exit": 0,
+    "seconds": 19.94
+  },
+  {
+    "step": "clippy",
+    "command": [
+      "cargo",
+      "clippy",
+      "--all-targets",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--message-format=json"
+    ],
+    "exit": 0,
+    "seconds": 13.23
+  },
+  {
+    "step": "clippy-qualification",
+    "command": [
+      "cargo",
+      "clippy",
+      "--all-targets",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--features",
+      "artwork-qualification",
+      "--message-format=json"
+    ],
+    "exit": 0,
+    "seconds": 12.67
+  },
+  {
+    "step": "native-tests",
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml"
+    ],
+    "exit": 0,
+    "seconds": 74.03
+  },
+  {
+    "step": "prepare-qualification",
+    "command": [
+      "pwsh.exe",
+      "-NoProfile",
+      "-File",
+      "scripts/prepare-artwork-qualification.ps1"
+    ],
+    "exit": 0,
+    "seconds": 1.39
+  },
+  {
+    "step": "artwork-qualification",
+    "command": [
+      "cargo",
+      "test",
+      "--release",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--features",
+      "artwork-qualification",
+      "production_artwork_release_qualification",
+      "--",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "seconds": 86.77
+  },
+  {
+    "step": "release",
+    "command": [
+      "cargo",
+      "build",
+      "--release",
+      "--locked",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--bin",
+      "suonelo"
+    ],
+    "exit": 0,
+    "seconds": 66.02
+  },
+  {
+    "step": "diff-check",
+    "command": [
+      "git",
+      "diff",
+      "--check"
+    ],
+    "exit": 0,
+    "seconds": 0.09
+  }
+]

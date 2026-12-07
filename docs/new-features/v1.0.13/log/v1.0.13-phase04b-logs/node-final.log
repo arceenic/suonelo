@@ -1,0 +1,48 @@
+✔ initial lifecycle snapshot survives initial publish, newer events beat in-flight reads (62.2181ms)
+✔ hidden startup does no refresh, show reconciles before activation, cleanup cancels late registration (14.445ms)
+✔ a hanging visibility snapshot cannot delay hide admission and older reads cannot reopen it (13.928ms)
+✔ failed lifecycle listener reconnects with bounded deadlines and receives later power events (10.2842ms)
+✔ failed initial lifecycle snapshot retries without visibility and healthy state never polls (8.534ms)
+✔ essential lifecycle retry backs off, cleanup cancels it, and hidden content stays parked (9.5268ms)
+✔ failed initial visibility admission retries before issuing the lifecycle snapshot (10.6561ms)
+✔ partial subscription failure disposes early and late handles, retry recovers and stops fallback (10.6008ms)
+✔ park invalidates old fallback and async subscriptions; wake takes one fresh snapshot (10.5537ms)
+✔ late success after a sibling failure cannot leak a subscription and retries cap their frequency (8.1423ms)
+✔ application bootstrap waits for account listener, applies initial state and cleans the session (57.4427ms)
+✔ bootstrap cleanup rejects late startup and folder setup keeps account prompts suppressed (27.6492ms)
+✔ close requests coalesce, preserve the prior prompt, and shut down only after confirmed flush (11.5891ms)
+✔ navigation shortcuts respect modals, interactive targets, view scope and validation ownership (9.1282ms)
+✔ slot selection uses actual width, capped DPR, source clamp and both aspect ratios (63.8226ms)
+✔ image load retries finite bursts, pauses hidden work, disposes callbacks and rejects stale load (14.7639ms)
+✔ slot observes width and density, retains same-owner replacement, invalidates account/item ownership (11.7537ms)
+✔ artwork deduplicates, rejects late generations including finally, clears account ownership and releases detail (77.5779ms)
+✔ artwork evicts oldest unpinned encoded bytes and bounds recent entry count while keeping warm/near priority (30.1914ms)
+✔ failed artwork retries briefly only while near and awake, then stops without healthy idle timers (12.0645ms)
+✔ category selection paints the correct first page synchronously, refreshes stale data and rejects superseded replies (37.7414ms)
+✔ old genre-empty replies cannot hide or redirect the newer canonical filter (27.9018ms)
+✔ five category metadata pages are keyed by account and canonical genres without retaining additional pages (4.4183ms)
+✔ detail Back restores the shelf scroll/focus anchor and closes its native pin without replacing the long feed (22.2857ms)
+✔ owned Tauri channels unregister immediately on abort and dispose late native success (60.7478ms)
+✔ failed and successful owned subscriptions both release callback/native ownership exactly once (12.8382ms)
+✔ one shared activity observer serves all hooks and cleans both listener surfaces (26.7606ms)
+✔ queue reconciliation rejects old bookmarks, parked snapshots and old-account callbacks (19.4001ms)
+✔ old gap fetch cannot mutate a new queue session or block its missing-event repair (11.8251ms)
+✔ an awake-only new cycle refreshes once, replaces handles and rejects old callbacks and snapshots (13.8319ms)
+✔ player visibility parks UI ticks, refreshes once per activation and keeps one generic subscription (19.8401ms)
+✔ Explore parks requests while preserving warm feed/detail/artwork and ignores old completions (44.2584ms)
+✔ late ticks, track acknowledgements and snapshot publications cannot replace current playback (79.8075ms)
+✔ live volume coalesces latest values into small acknowledgements and persists final once (22.246ms)
+✔ keyboard and mute actions use the persistent final-volume command (14.2142ms)
+✔ late action and seek replies cannot overwrite a newer track (12.7614ms)
+✔ an old seek completion cannot release a newer seek preview guard (14.7864ms)
+✔ unverified exclusive keeps unity gain while source and unknown output are displayed separately (40.1533ms)
+✔ superseded transport replies stay silent and cannot retire a newer seek preview (12.9304ms)
+✔ paused pinned-output issues retain context and report once until the issue clears (29.5776ms)
+ℹ tests 40
+ℹ suites 0
+ℹ pass 40
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 550.0606

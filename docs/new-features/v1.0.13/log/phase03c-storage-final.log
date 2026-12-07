@@ -1,0 +1,12 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.53s
+     Running unittests src\main.rs (src-tauri\target\x86_64-pc-windows-msvc\debug\deps\suonelo-4d35d6ba1e23d258.exe)
+
+running 5 tests
+test storage::tests::suonelo_theme_tests::journal_policy_supports_wal_truncate_and_fallback ... ok
+test storage::tests::suonelo_theme_tests::default_home_confirm_exit_and_player_settings_persist_and_repair ... ok
+test storage::tests::suonelo_theme_tests::shared_theme_wins_and_invalid_shared_values_repair_once ... ok
+test storage::tests::suonelo_theme_tests::connection_repairs_persist_once_and_keep_explicit_preferences ... ok
+test storage::tests::suonelo_theme_tests::legacy_theme_conversion_is_revision_checked_and_preserves_other_settings ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 290 filtered out; finished in 0.11s
+

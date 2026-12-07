@@ -1,0 +1,41 @@
+✔ initial lifecycle snapshot survives initial publish, newer events beat in-flight reads (54.5506ms)
+✔ hidden startup does no refresh, show reconciles before activation, cleanup cancels late registration (15.3883ms)
+✔ a hanging visibility snapshot cannot delay hide admission and older reads cannot reopen it (12.0038ms)
+✔ failed lifecycle listener reconnects with bounded deadlines and receives later power events (10.053ms)
+✔ failed initial lifecycle snapshot retries without visibility and healthy state never polls (6.8983ms)
+✔ essential lifecycle retry backs off, cleanup cancels it, and hidden content stays parked (7.5406ms)
+✔ failed initial visibility admission retries before issuing the lifecycle snapshot (6.7375ms)
+✔ partial subscription failure disposes early and late handles, retry recovers and stops fallback (9.5844ms)
+✔ park invalidates old fallback and async subscriptions; wake takes one fresh snapshot (9.2542ms)
+✔ late success after a sibling failure cannot leak a subscription and retries cap their frequency (7.5377ms)
+✔ application bootstrap waits for account listener, applies initial state and cleans the session (52.4148ms)
+✔ bootstrap cleanup rejects late startup and folder setup keeps account prompts suppressed (24.8214ms)
+✔ close requests coalesce, preserve the prior prompt, and shut down only after confirmed flush (11.0943ms)
+✔ navigation shortcuts respect modals, interactive targets, view scope and validation ownership (8.4112ms)
+✔ slot selection uses actual width, capped DPR, source clamp and both aspect ratios (48.5319ms)
+✔ image load retries finite bursts, pauses hidden work, disposes callbacks and rejects stale load (11.943ms)
+✔ slot observes width and density, retains same-owner replacement, invalidates account/item ownership (11.4152ms)
+✔ owned Tauri channels unregister immediately on abort and dispose late native success (44.0163ms)
+✔ failed and successful owned subscriptions both release callback/native ownership exactly once (9.099ms)
+✔ one shared activity observer serves all hooks and cleans both listener surfaces (26.2965ms)
+✔ queue reconciliation rejects old bookmarks, parked snapshots and old-account callbacks (19.2669ms)
+✔ old gap fetch cannot mutate a new queue session or block its missing-event repair (12.0879ms)
+✔ an awake-only new cycle refreshes once, replaces handles and rejects old callbacks and snapshots (13.9211ms)
+✔ player visibility parks UI ticks, refreshes once per activation and keeps one generic subscription (18.1671ms)
+✔ Explore parks requests while preserving warm feed/detail/artwork and ignores old completions (30.0286ms)
+✔ late ticks, track acknowledgements and snapshot publications cannot replace current playback (76.9541ms)
+✔ live volume coalesces latest values into small acknowledgements and persists final once (22.5447ms)
+✔ keyboard and mute actions use the persistent final-volume command (13.2696ms)
+✔ late action and seek replies cannot overwrite a newer track (12.1558ms)
+✔ an old seek completion cannot release a newer seek preview guard (13.0412ms)
+✔ unverified exclusive keeps unity gain while source and unknown output are displayed separately (38.4782ms)
+✔ superseded transport replies stay silent and cannot retire a newer seek preview (11.3239ms)
+✔ paused pinned-output issues retain context and report once until the issue clears (26.9241ms)
+ℹ tests 33
+ℹ suites 0
+ℹ pass 33
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 488.5609

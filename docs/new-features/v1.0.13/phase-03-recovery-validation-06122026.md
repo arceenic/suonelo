@@ -18,7 +18,7 @@ Two formal QA returns to Phase 03C were resolved: newly crossed test-function si
 
 ## Independent validation
 
-Final logs: `src-tauri/target/v1.0.13-coordinator-phase03-qa2-logs/`. Native commands used `CARGO_INCREMENTAL=0`, `--target x86_64-pc-windows-msvc`, `--manifest-path src-tauri/Cargo.toml` and `--locked`. The shipping Windows frontend export was built before native embedding; no frontend input changed during the final Rust-only QA return.
+Final logs: `docs/new-features/v1.0.13/log/v1.0.13-coordinator-phase03-qa2-logs/`. Native commands used `CARGO_INCREMENTAL=0`, `--target x86_64-pc-windows-msvc`, `--manifest-path src-tauri/Cargo.toml` and `--locked`. The shipping Windows frontend export was built before native embedding; no frontend input changed during the final Rust-only QA return.
 
 | Check | Actual result |
 | --- | --- |

@@ -16,7 +16,7 @@ Baseline revision: `eb4d6d97d6bdab9f73b71d37151d228bfe4ce8eb` (application 1.0.1
 | `cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --bin suonelo` | Passed; Windows x64 release executable built, 2 minutes 18 seconds. |
 | `node scripts/check-ux.mjs` | Could not complete: both sandboxed and unsandboxed runs stalled without reporting any assertion result and were stopped. No browser baseline pass is claimed. |
 
-There is no configured JavaScript lint script or frontend test runner in `package.json`. Clippy and TypeScript are the available configured/static checks; the existing browser harness is recorded separately above. Native check, lint, test and build logs are retained locally under `src-tauri/target/v1.0.13-baseline-logs/`.
+There is no configured JavaScript lint script or frontend test runner in `package.json`. Clippy and TypeScript are the available configured/static checks; the existing browser harness is recorded separately above. Native check, lint, test and build logs are retained locally under `docs/new-features/v1.0.13/log/v1.0.13-baseline-logs/`.
 
 ## Starting state and backup
 

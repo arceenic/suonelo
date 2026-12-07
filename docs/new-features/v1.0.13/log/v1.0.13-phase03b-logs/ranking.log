@@ -1,0 +1,10 @@
+   Compiling suonelo v1.0.12 (E:\Documents\sandbox\suonelo-app\src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 28.87s
+     Running unittests src\main.rs (src-tauri\target\x86_64-pc-windows-msvc\debug\deps\suonelo-10ea2b42cdf727f5.exe)
+
+running 2 tests
+test player::output::negotiation::tests::ranking_preserves_precision_then_native_rate_then_rate_family ... ok
+test player::output::negotiation::tests::exact_requires_known_equal_order_and_proven_decoder_precision ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 258 filtered out; finished in 0.00s
+

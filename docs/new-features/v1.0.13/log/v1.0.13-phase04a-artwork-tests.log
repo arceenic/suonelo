@@ -1,0 +1,44 @@
+   Compiling fast_image_resize v6.2.0
+   Compiling suonelo v1.0.12 (E:\Documents\sandbox\suonelo-app\src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 33.72s
+     Running unittests src\main.rs (src-tauri\target\x86_64-pc-windows-msvc\debug\deps\suonelo-e3267cf9a87998f3.exe)
+
+running 13 tests
+test media::explore_artwork::tests::alpha_uses_the_existing_black_matte_and_animation_uses_first_displayed_frame ... ok
+
+thread 'qobuz::explore::tests::parses_albums_playlists_strips_html_and_validates_artwork_urls' (54476) panicked at src\qobuz\explore.rs:430:9:
+assertion `left == right` failed
+  left: Some("https://static.qobuz.com/img/rect-mini.jpg")
+ right: Some("https://static.qobuz.com/img/rect-hires.jpg")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test qobuz::explore::tests::parses_albums_playlists_strips_html_and_validates_artwork_urls ... FAILED
+test media::explore_artwork::tests::non_srgb_icc_is_converted_before_black_matte ... ok
+test media::explore_artwork::tests::validation_precedes_pixel_allocation_and_retains_both_source_classes ... ok
+test queue::tests::artwork_rows_follow_the_delivered_release_without_changing_audio_or_booklet_evidence ... ok
+
+thread 'explore::tests::sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categories' (51188) panicked at src\explore\tests.rs:257:19:
+called `Option::unwrap()` on a `None` value
+test explore::tests::sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categories ... FAILED
+test media::explore_artwork::tests::orientation_is_applied_before_width_clamping ... ok
+test player::tests::live_volume_skips_disk_persist_and_track_artwork_reads_embedded_cover ... ok
+test explore::artwork::tests::serving_handler_returns_only_active_membership_bytes_and_invalidates_sessions ... ok
+
+thread 'explore::artwork::tests::complete_sets_are_atomic_cancel_safe_revision_ordered_and_account_scoped' (37148) panicked at src\explore\artwork\tests.rs:43:55:
+assertion `left == right` failed
+  left: 3
+ right: 4
+test explore::artwork::tests::complete_sets_are_atomic_cancel_safe_revision_ordered_and_account_scoped ... FAILED
+test explore::artwork::tests::publication_storage_failure_preserves_prior_set ... ok
+test media::explore_artwork::tests::complete_ladders_clamp_preserve_aspect_and_deduplicate ... ok
+test media::assets::tests::artwork_cache_encodes_oversized_cover_once_across_five_tracks ... ok
+
+failures:
+
+failures:
+    explore::artwork::tests::complete_sets_are_atomic_cancel_safe_revision_ordered_and_account_scoped
+    explore::tests::sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categories
+    qobuz::explore::tests::parses_albums_playlists_strips_html_and_validates_artwork_urls
+
+test result: FAILED. 10 passed; 3 failed; 0 ignored; 0 measured; 294 filtered out; finished in 18.53s
+
+error: test failed, to rerun pass `--bin suonelo`

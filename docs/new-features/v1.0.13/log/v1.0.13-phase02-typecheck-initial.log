@@ -1,0 +1,5 @@
+
+> suonelo@1.0.12 typecheck
+> tsc --noEmit
+
+components/player-controls.tsx(120,24): error TS2304: Cannot find name 'bitPerfectActive'.

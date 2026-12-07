@@ -4,7 +4,7 @@ Current operating system: **Windows x64**. Intended release: **1.0.13**. This re
 
 ## Independent checks
 
-Logs are retained locally in `src-tauri/target/v1.0.13-coordinator-engine-logs/`. Frontend export completed before native checks. Native commands used command-scoped `CARGO_INCREMENTAL=0`, `--target x86_64-pc-windows-msvc` and `--manifest-path src-tauri/Cargo.toml`. Frontend build used `NEXT_PUBLIC_SUONELO_PLATFORM=win32` and `NEXT_TELEMETRY_DISABLED=1`.
+Logs are retained locally in `docs/new-features/v1.0.13/log/v1.0.13-coordinator-engine-logs/`. Frontend export completed before native checks. Native commands used command-scoped `CARGO_INCREMENTAL=0`, `--target x86_64-pc-windows-msvc` and `--manifest-path src-tauri/Cargo.toml`. Frontend build used `NEXT_PUBLIC_SUONELO_PLATFORM=win32` and `NEXT_TELEMETRY_DISABLED=1`.
 
 | Command | Actual result |
 | --- | --- |
