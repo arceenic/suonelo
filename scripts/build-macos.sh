@@ -102,7 +102,7 @@ if [[ "$mode" == --smoke-mounted ]]; then
   awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print > "/dev/stderr"; bad=1 } END { exit bad }' <<< "$libraries"
 
   # A fresh profile uses an isolated database, webview session and Keychain account.
-  profile="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch}"
+  profile="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch//_/-}"
   profile_dir="$HOME/Library/Application Support/com.suonelo.desktop/qa/$profile"
   test ! -e "$profile_dir"
   smoke="$(mktemp -d "$RUNNER_TEMP/dmg-smoke.XXXXXX")"
