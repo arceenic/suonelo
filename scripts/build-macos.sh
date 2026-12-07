@@ -4,12 +4,15 @@ set -euo pipefail
 
 fail() { printf 'suonelo: %s\n' "$*" >&2; exit 1; }
 usage() {
-  printf 'Usage: %s [--cpu amd64|arm64] [--check | --app | --smoke-mounted APP]\n' "${0##*/}"
+  printf 'Usage: %s [--cpu amd64|arm64] [--check | --app | --smoke-mounted APP] [--skip-frontend-setup] [--release-tests | --skip-tests]\n' "${0##*/}"
 }
 
 mode=""
 cpu_override=""
 smoke_bundle=""
+skip_frontend_setup=0
+release_tests=0
+skip_tests=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h)
@@ -36,6 +39,20 @@ while [[ $# -gt 0 ]]; do
       mode=--smoke-mounted
       smoke_bundle="$2"
       shift 2
+      ;;
+    --skip-frontend-setup)
+      skip_frontend_setup=1
+      shift
+      ;;
+    --release-tests)
+      [[ $skip_tests -eq 0 ]] || { usage >&2; exit 2; }
+      release_tests=1
+      shift
+      ;;
+    --skip-tests)
+      [[ $release_tests -eq 0 ]] || { usage >&2; exit 2; }
+      skip_tests=1
+      shift
       ;;
     *)
       usage >&2
@@ -85,7 +102,7 @@ if [[ "$mode" == --smoke-mounted ]]; then
   awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print > "/dev/stderr"; bad=1 } END { exit bad }' <<< "$libraries"
 
   # A fresh profile uses an isolated database, webview session and Keychain account.
-  profile="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+  profile="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch}"
   profile_dir="$HOME/Library/Application Support/com.suonelo.desktop/qa/$profile"
   test ! -e "$profile_dir"
   smoke="$(mktemp -d "$RUNNER_TEMP/dmg-smoke.XXXXXX")"
@@ -128,7 +145,11 @@ SWIFT
 fi
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-for tool in node npm rustc cargo rustup xcode-select xcrun file lipo otool codesign shasum; do
+required_tools=(rustc cargo rustup xcode-select xcrun file lipo otool codesign shasum)
+if [[ $skip_frontend_setup -eq 0 || "$mode" == --app ]]; then
+  required_tools=(node npm "${required_tools[@]}")
+fi
+for tool in "${required_tools[@]}"; do
   command -v "$tool" >/dev/null || fail "Missing tool: $tool"
 done
 xcode-select -p >/dev/null
@@ -140,7 +161,8 @@ xcrun --sdk macosx --find clang >/dev/null
   fail "Rust must run with host $host_target."
 rustup target list --installed | grep -Fx "$target" >/dev/null ||
   fail "Install $target with rustup."
-node - "$host_node_arch" <<'NODE'
+if [[ $skip_frontend_setup -eq 0 ]]; then
+  node - "$host_node_arch" <<'NODE'
 const fs = require("node:fs");
 const expectedArch = process.argv[2];
 const app = require("./package.json");
@@ -159,6 +181,7 @@ if (versions.some(version => version !== app.version)) {
 }
 console.log("suonelo " + app.version + " using Node " + process.version);
 NODE
+fi
 
 # Generated output stays in this checkout. Use a disposable source copy for QA.
 export CARGO_TARGET_DIR="$PWD/target"
@@ -178,19 +201,36 @@ if (config.bundle?.active !== true || config.bundle?.macOS?.minimumSystemVersion
 NODE
 fi
 
-npm ci --include=optional
-npm run typecheck
-if [[ "$mode" == --app ]]; then
-  # Tauri exports the frontend via beforeBuildCommand. Sign locally after bundling.
-  npm run tauri -- build --target "$target" --bundles app --no-sign -- --locked
+if [[ $skip_frontend_setup -eq 1 ]]; then
+  [[ -f src/frontend/out/index.html ]] || fail 'Prebuilt frontend export is missing at src/frontend/out/index.html.'
+  if [[ "$mode" == --app ]]; then
+    npm run tauri -- build --target "$target" --bundles app --no-sign --config '{"build":{"beforeBuildCommand":null}}' -- --locked
+  fi
 else
-  npm run build -- --webpack
+  npm ci --include=optional
+  npm run typecheck
+  if [[ "$mode" == --app ]]; then
+    # Tauri exports the frontend via beforeBuildCommand. Sign locally after bundling.
+    npm run tauri -- build --target "$target" --bundles app --no-sign -- --locked
+  else
+    npm run build -- --webpack
+  fi
 fi
-if [[ "$arch" == "$host_arch" ]]; then
-  cargo test --locked --target "$target" --manifest-path Cargo.toml
-else
-  printf 'suonelo: cross-compiling %s on %s; compiling tests without executing.\n' "$target" "$host_arch"
-  cargo test --no-run --locked --target "$target" --manifest-path Cargo.toml
+if [[ $skip_tests -eq 0 ]]; then
+  if [[ "$arch" == "$host_arch" ]]; then
+    if [[ $release_tests -eq 1 ]]; then
+      cargo test --release --locked --target "$target" --manifest-path Cargo.toml
+    else
+      cargo test --locked --target "$target" --manifest-path Cargo.toml
+    fi
+  else
+    printf 'suonelo: cross-compiling %s on %s; compiling tests without executing.\n' "$target" "$host_arch"
+    if [[ $release_tests -eq 1 ]]; then
+      cargo test --release --no-run --locked --target "$target" --manifest-path Cargo.toml
+    else
+      cargo test --no-run --locked --target "$target" --manifest-path Cargo.toml
+    fi
+  fi
 fi
 if [[ "$mode" == --check ]]; then exit 0; fi
 

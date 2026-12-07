@@ -1,6 +1,11 @@
 name: Windows CI
 
-on: workflow_call
+on:
+  workflow_call:
+    inputs:
+      package_release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +23,7 @@ env:
 jobs:
   build:
     name: Build Windows (x64)
-    runs-on: avrea-windows-latest-8-vcpu
+    runs-on: avrea-windows-latest-4-vcpu
     timeout-minutes: 60
     env:
       WINDOWS_ARCH: x64
@@ -30,17 +35,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node.js
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+      - name: Download prebuilt Windows frontend export and license notices
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          node-version: '24'
-          architecture: x64
-          package-manager-cache: false
+          name: frontend-win32
+          path: ${{ runner.temp }}/win32-frontend
+
+      - name: Stage prebuilt frontend export
+        run: |
+          $frontendOut = Join-Path $env:GITHUB_WORKSPACE 'src/frontend/out'
+          if (Test-Path -LiteralPath $frontendOut) {
+            Remove-Item -LiteralPath $frontendOut -Recurse -Force
+          }
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'win32-frontend/out') -Destination (Join-Path $env:GITHUB_WORKSPACE 'src/frontend') -Recurse -Force
+          if (-not (Test-Path -LiteralPath (Join-Path $frontendOut 'index.html') -PathType Leaf)) {
+            throw 'Prebuilt Windows frontend export is missing index.html.'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'win32-frontend/FRONTEND-LICENSES.txt') -PathType Leaf)) {
+            throw 'Prebuilt Windows FRONTEND-LICENSES.txt is missing.'
+          }
 
       - name: Check build inputs and install the Rust target
         run: |
           python scripts/check-windows-ci-artifact.py source
           if ($LASTEXITCODE -ne 0) { throw 'Build input privacy check failed.' }
+          python scripts/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend privacy check failed.' }
           $rust = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['rust-version'])"
           if ($LASTEXITCODE -ne 0 -or $rust -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Rust toolchain version.' }
           rustup toolchain install "$rust" --profile minimal --target "$env:RUST_TARGET"
@@ -57,24 +77,9 @@ jobs:
           sccache --start-server
           if ($LASTEXITCODE -ne 0) { throw 'Failed to start sccache server.' }
 
-      - name: Check locked frontend dependencies and export the UI
-        run: |
-          npm ci --no-audit
-          if ($LASTEXITCODE -ne 0) { throw 'Locked npm installation failed.' }
-          npm ls --all
-          if ($LASTEXITCODE -ne 0) { throw 'Installed npm dependency tree is invalid.' }
-          npm run build -- --webpack
-          if ($LASTEXITCODE -ne 0) { throw 'Frontend export failed.' }
-          npm run typecheck
-          if ($LASTEXITCODE -ne 0) { throw 'TypeScript check failed.' }
-          python scripts/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json"
-          if ($LASTEXITCODE -ne 0) { throw 'Frontend privacy check failed.' }
-
-      - name: Report npm advisories
-        continue-on-error: true
-        run: npm audit --audit-level=low --registry=https://registry.npmjs.org
-
       - name: Test and compile the Windows binary
+        env:
+          PACKAGE_RELEASE: ${{ inputs.package_release }}
         run: |
           $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
@@ -93,16 +98,17 @@ jobs:
             }
           }
           $env:CARGO_ENCODED_RUSTFLAGS = ($flags + @('-C', 'debuginfo=0', '-C', 'link-arg=/DEBUG:NONE')) -join [char]31
-          cargo fetch --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml
-          if ($LASTEXITCODE -ne 0) { throw 'Locked Rust dependency fetch failed.' }
           cargo test --release --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'Windows Rust tests failed.' }
-          cargo build --release --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml --bin suonelo
-          if ($LASTEXITCODE -ne 0) { throw 'Windows compilation failed.' }
+          if ($env:PACKAGE_RELEASE -eq 'true') {
+            cargo build --release --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml --bin suonelo
+            if ($LASTEXITCODE -ne 0) { throw 'Windows compilation failed.' }
+          }
           python scripts/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json" --verify
           if ($LASTEXITCODE -ne 0) { throw 'Embedded frontend verification failed.' }
 
       - name: Verify and stage the executable
+        if: ${{ inputs.package_release }}
         run: |
           $binary = Join-Path $env:GITHUB_WORKSPACE "target/$env:RUST_TARGET/release/suonelo.exe"
           $destination = Join-Path $env:RUNNER_TEMP 'suonelo-artifact'
@@ -126,13 +132,13 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid app version.' }
           $peVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($stagedExe).ProductVersion
           if ($peVersion -notin @($version, "$version.0")) { throw 'Executable version differs from package.json.' }
-          ./scripts/package-portable.ps1 -OutputRoot $destination
+          ./scripts/package-portable.ps1 -OutputRoot $destination -FrontendLicensesPath (Join-Path $env:RUNNER_TEMP 'win32-frontend/FRONTEND-LICENSES.txt')
 
       - name: Verify lockfiles stayed unchanged
         run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
 
       - name: Upload Windows CI artifact
-        if: github.event_name != 'pull_request'
+        if: ${{ inputs.package_release }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-package
@@ -142,10 +148,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Report Rust advisories
-        if: ${{ !cancelled() && env.RUSTUP_TOOLCHAIN != '' }}
+      - name: Show sccache statistics
+        if: always()
+        run: sccache --show-stats
         continue-on-error: true
-        run: |
-          cargo install cargo-audit --version 0.22.0 --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Rust advisory checker installation failed.' }
-          cargo audit --file Cargo.lock

@@ -1,0 +1,147 @@
+name: macOS CI
+
+on:
+  workflow_call:
+    inputs:
+      package_release:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+  NEXT_TELEMETRY_DISABLED: '1'
+  CARGO_INCREMENTAL: '0'
+  RUSTC_WRAPPER: sccache
+
+jobs:
+  build:
+    name: Build macOS (arm64 + x86_64)
+    runs-on: avrea-macos-latest-8-vcpu
+    timeout-minutes: 60
+    steps:
+      - name: Check out build inputs
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/frontend/
+            /.gitignore
+            /package.json
+            /package-lock.json
+            /tsconfig.json
+            /Cargo.toml
+            /Cargo.lock
+            /scripts/build-macos.sh
+            /scripts/build-macos-stable.py
+            /scripts/package-macos-dmg.sh
+            /scripts/scan-macos-release-privacy.py
+            /src/backend/
+            /src/capabilities/
+            /src/icons/
+            /src/tests/
+            /src/build.rs
+            /tauri.conf.json
+            /tauri.macos.conf.json
+            /docs/CHANGELOG.md
+            /LICENSE
+            /licenses/
+
+      - name: Download prebuilt macOS frontend export
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: frontend-darwin
+          path: src/frontend/out
+
+      - name: Verify downloaded frontend export
+        run: test -f src/frontend/out/index.html
+
+      - name: Install the native Rust toolchain
+        env:
+          PACKAGE_RELEASE: ${{ inputs.package_release }}
+        run: |
+          test "$(uname -m)" = arm64
+          rust_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
+          [[ "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$PACKAGE_RELEASE" == "true" ]]; then
+            rustup toolchain install "$rust_version" --profile minimal \
+              --target aarch64-apple-darwin --target x86_64-apple-darwin
+          else
+            rustup toolchain install "$rust_version" --profile minimal \
+              --target aarch64-apple-darwin
+          fi
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$rust_version" >> "$GITHUB_ENV"
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: 'v0.18.0'
+
+      - name: Start sccache server
+        run: sccache --start-server
+
+      - name: Run native arm64 release tests (fast PR/branch check)
+        if: ${{ !inputs.package_release }}
+        run: python3 scripts/build-macos-stable.py --check --cpu arm64 --skip-frontend-setup --release-tests
+
+      - name: Set up native Node.js for Tauri bundling
+        if: ${{ inputs.package_release }}
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          architecture: arm64
+          package-manager-cache: false
+
+      - name: Install Tauri CLI dependencies
+        if: ${{ inputs.package_release }}
+        run: npm ci --include=optional --no-audit
+
+      - name: Build and test native macOS arm64 bundle
+        if: ${{ inputs.package_release }}
+        run: python3 scripts/build-macos-stable.py --app --cpu arm64 --skip-frontend-setup --release-tests
+
+      - name: Build macOS x86_64 bundle (reusing host proc-macros and frontend)
+        if: ${{ inputs.package_release }}
+        run: python3 scripts/build-macos-stable.py --app --cpu amd64 --skip-frontend-setup --skip-tests
+
+      - name: Verify lockfiles stayed unchanged
+        run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
+
+      - name: Package, verify, and smoke-test unsigned arm64 DMG
+        if: ${{ inputs.package_release }}
+        run: bash scripts/package-macos-dmg.sh --cpu arm64 --output-dir "$RUNNER_TEMP/suonelo-release-arm64"
+
+      - name: Package, verify, and smoke-test unsigned x86_64 DMG
+        if: ${{ inputs.package_release }}
+        run: bash scripts/package-macos-dmg.sh --cpu amd64 --output-dir "$RUNNER_TEMP/suonelo-release-x86_64"
+
+      - name: Upload verified arm64 DMG and checksum
+        if: ${{ inputs.package_release }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mac-arm64-package
+          path: ${{ runner.temp }}/suonelo-release-arm64/
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload verified x86_64 DMG and checksum
+        if: ${{ inputs.package_release }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mac-intel-package
+          path: ${{ runner.temp }}/suonelo-release-x86_64/
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Show sccache statistics
+        if: always()
+        run: sccache --show-stats || true

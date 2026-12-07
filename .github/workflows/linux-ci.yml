@@ -1,6 +1,11 @@
 name: Linux CI
 
-on: workflow_call
+on:
+  workflow_call:
+    inputs:
+      package_release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +24,7 @@ env:
 jobs:
   build:
     name: Build Linux (x86-64)
-    runs-on: avrea-ubuntu-22.04-8-vcpu-16gb
+    runs-on: avrea-ubuntu-22.04-4-vcpu-8gb
     timeout-minutes: 60
 
     steps:
@@ -28,21 +33,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node.js
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+      - name: Download prebuilt Linux frontend export
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          node-version: '24'
-          architecture: x64
-          package-manager-cache: false
+          name: frontend-linux
+          path: src/frontend/out
+
+      - name: Verify downloaded frontend export
+        run: test -f src/frontend/out/index.html
 
       - name: Install native development libraries and the Rust toolchain
+        env:
+          PACKAGE_RELEASE: ${{ inputs.package_release }}
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential libwebkit2gtk-4.1-dev \
             libxdo-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev libasound2-dev desktop-file-utils gnome-keyring dbus
           rust=$(sed -nE 's/^rust-version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml)
           test -n "$rust"
-          rustup toolchain install "$rust" --profile minimal --target "$RUST_TARGET" --component rustfmt --component clippy
+          if [[ "$PACKAGE_RELEASE" == "true" ]]; then
+            rustup toolchain install "$rust" --profile minimal --target "$RUST_TARGET"
+          else
+            rustup toolchain install "$rust" --profile minimal --target "$RUST_TARGET" --component clippy
+          fi
           echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
 
       - name: Set up sccache
@@ -53,44 +66,38 @@ jobs:
       - name: Start sccache server
         run: sccache --start-server
 
-      - name: Install locked frontend dependencies and export the UI
+      - name: Validate Linux Clippy and debug tests
+        if: ${{ !inputs.package_release }}
         run: |
-          npm ci --no-audit
-          npm ls --all
-          npm run build -- --webpack
-          npm run typecheck
-
-      - name: Audit npm dependencies
-        run: npm audit --audit-level=high --registry=https://registry.npmjs.org
-
-      - name: Audit Rust dependencies
-        run: |
-          cargo install cargo-deny --version 0.20.2 --locked --root "$RUNNER_TEMP/cargo-deny"
-          "$RUNNER_TEMP/cargo-deny/bin/cargo-deny" --manifest-path Cargo.toml \
-            --config src/deny.linux.toml --locked --target "$RUST_TARGET" check advisories
-
-      - name: Report repository-wide Rust formatting
-        continue-on-error: true # The pre-port tree already has formatting differences.
-        run: cargo fmt --manifest-path Cargo.toml -- --check
-
-      - name: Validate Linux formatting, Clippy, and tests
-        run: |
-          rustfmt --edition 2024 --check src/backend/vault/linux.rs src/backend/account/linux.rs
           cargo clippy --manifest-path Cargo.toml --locked --target "$RUST_TARGET" --all-targets
           cargo test --manifest-path Cargo.toml --locked --target "$RUST_TARGET"
-
-      - name: Test against an isolated Secret Service provider
-        run: |
           bash scripts/test-linux-keyring.sh --restart cargo test --manifest-path Cargo.toml \
             --locked --target "$RUST_TARGET" vault::linux::tests::isolated_provider_lifecycle -- --ignored --exact
 
-      - name: Build the Linux release and Debian package
+      - name: Set up Node.js for Tauri bundling
+        if: ${{ inputs.package_release }}
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Install Tauri CLI dependencies
+        if: ${{ inputs.package_release }}
+        run: npm ci --no-audit
+
+      - name: Test, build release, and bundle Debian package
+        if: ${{ inputs.package_release }}
         run: |
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/build/source --remap-path-prefix=$RUNNER_TEMP=/build/temp --remap-path-prefix=$HOME=/build/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/build/rustup -C debuginfo=0"
-          npm run tauri -- build --target "$RUST_TARGET" --no-bundle -- --locked
-          npm run tauri -- bundle --target "$RUST_TARGET" --bundles deb
+          cargo test --release --manifest-path Cargo.toml --locked --target "$RUST_TARGET"
+          bash scripts/test-linux-keyring.sh --restart cargo test --release --manifest-path Cargo.toml \
+            --locked --target "$RUST_TARGET" vault::linux::tests::isolated_provider_lifecycle -- --ignored --exact
+          npm run tauri -- build --target "$RUST_TARGET" --bundles deb \
+            --config '{"build":{"beforeBuildCommand":null}}' -- --locked
 
       - name: Verify and checksum the Debian package
+        if: ${{ inputs.package_release }}
         run: |
           git diff --exit-code HEAD -- package-lock.json Cargo.lock
           version=$(node -p 'require("./package.json").version')
@@ -104,8 +111,14 @@ jobs:
           sha256sum -c "$package.sha256"
 
       - name: Upload the verified Debian package
+        if: ${{ inputs.package_release }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: linux-package
           path: ${{ runner.temp }}/suonelo-linux-release/
+          retention-days: 7
           if-no-files-found: error
+
+      - name: Show sccache statistics
+        if: always()
+        run: sccache --show-stats || true

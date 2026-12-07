@@ -22,4 +22,7 @@ env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
 env["CFLAGS"] = "-ffile-prefix-map=" + str(home) + "=/build/home"
 env["CXXFLAGS"] = env["CFLAGS"]
 env["NEXT_TELEMETRY_DISABLED"] = "1"
-subprocess.run(["bash", "scripts/build-macos.sh", "--app", *sys.argv[1:]], cwd=root, env=env, check=True)
+args = sys.argv[1:]
+if not any(arg in ("--check", "--app", "--smoke-mounted") for arg in args):
+    args = ["--app", *args]
+subprocess.run(["bash", "scripts/build-macos.sh", *args], cwd=root, env=env, check=True)

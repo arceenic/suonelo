@@ -1,22 +1,225 @@
 name: Compile and release
-on: [push, pull_request, workflow_dispatch]
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+    paths-ignore:
+      - 'AGENTS.md'
+      - '.agents/**'
+      - '.impeccable/**'
+  pull_request:
+    branches: [master]
+    paths-ignore:
+      - 'AGENTS.md'
+      - '.agents/**'
+      - '.impeccable/**'
+  workflow_dispatch:
+    inputs:
+      release_packages:
+        description: 'Build full release packages (ZIP, DEB, and separate arm64/x86_64 DMGs)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: compile-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
+  preflight:
+    name: Preflight checks and frontend exports
+    runs-on: avrea-ubuntu-22.04-4-vcpu-8gb
+    timeout-minutes: 20
+    outputs:
+      package_release: ${{ steps.mode.outputs.package_release }}
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Determine build mode
+        id: mode
+        shell: bash
+        env:
+          RELEASE_PACKAGES: ${{ inputs.release_packages }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]] ||
+             [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${RELEASE_PACKAGES}" == "true" ]]; then
+            echo "package_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "package_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Verify synchronized application versions
+        shell: bash
+        run: |
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const app = require("./package.json");
+          const lock = require("./package-lock.json");
+          const cargoVersion = file => fs.readFileSync(file, "utf8")
+            .match(/name = "suonelo"\r?\nversion = "([^"]+)"/)?.[1];
+          const tauri = require("./tauri.conf.json");
+          const versions = [
+            lock.version,
+            lock.packages[""].version,
+            cargoVersion("Cargo.toml"),
+            cargoVersion("Cargo.lock"),
+            tauri.version,
+          ];
+          if (!/^\d+\.\d+\.\d+$/.test(app.version)) {
+            throw Error("Invalid application version: " + app.version);
+          }
+          if (versions.some(version => version !== app.version)) {
+            throw Error("Synchronize the application version across manifests and lockfiles.");
+          }
+          console.log("Verified suonelo version " + app.version);
+          NODE
+
+      - name: Install locked frontend dependencies, typecheck, and audit npm
+        shell: bash
+        run: |
+          npm ci --no-audit
+          npm ls --all
+          npm run typecheck
+          npm audit --audit-level=high --registry=https://registry.npmjs.org
+
+      - name: Export static frontends and Windows license notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          for platform in linux win32 darwin; do
+            rm -rf src/frontend/out src/frontend/.next
+            NEXT_PUBLIC_SUONELO_PLATFORM="$platform" npm run build -- --webpack
+            test -f src/frontend/out/index.html
+            if [[ "$platform" == "win32" ]]; then
+              dest="$RUNNER_TEMP/frontends/win32/out"
+            else
+              dest="$RUNNER_TEMP/frontends/$platform"
+            fi
+            mkdir -p "$dest"
+            cp -a src/frontend/out/. "$dest/"
+          done
+
+          node - "$RUNNER_TEMP/frontends/win32/FRONTEND-LICENSES.txt" <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const pkg = require("./package.json");
+          const lines = [];
+          for (const dep of Object.keys(pkg.dependencies)) {
+            const modDir = path.join("node_modules", dep);
+            const meta = JSON.parse(fs.readFileSync(path.join(modDir, "package.json"), "utf8"));
+            lines.push(`${dep} ${meta.version}`);
+            const entries = fs.readdirSync(modDir, { withFileTypes: true })
+              .filter(entry => entry.isFile() && /^(license|licence|copying|notice)(\.|$)/i.test(entry.name))
+              .sort((a, b) => a.name.localeCompare(b.name));
+            if (entries.length === 0) {
+              lines.push(`Declared license: ${meta.license ?? ""}`);
+            } else {
+              for (const entry of entries) {
+                lines.push(fs.readFileSync(path.join(modDir, entry.name), "utf8").replace(/\r?\n$/, ""));
+              }
+            }
+            lines.push("");
+          }
+          fs.writeFileSync(process.argv[2], lines.join("\n") + "\n", "utf8");
+          NODE
+          test -s "$RUNNER_TEMP/frontends/win32/FRONTEND-LICENSES.txt"
+
+      - name: Upload Linux frontend export
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: frontend-linux
+          path: ${{ runner.temp }}/frontends/linux/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload Windows frontend export and license notices
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: frontend-win32
+          path: ${{ runner.temp }}/frontends/win32/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload macOS frontend export
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: frontend-darwin
+          path: ${{ runner.temp }}/frontends/darwin/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Install Rust toolchain for metadata and formatting checks
+        shell: bash
+        run: |
+          rust=$(sed -nE 's/^rust-version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml)
+          test -n "$rust"
+          rustup toolchain install "$rust" --profile minimal --component rustfmt
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+
+      - name: Audit Rust dependencies for all targets with prebuilt cargo-deny
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cargo-deny"
+          curl --fail --silent --show-error --location \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/cargo-deny" --strip-components=1
+          deny="$RUNNER_TEMP/cargo-deny/cargo-deny"
+          "$deny" --manifest-path Cargo.toml --config src/deny.linux.toml --locked --target x86_64-unknown-linux-gnu check advisories
+          for target in x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin; do
+            "$deny" --manifest-path Cargo.toml --config src/deny.toml --locked --target "$target" check advisories
+          done
+
+      - name: Check Linux Rust formatting
+        shell: bash
+        run: rustfmt --edition 2024 --check src/backend/vault/linux.rs src/backend/account/linux.rs
+
+      - name: Report repository-wide Rust formatting
+        continue-on-error: true # The pre-port tree already has formatting differences.
+        shell: bash
+        run: cargo fmt --manifest-path Cargo.toml -- --check
+
+      - name: Verify lockfiles stayed unchanged
+        shell: bash
+        run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
+
   windows:
+    needs: [preflight]
     uses: ./.github/workflows/windows-ci.yml
-  macos-intel:
-    uses: ./.github/workflows/macos-intel.yml
-  macos-arm:
-    uses: ./.github/workflows/macos-arm.yml
+    with:
+      package_release: ${{ needs.preflight.outputs.package_release == 'true' }}
+
+  macos:
+    needs: [preflight]
+    uses: ./.github/workflows/macos-ci.yml
+    with:
+      package_release: ${{ needs.preflight.outputs.package_release == 'true' }}
+
   linux:
+    needs: [preflight]
     uses: ./.github/workflows/linux-ci.yml
+    with:
+      package_release: ${{ needs.preflight.outputs.package_release == 'true' }}
+
   release:
-    needs: [windows, macos-intel, macos-arm, linux]
+    needs: [windows, macos, linux]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: avrea-ubuntu-latest-8-vcpu
+    runs-on: avrea-ubuntu-22.04-4-vcpu-8gb
     concurrency: release-${{ github.ref }}
     permissions:
       contents: write

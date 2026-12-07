@@ -1,4 +1,7 @@
-param([string]$OutputRoot = (Split-Path -Parent $PSScriptRoot))
+param(
+    [string]$OutputRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$FrontendLicensesPath = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $appRoot = Split-Path -Parent $PSScriptRoot
@@ -36,17 +39,24 @@ $files = [ordered]@{
     'CHANGELOG.md' = (Join-Path $appRoot 'docs/CHANGELOG.md')
     'README.md' = (Join-Path $appRoot 'README.md')
 }
-$frontendNotices = foreach ($dependency in (Get-Content -Raw -LiteralPath (Join-Path $appRoot 'package.json') | ConvertFrom-Json).dependencies.PSObject.Properties.Name) {
-    $module = Join-Path $appRoot "node_modules/$dependency"
-    $metadata = Get-Content -Raw -LiteralPath (Join-Path $module 'package.json') | ConvertFrom-Json
-    "$dependency $($metadata.version)"
-    $notices = Get-ChildItem -LiteralPath $module -File | Where-Object { $_.Name -match '^(license|licence|copying|notice)(\.|$)' }
-    if ($notices.Count -eq 0) { "Declared license: $($metadata.license)" }
-    foreach ($notice in $notices) { Get-Content -Raw -LiteralPath $notice.FullName }
-    ""
-}
 $frontendPath = Join-Path $stage 'FRONTEND-LICENSES.txt'
-$frontendNotices | Set-Content -Encoding utf8 -LiteralPath $frontendPath
+if ($FrontendLicensesPath) {
+    if (-not (Test-Path -LiteralPath $FrontendLicensesPath -PathType Leaf)) {
+        throw "Pre-generated frontend license notice file was not found: $FrontendLicensesPath"
+    }
+    Copy-Item -LiteralPath $FrontendLicensesPath -Destination $frontendPath -Force
+} else {
+    $frontendNotices = foreach ($dependency in (Get-Content -Raw -LiteralPath (Join-Path $appRoot 'package.json') | ConvertFrom-Json).dependencies.PSObject.Properties.Name) {
+        $module = Join-Path $appRoot "node_modules/$dependency"
+        $metadata = Get-Content -Raw -LiteralPath (Join-Path $module 'package.json') | ConvertFrom-Json
+        "$dependency $($metadata.version)"
+        $notices = Get-ChildItem -LiteralPath $module -File | Where-Object { $_.Name -match '^(license|licence|copying|notice)(\.|$)' }
+        if ($notices.Count -eq 0) { "Declared license: $($metadata.license)" }
+        foreach ($notice in $notices) { Get-Content -Raw -LiteralPath $notice.FullName }
+        ""
+    }
+    $frontendNotices | Set-Content -Encoding utf8 -LiteralPath $frontendPath
+}
 $archiveFiles = foreach ($name in $files.Keys) {
     $path = Join-Path $stage $name
     Copy-Item -LiteralPath $files[$name] -Destination $path -Force
