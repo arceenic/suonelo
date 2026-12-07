@@ -1,5 +1,31 @@
 # suonelo changelog
 
+## [1.0.13] - 2026-12-07
+
+### Added
+
+- [win] Added display-sized Explore JPEG artwork with automatic density selection, separate playlist card/detail images, and offline cache migration.
+
+### Changed
+
+- [win] Kept warm Explore category pages available while bounding artwork and inactive feed/detail retention and preserving cached pagination.
+- [win] Displayed accepted client and physical output formats separately, with clear converted, fallback, and unverified playback reasons.
+
+### Fixed
+
+- [win] Preserved the heard playback position on suspend, released audio ownership, and restored playback paused on wake.
+- [win] Recovered unfinished transfers after wake without discarding completed files or receipts, while parking idle and hidden speculative work.
+- [win] Fixed 16-bit PCM widening, stale seek/output changes, and processed volume handoff.
+
+Windows x64 validation: production export/release build, typecheck, 40 frontend tests and 317 native tests passed; 13 existing native tests remain ignored. Clippy introduced no new diagnostics. The tested artwork workload stayed below 250 ms per complete set. Physical audio/power and rendered memory/latency qualification remain open. macOS and Linux: Not verified (other OS).
+
+### Note
+
+- These are unsigned binaries, your system may try to block it from executing. When prompted on Windows, click **Run Anyway**. On macOS go to Settings > Privacy & Security then scroll down to find **suonelo** and click **Open anyway**.
+- There is a known issue with Windows wherein RTSS may cause webview2 to crash, as a workaround open up RTSS profile editor, add the executable file and set the app detection level to *None*.
+- Each release will come with corresponding packages for Windows, macOS and Linux builds. Cross-check with SHA256SUMS.txt to verify your downloads.
+
+
 ## [1.0.12] - 2026-12-01
 
 ### Added
