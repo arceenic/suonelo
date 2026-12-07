@@ -1,1 +1,60 @@
 /target/
+
+# ==============================
+# macOS
+# ==============================
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.DocumentRevisions-V100
+.TemporaryItems
+.VolumeIcon.icns
+.AppleDB
+.AppleDesktop
+.apdisk
+Icon?
+
+# ==============================
+# Windows
+# ==============================
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+System Volume Information/
+*.stackdump
+
+# ==============================
+# Linux
+# ==============================
+*~
+.directory
+.Trash-*
+.nfs*
+.fuse_hidden*
+
+# ==============================
+# Documentation
+# ==============================
+/docs/*
+!/docs/ASSET-NOTICES.windows.md
+!/docs/changelog.md
+
+# ==============================
+# Project files
+# ==============================
+/.agent-backups/*
+/.agents/*
+/suonelo-v[0-9]*-win-*/
+/suonelo-v[0-9]*-macos-*/
+/suonelo-v[0-9]*-linux-*/
+/scripts/test-*.mjs
+/scripts/__pycache__/
+/scripts/helpers/*
+/scripts/prepare-*.ps1
