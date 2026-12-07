@@ -37,7 +37,11 @@ def verify(package):
             "usr/share/doc/suonelo/ASSET-NOTICES.md",
             "usr/share/doc/suonelo/changelog.gz",
             "usr/share/doc/suonelo/copyright",
-            *(f"usr/share/doc/suonelo/licenses/{license.name}" for license in (root / "licenses").glob("*.txt")),
+            *(
+                f"usr/share/doc/suonelo/licenses/{license.name}"
+                for license in (root / "licenses").iterdir()
+                if license.is_file() and license.suffix in {".txt", ".md"}
+            ),
         }
         icons = {f"usr/share/icons/hicolor/{size}x{size}/apps/suonelo.png" for size in [32, 128, 256]}
         require(files == expected | icons, f"Unexpected Debian package contents: {sorted(files ^ (expected | icons))}")
