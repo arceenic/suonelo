@@ -1,6 +1,0 @@
-e83915266e3ee89a71261c2d884f2672b17987cf
-arceenic <361954788+arceenic@users.noreply.github.com>
-arceenic <361954788+arceenic@users.noreply.github.com>
-docs: record 1.0.13 delivery and usage report
-Document the Windows 1.0.13 package, passing software validation, phase inventories and verified local commits, with full-source backup hashes, exploration and token accounting, and explicitly outstanding hardware, rendered and other-OS qualification. Preserve the prior changelog history and owner inputs; no push.
-
