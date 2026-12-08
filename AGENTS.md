@@ -46,4 +46,4 @@ This supersedes the former affected-agent-generated-files-only rule. A snapshot 
 
 ## suonelo identity and workspace
 
-The current app is lowercase **suonelo** and the canonical root is `~/Users/farouksusulan/my scripts/suonelo-staging`. Active docs, changelogs, templates, project-local dependencies and builds live under this root.
+The current app is lowercase **suonelo** and the canonical root is `/suonelo-app/`. Active docs, changelogs, templates, project-local dependencies and builds live under this root.
