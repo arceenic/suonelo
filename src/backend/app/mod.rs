@@ -306,7 +306,7 @@ impl App {
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn restore_linux_vault(&self, retry: bool) -> Result<()> {
+    pub async fn restore_linux_vault(&self, retry: bool) -> crate::error::Result<()> {
         let _operation = self.vault_operations.lock().await;
         let profile = {
             let mut state = self.state();

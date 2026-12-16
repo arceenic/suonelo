@@ -77,7 +77,7 @@ async fn token_download_recovers_the_signer_and_accepts_a_labeled_preview() {
                 }
                 assert_eq!(endpoint, "track/getFileUrl");
                 if credentials.app_secret == "test-secret" {
-                    return Err(crate::qobuz::api_failure(
+                    return Err(crate::qobuz::response::api_failure(
                         reqwest::StatusCode::BAD_REQUEST,
                         &json!({"message":"Invalid request signature"}),
                         credentials,

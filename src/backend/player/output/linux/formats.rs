@@ -74,7 +74,7 @@ pub(super) fn configure(
 
 fn configure_base_hw(
     pcm: &PCM,
-    req: &OutputRequest,
+    channels: u16,
     rate: u32,
     format: Format,
     direct: bool,
@@ -83,7 +83,7 @@ fn configure_base_hw(
     let params = HwParams::any(pcm).map_err(fail)?;
     params.set_rate_resample(!direct).map_err(fail)?;
     params.set_access(Access::RWInterleaved).map_err(fail)?;
-    params.set_channels(u32::from(req.channels)).map_err(fail)?;
+    params.set_channels(u32::from(channels)).map_err(fail)?;
     params.set_format(format).map_err(fail)?;
     params.set_rate(rate, ValueOr::Nearest).map_err(fail)?;
     Ok(params)
@@ -99,7 +99,7 @@ fn apply_hw_params(
     let target_period = ((i64::from(rate) / 100).max(64)) as Frames;
     let try_bounded = (|| -> Result<(), String> {
         let fail = |e| format!("ALSA hw_params: {e}");
-        let params = configure_base_hw(pcm, req, rate, format, direct)?;
+        let params = configure_base_hw(pcm, req.channels, rate, format, direct)?;
         let period = params
             .set_period_size_near(target_period, ValueOr::Nearest)
             .map_err(fail)?;
@@ -121,7 +121,7 @@ fn apply_hw_params(
     for periods in [3_u32, 2, 4] {
         let attempt = (|| -> Result<(), String> {
             let fail = |e| format!("ALSA hw_params: {e}");
-            let params = configure_base_hw(pcm, req, rate, format, direct)?;
+            let params = configure_base_hw(pcm, req.channels, rate, format, direct)?;
             params
                 .set_periods(periods, ValueOr::Nearest)
                 .map_err(fail)?;

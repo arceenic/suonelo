@@ -1,6 +1,6 @@
 use super::callback::CallbackState;
 use super::render::CoreAudioSink;
-use super::{GLOBAL, addr, ca, cat, get_prop, get_prop_vec};
+use super::{GLOBAL, OUTPUT, addr, ca, cat, get_prop, get_prop_vec};
 use crate::player::dto::{FormatEvidence, PcmAlignment, PcmFormatDto, PcmRepresentation};
 use crate::player::output::{OutputRequest, PcmTarget};
 use objc2_audio_toolbox as at;

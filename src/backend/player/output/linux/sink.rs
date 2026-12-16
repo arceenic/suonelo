@@ -53,7 +53,8 @@ impl AudioSink for AlsaSink {
                 break;
             }
             self.pack_staging(frames, accepted, count, volume);
-            match self.pcm.io_bytes().writei(&self.staging[..count * stride]) {
+            let write_result = self.pcm.io_bytes().writei(&self.staging[..count * stride]);
+            match write_result {
                 Ok(n) => {
                     accepted += n;
                     self.submitted += n as u64;
@@ -138,7 +139,8 @@ impl AudioSink for AlsaSink {
             if Instant::now() >= deadline {
                 return Err("ALSA processed fade-out timed out".into());
             }
-            match self.pcm.io_bytes().writei(&self.fade[offset * stride..]) {
+            let write_result = self.pcm.io_bytes().writei(&self.fade[offset * stride..]);
+            match write_result {
                 Ok(frames) => offset += frames,
                 Err(e) if e.errno() == libc::EAGAIN => {
                     self.wait(&not_cancelled, false)?;
