@@ -13,12 +13,16 @@ pub(crate) struct Registration {
     handle: HPOWERNOTIFY,
     context: Arc<Lifecycle>,
 }
-// The registration is process-wide; Win32 serializes unregister against callbacks.
+// SAFETY: The registration is process-wide; Win32 serializes unregister against callbacks.
 unsafe impl Send for Registration {}
+// SAFETY: `Registration` contains only a Win32 handle and an `Arc<Lifecycle>` (which is `Send + Sync`).
 unsafe impl Sync for Registration {}
 
+/// # Safety
+/// `context` must be the live `Arc<Lifecycle>` pointer passed to
+/// `PowerRegisterSuspendResumeNotification` for an active [`Registration`].
 unsafe extern "system" fn callback(context: *const c_void, event: u32, _: *const c_void) -> u32 {
-    // Registration owns this stable allocation until unregister has completed.
+    // SAFETY: `Registration` owns this stable `Arc` allocation until unregister has completed.
     let lifecycle = unsafe { &*context.cast::<Lifecycle>() };
     match event {
         4 => lifecycle.notify(PowerEvent::Suspend),
@@ -36,6 +40,8 @@ impl Registration {
             Context: Arc::as_ptr(&context).cast_mut().cast(),
         };
         let mut handle = std::ptr::null_mut();
+        // SAFETY: `params` points to valid stack `DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS` whose
+        // `Context` remains owned by `Registration` for the entire lifetime of the callback.
         unsafe {
             PowerRegisterSuspendResumeNotification(
                 DEVICE_NOTIFY_CALLBACK,
@@ -54,6 +60,8 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        // SAFETY: `self.handle` was returned by `PowerRegisterSuspendResumeNotification`
+        // and has not been unregistered yet.
         if let Err(error) = unsafe { PowerUnregisterSuspendResumeNotification(self.handle) }.ok() {
             // Do not free callback context while Windows could still reference it.
             eprintln!("Could not unregister sleep notifications: {error}");

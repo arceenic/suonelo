@@ -4,8 +4,7 @@ use serde_json::json;
 #[test]
 fn deduplication_keys_ignore_storefront_and_tracking() {
     let storefront =
-        normalize_link("https://www.qobuz.com/us-en/album/title/0093624949091?foo=bar#b")
-            .unwrap();
+        normalize_link("https://www.qobuz.com/us-en/album/title/0093624949091?foo=bar#b").unwrap();
     let direct = normalize_link("https://open.qobuz.com/album/0093624949091").unwrap();
     assert_eq!(storefront.key, direct.key);
     assert_ne!(storefront.original_url, direct.original_url);
@@ -63,9 +62,18 @@ fn playlist_occurrences_share_the_album_without_changing_track_identity() {
 
 #[test]
 fn album_version_and_format_album_title_normalize_parentheses_and_avoid_duplicates() {
-    assert_eq!(album_version(&json!({"version": "Deluxe Edition"})).as_deref(), Some("(Deluxe Edition)"));
-    assert_eq!(album_version(&json!({"version": " ( Remastered ) "})).as_deref(), Some("(Remastered)"));
-    assert_eq!(album_version(&json!({"version": "(Live at Montreux)"})).as_deref(), Some("(Live at Montreux)"));
+    assert_eq!(
+        album_version(&json!({"version": "Deluxe Edition"})).as_deref(),
+        Some("(Deluxe Edition)")
+    );
+    assert_eq!(
+        album_version(&json!({"version": " ( Remastered ) "})).as_deref(),
+        Some("(Remastered)")
+    );
+    assert_eq!(
+        album_version(&json!({"version": "(Live at Montreux)"})).as_deref(),
+        Some("(Live at Montreux)")
+    );
     assert_eq!(album_version(&json!({"version": ""})), None);
     assert_eq!(album_version(&json!({"version": "   "})), None);
     assert_eq!(album_version(&json!({"version": "()"})), None);
@@ -74,7 +82,8 @@ fn album_version_and_format_album_title_normalize_parentheses_and_avoid_duplicat
     assert_eq!(album_version(&json!({})), None);
 
     assert_eq!(
-        format_album_title(&json!({"title": "  Moonlight ", "version": "Deluxe Edition"})).as_deref(),
+        format_album_title(&json!({"title": "  Moonlight ", "version": "Deluxe Edition"}))
+            .as_deref(),
         Some("Moonlight (Deluxe Edition)")
     );
     assert_eq!(
@@ -94,10 +103,16 @@ fn album_version_and_format_album_title_normalize_parentheses_and_avoid_duplicat
         Some("Moonlight (Deluxe)")
     );
     assert_eq!(
-        format_album_title(&json!({"title": "Moonlight (Deluxe Edition)", "version": "(DELUXE EDITION)"})).as_deref(),
+        format_album_title(
+            &json!({"title": "Moonlight (Deluxe Edition)", "version": "(DELUXE EDITION)"})
+        )
+        .as_deref(),
         Some("Moonlight (Deluxe Edition)")
     );
-    assert_eq!(format_album_title(&json!({"title": "  ", "version": "Deluxe"})), None);
+    assert_eq!(
+        format_album_title(&json!({"title": "  ", "version": "Deluxe"})),
+        None
+    );
     assert_eq!(format_album_title(&json!({"version": "Deluxe"})), None);
 }
 

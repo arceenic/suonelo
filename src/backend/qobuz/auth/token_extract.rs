@@ -1,39 +1,58 @@
 use super::{QobuzError, valid_app_id, valid_token};
 use regex::Regex;
-use std::sync::LazyLock;
+use std::{fmt, sync::LazyLock};
 use zeroize::{Zeroize, Zeroizing};
 
 static HEADER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[\s"';])x-user-auth-token\s*:\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"';\\]*))"#)
-        .unwrap()
+    Regex::new(
+        r#"(?i)(?:^|[\s"';])x-user-auth-token\s*:\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"';\\]*))"#,
+    )
+    .expect("valid header token regex")
 });
 static QUERY_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[?&;\s"'])user_auth_token=([^&#\s"';]*)"#).unwrap()
+    Regex::new(r#"(?i)(?:^|[?&;\s"'])user_auth_token=([^&#\s"';]*)"#)
+        .expect("valid query token regex")
 });
 static JSON_USER_AUTH_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)["']user_auth_token["']\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#)
-        .unwrap()
+        .expect("valid json user_auth_token regex")
 });
 static JSON_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)["']token["']\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#).unwrap()
+    Regex::new(r#"(?i)["']token["']\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#)
+        .expect("valid json token regex")
 });
 static HEADER_APP_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[\s"';])x-app-id\s*:\s*(?:"([0-9]{9})"|'([0-9]{9})'|([0-9]{9}))(?:[\s"';]|$)"#)
-        .unwrap()
+    Regex::new(
+        r#"(?i)(?:^|[\s"';])x-app-id\s*:\s*(?:"([0-9]{9})"|'([0-9]{9})'|([0-9]{9}))(?:[\s"';]|$)"#,
+    )
+    .expect("valid header app_id regex")
 });
 static QUERY_APP_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[?&;\s"'])app_id=([0-9]{9})(?:[&#\s"';]|$)"#).unwrap()
+    Regex::new(r#"(?i)(?:^|[?&;\s"'])app_id=([0-9]{9})(?:[&#\s"';]|$)"#)
+        .expect("valid query app_id regex")
 });
 static JSON_APP_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)["']app_id["']\s*:\s*(?:"([0-9]{9})"|'([0-9]{9})'|([0-9]{9}))(?:\s*[,}\s]|$)"#)
-        .unwrap()
+    Regex::new(
+        r#"(?i)["']app_id["']\s*:\s*(?:"([0-9]{9})"|'([0-9]{9})'|([0-9]{9}))(?:\s*[,}\s]|$)"#,
+    )
+    .expect("valid json app_id regex")
 });
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExtractedToken {
     pub token: Zeroizing<String>,
     pub app_id: Option<String>,
     pub extracted: bool,
+}
+
+impl fmt::Debug for ExtractedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractedToken")
+            .field("token", &"[REDACTED]")
+            .field("app_id", &self.app_id)
+            .field("extracted", &self.extracted)
+            .finish()
+    }
 }
 
 pub fn extract_token_input(raw: &str) -> Result<ExtractedToken, QobuzError> {

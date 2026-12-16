@@ -5,9 +5,7 @@ use std::{
 };
 
 use super::super::{
-    MediaError, blocking, is_reparse_or_symlink,
-    output_store::safe_directory,
-    template::sanitize,
+    MediaError, blocking, is_reparse_or_symlink, output_store::safe_directory, template::sanitize,
 };
 use super::{ART_LIMIT, ArtworkOutput, ArtworkResolution, artwork_error};
 
@@ -69,7 +67,12 @@ pub(in crate::media) struct ImageInfo {
 }
 
 impl ImageInfo {
-    pub(super) fn output(self, path: PathBuf, resolution: ArtworkResolution, reused: bool) -> ArtworkOutput {
+    pub(super) fn output(
+        self,
+        path: PathBuf,
+        resolution: ArtworkResolution,
+        reused: bool,
+    ) -> ArtworkOutput {
         ArtworkOutput {
             path,
             resolution,
@@ -80,51 +83,49 @@ impl ImageInfo {
     }
 }
 
+fn read_up_to<const N: usize>(file: &mut fs::File) -> Result<([u8; N], usize), MediaError> {
+    let mut buf = [0_u8; N];
+    let mut filled = 0;
+    while filled < N {
+        let n = file.read(&mut buf[filled..]).map_err(MediaError::disk)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok((buf, filled))
+}
+
 pub(super) fn image_info(path: &Path) -> Result<ImageInfo, MediaError> {
     let mut file = fs::File::open(path).map_err(MediaError::disk)?;
     let len = file.metadata().map_err(MediaError::disk)?.len();
-    if len > ART_LIMIT || len < 12 {
+    if !(12..=ART_LIMIT).contains(&len) {
         return Err(artwork_error());
     }
-    let mut header = [0_u8; 32];
-    let n = file.read(&mut header).map_err(MediaError::disk)?;
+    let (header, n) = read_up_to::<32>(&mut file)?;
     let head = &header[..n];
     let (extension, dimensions) = if head.starts_with(&[0xff, 0xd8, 0xff]) {
         let mut tail = [0_u8; 2];
         file.seek(SeekFrom::End(-2)).map_err(MediaError::disk)?;
-        file.read_exact(&mut tail).map_err(MediaError::disk)?;
-        if tail != [0xff, 0xd9] {
+        if file.read_exact(&mut tail).is_err() || tail != [0xff, 0xd9] {
             return Err(artwork_error());
         }
         ("jpg", jpeg_file_dimensions(&mut file, len))
     } else if head.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") && len > 33 {
         let mut tail = [0_u8; 4];
         file.seek(SeekFrom::End(-8)).map_err(MediaError::disk)?;
-        file.read_exact(&mut tail).map_err(MediaError::disk)?;
-        if tail != *b"IEND" {
+        if file.read_exact(&mut tail).is_err() || tail != *b"IEND" {
             return Err(artwork_error());
         }
-        let width = u32::from_be_bytes(head[16..20].try_into().expect("PNG width"));
-        let height = u32::from_be_bytes(head[20..24].try_into().expect("PNG height"));
-        ("png", Some((width, height)))
+        ("png", png_dimensions(head))
     } else if (head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a")) && len > 13 {
         let mut end = [0_u8; 1];
         file.seek(SeekFrom::End(-1)).map_err(MediaError::disk)?;
-        file.read_exact(&mut end).map_err(MediaError::disk)?;
-        if end != [0x3b] {
+        if file.read_exact(&mut end).is_err() || end != [0x3b] {
             return Err(artwork_error());
         }
-        let width = u16::from_le_bytes([head[6], head[7]]).into();
-        let height = u16::from_le_bytes([head[8], head[9]]).into();
-        ("gif", Some((width, height)))
-    } else if head.starts_with(b"RIFF")
-        && head.get(8..12) == Some(b"WEBP")
-        && len >= 25
-        && u64::from(u32::from_le_bytes(
-            head[4..8].try_into().expect("WebP RIFF size"),
-        )) + 8
-            == len
-    {
+        ("gif", gif_dimensions(head))
+    } else if is_valid_webp_header(head, len) {
         ("webp", webp_dimensions(head))
     } else {
         return Err(artwork_error());
@@ -138,30 +139,60 @@ pub(super) fn image_info(path: &Path) -> Result<ImageInfo, MediaError> {
     })
 }
 
+fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let w: [u8; 4] = data.get(16..20)?.try_into().ok()?;
+    let h: [u8; 4] = data.get(20..24)?.try_into().ok()?;
+    Some((u32::from_be_bytes(w), u32::from_be_bytes(h)))
+}
+
+fn gif_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let w: [u8; 2] = data.get(6..8)?.try_into().ok()?;
+    let h: [u8; 2] = data.get(8..10)?.try_into().ok()?;
+    Some((u16::from_le_bytes(w).into(), u16::from_le_bytes(h).into()))
+}
+
+fn is_valid_webp_header(head: &[u8], total_len: u64) -> bool {
+    if !head.starts_with(b"RIFF") || head.get(8..12) != Some(b"WEBP") || total_len < 25 {
+        return false;
+    }
+    let Some(size_bytes) = head.get(4..8).and_then(|s| s.try_into().ok()) else {
+        return false;
+    };
+    u64::from(u32::from_le_bytes(size_bytes)).checked_add(8) == Some(total_len)
+}
+
 fn jpeg_file_dimensions(file: &mut fs::File, len: u64) -> Option<(u32, u32)> {
     let mut index = 2_u64;
     file.seek(SeekFrom::Start(index)).ok()?;
     let mut buf = [0_u8; 1];
-    while index + 4 < len {
+    while index < len {
         file.read_exact(&mut buf).ok()?;
+        index += 1;
         if buf[0] != 0xff {
             return None;
         }
-        index += 1;
         while {
+            if index >= len {
+                return None;
+            }
             file.read_exact(&mut buf).ok()?;
             index += 1;
             buf[0] == 0xff
-        } {
-            if index + 3 >= len {
+        } {}
+        let marker = buf[0];
+        if matches!(marker, 0x00 | 0x01 | 0xd0..=0xd9) {
+            if marker == 0xd9 {
                 return None;
             }
+            continue;
         }
-        let marker = buf[0];
+        if index + 2 > len {
+            return None;
+        }
         let mut seg = [0_u8; 2];
         file.read_exact(&mut seg).ok()?;
         let length = u64::from(u16::from_be_bytes(seg));
-        if length < 2 || index + length > len {
+        if length < 2 || index.checked_add(length)? > len {
             return None;
         }
         if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) && length >= 7 {
@@ -174,44 +205,31 @@ fn jpeg_file_dimensions(file: &mut fs::File, len: u64) -> Option<(u32, u32)> {
         if marker == 0xda {
             return None;
         }
-        index += length;
+        index = index.checked_add(length)?;
         file.seek(SeekFrom::Start(index)).ok()?;
     }
     None
 }
 
 pub(in crate::media) fn image_data_info(data: &[u8]) -> Result<ImageInfo, MediaError> {
-    if data.len() > ART_LIMIT as usize {
+    if data.len() > ART_LIMIT as usize || data.len() < 12 {
         return Err(artwork_error());
     }
     let (extension, dimensions) =
         if data.starts_with(&[0xff, 0xd8, 0xff]) && data.ends_with(&[0xff, 0xd9]) {
-            ("jpg", jpeg_dimensions(&data))
+            ("jpg", jpeg_dimensions(data))
         } else if data.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
             && data.len() > 33
-            && data[data.len() - 8..data.len() - 4] == *b"IEND"
+            && data.get(data.len() - 8..data.len() - 4) == Some(b"IEND")
         {
-            let width = u32::from_be_bytes(data[16..20].try_into().expect("PNG width"));
-            let height = u32::from_be_bytes(data[20..24].try_into().expect("PNG height"));
-            ("png", Some((width, height)))
+            ("png", png_dimensions(data))
         } else if (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"))
             && data.len() > 13
             && data.ends_with(&[0x3b])
         {
-            let width = u16::from_le_bytes([data[6], data[7]]).into();
-            let height = u16::from_le_bytes([data[8], data[9]]).into();
-            ("gif", Some((width, height)))
-        } else if data.starts_with(b"RIFF")
-            && data.get(8..12) == Some(b"WEBP")
-            && data.len() >= 25
-            && usize::try_from(u32::from_le_bytes(
-                data[4..8].try_into().expect("WebP RIFF size"),
-            ))
-            .ok()
-            .and_then(|len| len.checked_add(8))
-                == Some(data.len())
-        {
-            ("webp", webp_dimensions(&data))
+            ("gif", gif_dimensions(data))
+        } else if is_valid_webp_header(data, data.len() as u64) {
+            ("webp", webp_dimensions(data))
         } else {
             return Err(artwork_error());
         };
@@ -225,30 +243,39 @@ pub(in crate::media) fn image_data_info(data: &[u8]) -> Result<ImageInfo, MediaE
 }
 
 fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    let mut index = 2;
-    while index + 4 < data.len() {
-        if data[index] != 0xff {
+    let mut index = 2_usize;
+    while index < data.len() {
+        if *data.get(index)? != 0xff {
             return None;
         }
+        while data.get(index) == Some(&0xff) {
+            index += 1;
+        }
+        let marker = *data.get(index)?;
         index += 1;
-        if data[index] == 0xff {
+        if matches!(marker, 0x00 | 0x01 | 0xd0..=0xd9) {
+            if marker == 0xd9 {
+                return None;
+            }
             continue;
         }
-        let marker = data[index];
-        index += 1;
-        let length = usize::from(u16::from_be_bytes([data[index], data[index + 1]]));
-        if length < 2 || index + length > data.len() {
+        let seg: [u8; 2] = data.get(index..index + 2)?.try_into().ok()?;
+        let length = usize::from(u16::from_be_bytes(seg));
+        if length < 2 || index.checked_add(length)? > data.len() {
             return None;
         }
         if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) && length >= 7 {
-            let height = u16::from_be_bytes([data[index + 3], data[index + 4]]).into();
-            let width = u16::from_be_bytes([data[index + 5], data[index + 6]]).into();
-            return Some((width, height));
+            let h_bytes: [u8; 2] = data.get(index + 3..index + 5)?.try_into().ok()?;
+            let w_bytes: [u8; 2] = data.get(index + 5..index + 7)?.try_into().ok()?;
+            return Some((
+                u16::from_be_bytes(w_bytes).into(),
+                u16::from_be_bytes(h_bytes).into(),
+            ));
         }
         if marker == 0xda {
             return None;
         }
-        index += length;
+        index = index.checked_add(length)?;
     }
     None
 }
@@ -256,18 +283,22 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     match data.get(12..16)? {
         b"VP8X" if data.len() >= 30 => {
-            let dimension =
-                |index| u32::from_le_bytes([data[index], data[index + 1], data[index + 2], 0]) + 1;
-            Some((dimension(24), dimension(27)))
+            let dim = |index: usize| -> Option<u32> {
+                let b = data.get(index..index + 3)?;
+                Some(u32::from_le_bytes([b[0], b[1], b[2], 0]) + 1)
+            };
+            Some((dim(24)?, dim(27)?))
         }
-        b"VP8L" if data[20] == 0x2f => {
-            let header = u32::from_le_bytes(data[21..25].try_into().ok()?);
+        b"VP8L" if data.get(20) == Some(&0x2f) && data.len() >= 25 => {
+            let header = u32::from_le_bytes(data.get(21..25)?.try_into().ok()?);
             Some(((header & 0x3fff) + 1, ((header >> 14) & 0x3fff) + 1))
         }
         b"VP8 " if data.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) && data.len() >= 30 => {
-            let dimension =
-                |index| u32::from(u16::from_le_bytes([data[index], data[index + 1]]) & 0x3fff);
-            Some((dimension(26), dimension(28)))
+            let dim = |index: usize| -> Option<u32> {
+                let b: [u8; 2] = data.get(index..index + 2)?.try_into().ok()?;
+                Some(u32::from(u16::from_le_bytes(b) & 0x3fff))
+            };
+            Some((dim(26)?, dim(28)?))
         }
         _ => None,
     }

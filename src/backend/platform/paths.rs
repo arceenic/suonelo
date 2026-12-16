@@ -28,15 +28,29 @@ pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-pub fn music_folder() -> Option<PathBuf> {
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Music, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    // SAFETY: `folder_id` is a valid static `KNOWNFOLDERID`; if `SHGetKnownFolderPath`
+    // succeeds it returns a `CoTaskMemAlloc`-allocated null-terminated UTF-16 string
+    // freed unconditionally via `CoTaskMemFree`.
     unsafe {
-        let value = SHGetKnownFolderPath(&FOLDERID_Music, KNOWN_FOLDER_FLAG(0x4000), None).ok()?;
+        let value = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0x4000), None).ok()?;
         let path = value.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(value.0.cast()));
         path
     }
+}
+
+#[cfg(windows)]
+pub fn music_folder() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::Shell::FOLDERID_Music;
+
+    static MUSIC_FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    MUSIC_FOLDER
+        .get_or_init(|| known_folder_path(&FOLDERID_Music))
+        .clone()
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -81,17 +95,13 @@ pub fn profile_error() -> AppError {
 
 #[cfg(windows)]
 fn known_local_app_data() -> Option<PathBuf> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath,
-    };
-    unsafe {
-        let value =
-            SHGetKnownFolderPath(&FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG(0x4000), None).ok()?;
-        let path = value.to_string().ok().map(PathBuf::from);
-        CoTaskMemFree(Some(value.0.cast()));
-        path
-    }
+    use std::sync::OnceLock;
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+
+    static LOCAL_APP_DATA: OnceLock<Option<PathBuf>> = OnceLock::new();
+    LOCAL_APP_DATA
+        .get_or_init(|| known_folder_path(&FOLDERID_LocalAppData))
+        .clone()
 }
 
 #[cfg(windows)]
@@ -275,9 +285,9 @@ fn qa_profile_name(
         .and_then(|argument| argument.strip_prefix("--qa-profile="))
         .filter(|name| {
             (1..=40).contains(&name.len())
-                && name.bytes().all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
-                })
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         });
     let Some(name) = name.filter(|_| arguments.next().is_none()) else {
         return Err(AppError::invalid(
@@ -346,6 +356,7 @@ mod windows_tests {
         let root = ensure_local_root_in(base.path()).unwrap();
         assert!(root.join("data").is_dir());
         assert!(root.join("data/webview").is_dir());
+        assert_eq!(music_folder(), music_folder());
     }
 
     #[test]

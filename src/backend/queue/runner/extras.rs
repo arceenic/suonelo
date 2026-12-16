@@ -3,7 +3,7 @@ use super::{
     update_result,
 };
 use crate::queue::{
-    Extra, FilePhase, Status, TrackLyricsDto, TrackLyricsState,
+    Extra, FilePhase, Job, Status, TrackLyricsDto, TrackLyricsState,
     planning::{fallback_sequence, refresh_cover_warnings},
     scheduler::RunTask,
     telemetry::{progress, transfer_context},
@@ -15,6 +15,7 @@ use crate::{
     recovery::TransferContext,
 };
 use std::{path::PathBuf, sync::Arc};
+
 pub(in crate::queue) async fn download_extra_item(
     app: &Arc<App>,
     task: &RunTask,
@@ -35,7 +36,8 @@ pub(in crate::queue) async fn download_extra_item(
         Extra::Artwork {
             final_target: false,
             ..
-        } => (),
+        }
+        | Extra::Playlist => (),
         Extra::Booklet {
             track,
             directory,
@@ -44,7 +46,6 @@ pub(in crate::queue) async fn download_extra_item(
         Extra::Lyrics { track, audio } => {
             download_lyrics(app, task, account, id, track, audio).await;
         }
-        Extra::Playlist => unreachable!("Playlist export uses its own stage"),
     }
 }
 
@@ -57,6 +58,9 @@ pub(in crate::queue) async fn download_artwork(
     basename: String,
     artwork_cache: Option<&ArtworkCache>,
 ) {
+    let Some(track_info) = task.plan.tracks.get(track) else {
+        return;
+    };
     let Some(transfer) = start_extra_stage(app, task, id).await else {
         return;
     };
@@ -66,7 +70,7 @@ pub(in crate::queue) async fn download_artwork(
     let result = run_file_stage(app, task, id, transfer_ref, || async move {
         app.media
             .download_artwork(
-                &task.plan.tracks[track],
+                track_info,
                 directory,
                 task.settings.output.artwork,
                 basename,
@@ -97,6 +101,9 @@ pub(in crate::queue) async fn download_booklet(
     directory: PathBuf,
     source: media::BookletSource,
 ) {
+    let Some(track_info) = task.plan.tracks.get(track) else {
+        return;
+    };
     let Some(transfer) = start_extra_stage(app, task, id).await else {
         return;
     };
@@ -107,7 +114,7 @@ pub(in crate::queue) async fn download_booklet(
         app.media
             .download_booklet(
                 source,
-                &task.plan.tracks[track].album_id,
+                &track_info.album_id,
                 directory,
                 transfer_ref,
                 &task.cancel,
@@ -128,6 +135,9 @@ pub(in crate::queue) async fn download_lyrics(
     track: usize,
     audio: PathBuf,
 ) {
+    let Some(track_info) = task.plan.tracks.get(track) else {
+        return;
+    };
     let Some(transfer) = start_extra_stage(app, task, id).await else {
         return;
     };
@@ -143,7 +153,7 @@ pub(in crate::queue) async fn download_lyrics(
             cover_basename: &task.settings.output.cover_filename,
             client: &app.qobuz,
             credentials: account,
-            track: &task.plan.tracks[track],
+            track: track_info,
             options: &task.settings.output,
             root: &task.root,
             pinned: None,
@@ -163,7 +173,7 @@ pub(in crate::queue) async fn finish_lyrics_stage(
     task: &RunTask,
     id: u64,
     track: usize,
-    result: std::result::Result<media::LyricsOutput, media::MediaError>,
+    result: Result<media::LyricsOutput, media::MediaError>,
 ) {
     let size = match &result {
         Ok(output) => final_size(&output.path).await,
@@ -186,32 +196,34 @@ pub(in crate::queue) async fn finish_lyrics_stage(
                 });
             });
         }
-        Err(error) if !task.cancel.is_cancelled() => {
-            let lyrics_dto = if error.code == "lyrics_unavailable" {
-                TrackLyricsDto {
-                    state: TrackLyricsState::Unavailable,
-                    file_id: Some(id),
-                    path: None,
-                    source: None,
-                    timed: None,
-                    reason: Some("Lyrics unavailable".into()),
-                }
-            } else {
-                TrackLyricsDto {
-                    state: TrackLyricsState::Failed,
-                    file_id: Some(id),
-                    path: None,
-                    source: None,
-                    timed: None,
-                    reason: Some(error.message.clone()),
-                }
-            };
-            update_file(job, id, |file| lyric_failure(file, Some(error)));
-            update_file(job, audio_id, |file| {
-                file.lyrics = Some(lyrics_dto);
-            });
-        }
+        Err(error) if !task.cancel.is_cancelled() => apply_lyrics_failure(job, id, audio_id, error),
         Err(_) => (),
+    });
+}
+
+fn apply_lyrics_failure(job: &mut Job, id: u64, audio_id: u64, error: media::MediaError) {
+    let lyrics_dto = if error.code == "lyrics_unavailable" {
+        TrackLyricsDto {
+            state: TrackLyricsState::Unavailable,
+            file_id: Some(id),
+            path: None,
+            source: None,
+            timed: None,
+            reason: Some("Lyrics unavailable".into()),
+        }
+    } else {
+        TrackLyricsDto {
+            state: TrackLyricsState::Failed,
+            file_id: Some(id),
+            path: None,
+            source: None,
+            timed: None,
+            reason: Some(error.message.clone()),
+        }
+    };
+    update_file(job, id, |file| lyric_failure(file, Some(error)));
+    update_file(job, audio_id, |file| {
+        file.lyrics = Some(lyrics_dto);
     });
 }
 
@@ -241,7 +253,7 @@ pub(in crate::queue) async fn finish_extra_stage(
     app: &Arc<App>,
     task: &RunTask,
     id: u64,
-    result: std::result::Result<(PathBuf, Option<String>, bool), media::MediaError>,
+    result: Result<(PathBuf, Option<String>, bool), media::MediaError>,
     artwork: Option<usize>,
 ) {
     let size = match &result {
@@ -257,8 +269,10 @@ pub(in crate::queue) async fn finish_extra_stage(
             Err(error) if !task.cancel.is_cancelled() => file_error(file, error),
             Err(_) => (),
         });
-        if let Some(index) = artwork {
-            refresh_cover_warnings(job, &task.plan, &task.plan.tracks[index].album_id);
+        if let Some(index) = artwork
+            && let Some(track_info) = task.plan.tracks.get(index)
+        {
+            refresh_cover_warnings(job, &task.plan, &track_info.album_id);
         }
     });
 }

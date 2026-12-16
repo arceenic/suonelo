@@ -2,7 +2,7 @@ pub(crate) mod revalidate;
 mod service;
 
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -56,11 +56,9 @@ pub(super) struct ProbeRun<'a> {
 
 impl Drop for ProbeRun<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .lifecycle
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = self.lifecycle.state.lock() else {
+            return;
+        };
         if let Some(probe) = &mut state.probe
             && probe.key == self.key
             && probe.phase == ProbePhase::Running
@@ -107,15 +105,16 @@ impl Default for Lifecycle {
 }
 
 impl Lifecycle {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("lifecycle state mutex poisoned")
+    }
+
     pub fn snapshot(&self) -> Snapshot {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .snapshot
+        self.lock_state().snapshot
     }
 
     pub fn admission(&self) -> Option<Admission> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.lock_state();
         (state.snapshot.phase == Phase::Awake).then(|| Admission {
             cycle: state.snapshot.cycle,
             cancel: state.cancel.clone(),
@@ -123,20 +122,21 @@ impl Lifecycle {
     }
 
     pub fn current(&self, cycle: u64) -> bool {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.lock_state();
         state.snapshot.cycle == cycle && state.snapshot.phase == Phase::Awake
     }
 
     pub fn queue_ready(&self, epoch: u64) -> bool {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.lock_state();
         state.snapshot.phase == Phase::Awake
             && (state.snapshot.cycle == 0 || state.validated == Some((state.snapshot.cycle, epoch)))
     }
 
     pub fn begin_queue_probe(&self, epoch: u64) -> Option<Admission> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         let key = (state.snapshot.cycle, epoch);
         if state.snapshot.phase != Phase::Awake
+            || state.snapshot.cycle == 0
             || state.validated == Some(key)
             || state.probe.as_ref().is_some_and(|probe| probe.key == key)
         {
@@ -153,7 +153,7 @@ impl Lifecycle {
     }
 
     pub fn approve_queue(&self, cycle: u64, epoch: u64) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         if state.snapshot.phase != Phase::Awake || state.snapshot.cycle != cycle {
             return false;
         }
@@ -162,7 +162,7 @@ impl Lifecycle {
     }
 
     pub fn retry_queue_validation(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         if state
             .probe
             .as_ref()
@@ -173,7 +173,7 @@ impl Lifecycle {
     }
 
     pub(super) fn claim_queue_probe(&self, cycle: u64, epoch: u64) -> Option<ProbeRun<'_>> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         if state.snapshot.phase != Phase::Awake || state.snapshot.cycle != cycle {
             return None;
         }
@@ -197,7 +197,7 @@ impl Lifecycle {
         approve: bool,
         apply: impl FnOnce() -> R,
     ) -> Option<R> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         let key = (cycle, epoch);
         if state.snapshot.phase != Phase::Awake
             || state.snapshot.cycle != cycle
@@ -218,7 +218,7 @@ impl Lifecycle {
     /// Background visibility only defers speculative work; user audio and
     /// transfers use admission(), which remains open while the OS is awake.
     pub fn speculative_admission(&self) -> Option<Admission> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.lock_state();
         (state.visible && state.snapshot.phase == Phase::Awake).then(|| Admission {
             cycle: state.snapshot.cycle,
             cancel: state.speculative.clone(),
@@ -226,7 +226,7 @@ impl Lifecycle {
     }
 
     pub fn set_visible(&self, visible: bool) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         if state.visible == visible {
             return false;
         }
@@ -257,44 +257,49 @@ impl Lifecycle {
 
     /// OS callbacks only close admission/cancel tokens and enqueue a transition.
     pub fn notify(&self, event: PowerEvent) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        match event {
-            PowerEvent::Suspend
-                if matches!(state.snapshot.phase, Phase::Awake | Phase::Resuming) =>
-            {
-                state.snapshot.cycle += 1;
-                state.snapshot.phase = Phase::Suspending;
-                state.cancel.cancel();
-                state.speculative.cancel();
+        let cycle = {
+            let mut state = self.lock_state();
+            match event {
+                PowerEvent::Suspend
+                    if matches!(state.snapshot.phase, Phase::Awake | Phase::Resuming) =>
+                {
+                    state.snapshot.cycle += 1;
+                    state.snapshot.phase = Phase::Suspending;
+                    state.cancel.cancel();
+                    state.speculative.cancel();
+                }
+                PowerEvent::Resume
+                    if matches!(state.snapshot.phase, Phase::Suspending | Phase::Suspended) =>
+                {
+                    state.snapshot.phase = Phase::Resuming;
+                }
+                _ => return,
             }
-            PowerEvent::Resume
-                if matches!(state.snapshot.phase, Phase::Suspending | Phase::Suspended) =>
-            {
-                state.snapshot.phase = Phase::Resuming;
-            }
-            _ => return,
-        }
-        let _ = self.events.send((event, state.snapshot.cycle));
+            state.snapshot.cycle
+        };
+        let _ = self.events.send((event, cycle));
         self.changed.notify_waiters();
     }
 
     fn suspended(&self, cycle: u64) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         if state.snapshot.cycle == cycle && state.snapshot.phase == Phase::Suspending {
             state.snapshot.phase = Phase::Suspended;
         }
     }
 
     fn reopen(&self, cycle: u64) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.snapshot.cycle != cycle || state.snapshot.phase != Phase::Resuming {
-            return false;
+        {
+            let mut state = self.lock_state();
+            if state.snapshot.cycle != cycle || state.snapshot.phase != Phase::Resuming {
+                return false;
+            }
+            state.cancel = CancellationToken::new();
+            if state.visible {
+                state.speculative = CancellationToken::new();
+            }
+            state.snapshot.phase = Phase::Awake;
         }
-        state.cancel = CancellationToken::new();
-        if state.visible {
-            state.speculative = CancellationToken::new();
-        }
-        state.snapshot.phase = Phase::Awake;
         self.changed.notify_waiters();
         true
     }
@@ -315,7 +320,7 @@ impl Lifecycle {
         if let Some(receiver) = self
             .receiver
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .expect("lifecycle receiver mutex poisoned")
             .take()
         {
             app.tasks.clone().spawn(service::run(app, receiver));

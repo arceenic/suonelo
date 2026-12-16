@@ -47,7 +47,7 @@ pub(crate) fn spawn_prefetch(app: Arc<App>, state: &mut AppState) {
         let monitor_done = done.clone();
         let watcher = tokio::spawn(async move {
             tokio::select! {
-                _ = monitor_done.cancelled() => return,
+                _ = monitor_done.cancelled() => (),
                 _ = prefetch_cancel.cancelled() => linked.cancel(),
             }
         });
@@ -210,6 +210,7 @@ async fn hydrate_prefetch(
             .unwrap_or_default();
     let mut present = HashSet::new();
     let mut targets = Vec::new();
+    let mut roots = Vec::with_capacity(records.len());
     {
         let mut state = app.state();
         if state.account_epoch != epoch
@@ -222,6 +223,7 @@ async fn hydrate_prefetch(
         for record in records {
             present.insert(record.category);
             targets.extend(artwork::targets(&record.items));
+            roots.push((record.category, record.items.clone()));
             state.explore.hydrate_feed(
                 record.category,
                 record.genres,
@@ -234,9 +236,12 @@ async fn hydrate_prefetch(
         }
     }
     // Re-establish membership/pins for databases created by older builds, including offline login.
-    let storage = app.storage.clone();
-    let fp = account_fp.to_owned();
-    let _ = tokio::task::spawn_blocking(move || cache::register_cached_roots(&storage, &fp)).await;
+    if !roots.is_empty() {
+        let storage = app.storage.clone();
+        let fp = account_fp.to_owned();
+        let _ =
+            tokio::task::spawn_blocking(move || cache::register_roots(&storage, &fp, &roots)).await;
+    }
     emit_explore_updated(app);
     Some((present, targets))
 }

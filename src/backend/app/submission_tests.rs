@@ -153,3 +153,28 @@ async fn import_preflight_and_invalid_quality_do_not_mutate_either_destination()
     assert_eq!(duplicates.duplicates, [good]);
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn shutdown_releases_session_lock_and_keeps_media_client_uninitialized() {
+    use crate::platform::fs_kind::{FsKind, SessionLock};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let data = root.join("data");
+    let app = App::initialize_root(root.clone()).unwrap();
+    assert!(!app.media.is_client_initialized());
+    assert!(app.state().session_lock.is_some());
+    assert_eq!(
+        SessionLock::acquire(&data, FsKind::Local)
+            .err()
+            .unwrap()
+            .code,
+        "session_open"
+    );
+
+    // Shutdown releases session_lock even while `app: Arc<App>` remains alive.
+    app.shutdown().await;
+    assert!(app.state().session_lock.is_none());
+    assert!(!app.media.is_client_initialized());
+    assert!(SessionLock::acquire(&data, FsKind::Local).is_ok());
+}

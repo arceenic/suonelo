@@ -198,3 +198,63 @@ fn integer_mute_becomes_exact_silence_after_the_ramp_even_with_dither_enabled() 
     );
     assert!(output.iter().all(|byte| *byte == 0));
 }
+
+#[test]
+fn single_pass_integer_16_24_32_conversion_accuracy_and_bounds() {
+    let mut processor = RenderProcessor::new(48_000, 8, false);
+    let mut out16 = [0_u8; 8];
+    processor.pack(
+        &mut out16,
+        AudioFrames::I32 {
+            samples: &[-8_388_608, 0, 4_194_304, 8_388_607],
+            bits_per_sample: 24,
+        },
+        1,
+        PcmTarget::S16Le,
+        1.0,
+    );
+    let s16: Vec<i16> = out16
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    assert_eq!(s16, [-32_768, 0, 16_384, 32_767]);
+
+    let mut out24 = [0_u8; 16];
+    processor.pack(
+        &mut out24,
+        AudioFrames::I32 {
+            samples: &[-32_768, 0, 16_384, 32_767],
+            bits_per_sample: 16,
+        },
+        1,
+        PcmTarget::S24In32MsbLe,
+        1.0,
+    );
+    let s24: Vec<i32> = out24
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b) >> 8)
+        .collect();
+    assert_eq!(s24, [-32_768 << 8, 0, 16_384 << 8, 32_767 << 8]);
+
+    let mut out32 = [0_u8; 16];
+    processor.pack(
+        &mut out32,
+        AudioFrames::F32 {
+            samples: &[-1.0, 0.0, 0.5, 1.0],
+        },
+        1,
+        PcmTarget::S32Le,
+        1.0,
+    );
+    let s32: Vec<i32> = out32
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(s32, [i32::MIN, 0, 1_073_741_824, i32::MAX]);
+}

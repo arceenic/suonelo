@@ -336,3 +336,161 @@ async fn suspend_after_publish_admission_settles_the_atomic_file_and_receipt_onc
     tasks.close();
     tasks.wait().await;
 }
+
+#[tokio::test]
+async fn cleanup_stages_batches_deletions_and_verify_any_variant_checks_receipt_in_single_lookup() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let database = root.join("receipts.sqlite3");
+    let connection = Connection::open(&database).unwrap();
+    connection.execute_batch(RECEIPT_SCHEMA).unwrap();
+    let store = OutputStore::new(database.clone(), root.clone());
+
+    let mut stage_paths = Vec::new();
+    for index in 0..5 {
+        let stage = store.stage(&root, &format!(".tmp{index}")).await.unwrap();
+        fs::write(stage.path(), format!("stage-{index}")).unwrap();
+        stage_paths.push(stage.path().to_owned());
+        std::mem::forget(stage);
+    }
+    store.cleanup_stages().await.unwrap();
+    for path in stage_paths {
+        assert!(!path.exists());
+    }
+    let remaining_stages: i64 = Connection::open(&database)
+        .unwrap()
+        .query_row("SELECT count(*) FROM media_stages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining_stages, 0);
+
+    let cover = root.join("cover.jpg");
+    let stage = store.stage(&root, ".jpg").await.unwrap();
+    fs::write(stage.path(), b"jpg-payload").unwrap();
+    let cancel = CancellationToken::new();
+    let receipt = Receipt {
+        kind: "artwork",
+        identity: "alb1".into(),
+        variant: "1200".into(),
+    };
+    store
+        .publish(stage, &cover, &receipt, &cancel)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .verify_any_variant(
+                &cover,
+                "artwork",
+                "alb1",
+                &["original", "1200", "600"],
+                &cancel
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1200")
+    );
+    assert_eq!(
+        store
+            .verify_any_variant(&cover, "artwork", "alb1", &["original"], &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        "output_conflict"
+    );
+}
+
+#[tokio::test]
+async fn dangling_symlink_is_rejected_without_discarding_pending_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let database = root.join("receipts.sqlite3");
+    let connection = Connection::open(&database).unwrap();
+    connection.execute_batch(RECEIPT_SCHEMA).unwrap();
+    let store = OutputStore::new(database, root.clone());
+
+    let link = root.join("dangling.flac");
+    let missing_target = root.join("never-existed.flac");
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&missing_target, &link).is_ok();
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_file(&missing_target, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let created = false;
+    if !created {
+        return;
+    }
+
+    let key = store.receipt_location(&link);
+    connection
+        .execute(
+            "INSERT INTO media_pending_updates(location, old_sha256, new_sha256, path_location) VALUES (?1, 'aa', 'bb', ?2)",
+            params![key, store.location(&link)],
+        )
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let err = store
+        .verify_any_variant(&link, "audio", "42", &["flac"], &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "output_conflict");
+
+    // Pending update must remain intact because a dangling symlink is NOT a missing target.
+    let pending_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM media_pending_updates WHERE location = ?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_count, 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unc_and_dunce_paths_map_to_identical_location_and_receipt_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let unc_root = fs::canonicalize(directory.path()).unwrap();
+    let simplified_root = dunce::canonicalize(directory.path()).unwrap();
+    let database = simplified_root.join("receipts.sqlite3");
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch(RECEIPT_SCHEMA)
+        .unwrap();
+
+    let store = OutputStore::new(database, unc_root.clone());
+    let unc_file = unc_root.join("Track.flac");
+    let dunce_file = simplified_root.join("Track.flac");
+    assert_eq!(store.location(&unc_file), store.location(&dunce_file));
+    assert!(store.location(&unc_file).starts_with("portable:"));
+    assert_eq!(
+        store.receipt_location(&unc_file),
+        store.receipt_location(&dunce_file)
+    );
+
+    let safe_unc = safe_directory(&simplified_root, &unc_root.join("Sub"))
+        .await
+        .unwrap();
+    let safe_dunce = safe_directory(&unc_root, &simplified_root.join("Sub"))
+        .await
+        .unwrap();
+    assert_eq!(safe_unc, safe_dunce);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_unix_paths_encode_without_colliding() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let p1 = root.join(OsString::from_vec(vec![b't', b'r', b'a', 0xff, b'1']));
+    let p2 = root.join(OsString::from_vec(vec![b't', b'r', b'a', 0xfe, b'1']));
+    let l1 = paths::encode_location(&root, &p1);
+    let l2 = paths::encode_location(&root, &p2);
+    assert_ne!(l1, l2);
+    assert_eq!(paths::scoped_path(&root, &l1), Some(p1));
+    assert_eq!(paths::scoped_path(&root, &l2), Some(p2));
+}

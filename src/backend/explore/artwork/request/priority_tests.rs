@@ -17,21 +17,24 @@ async fn foreground_bypasses_reserved_background_lanes_and_join_promotion_wakes_
     .unwrap();
     let admission = app.lifecycle.speculative_admission().unwrap();
     let cancel = CancellationToken::new();
-    let (_, identity) = join(
+    let (_, joined) = join(
         &app.explore_artwork,
         0,
-        &target.source(),
+        &target.source,
         false,
         true,
         &admission.cancel,
     )
     .unwrap();
+    let joined = joined.unwrap();
     let work = Work {
         app: &app,
         target: &target,
         account: "account-a",
         epoch: 0,
-        identity: identity.unwrap(),
+        identity: joined.identity,
+        foreground: &joined.foreground,
+        hires: &joined.hires,
         admission: &admission,
         cancel: &cancel,
     };
@@ -51,7 +54,7 @@ async fn foreground_bypasses_reserved_background_lanes_and_join_promotion_wakes_
     let (_, same_identity) = join(
         &app.explore_artwork,
         0,
-        &target.source(),
+        &target.source,
         true,
         true,
         &admission.cancel,

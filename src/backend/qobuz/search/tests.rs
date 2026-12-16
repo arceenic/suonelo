@@ -71,8 +71,7 @@ async fn live_catalog_probe() {
 #[tokio::test]
 #[ignore = "Read-only recursive taxonomy verification with an authorized Qobuz portable vault"]
 async fn capture_catalog_taxonomy() {
-    let vault =
-        crate::vault::Vault::new(std::env::var_os("SUONELO_SEARCH_VAULT").unwrap().into());
+    let vault = crate::vault::Vault::new(std::env::var_os("SUONELO_SEARCH_VAULT").unwrap().into());
     let account = vault
         .credentials()
         .expect("Could not open the selected vault");
@@ -111,7 +110,14 @@ async fn capture_catalog_taxonomy() {
                     .collect::<Vec<_>>();
                 assert_eq!(path.first().copied(), Some(id));
                 assert_eq!(path.get(1).copied(), parent);
-                assert!(taxonomy.insert(id, json!({"id":id,"label":label,"slug":slug,"parent":parent,"path":path})).is_none());
+                assert!(
+                    taxonomy
+                        .insert(
+                            id,
+                            json!({"id":id,"label":label,"slug":slug,"parent":parent,"path":path})
+                        )
+                        .is_none()
+                );
                 pending.push_back(Some(id));
             }
             offset += items.len();
@@ -159,8 +165,7 @@ async fn capture_catalog_taxonomy() {
 #[tokio::test]
 #[ignore = "Read-only taxonomy scope comparison using authorized application access"]
 async fn taxonomy_scope_probe() {
-    let vault =
-        crate::vault::Vault::new(std::env::var_os("SUONELO_SEARCH_VAULT").unwrap().into());
+    let vault = crate::vault::Vault::new(std::env::var_os("SUONELO_SEARCH_VAULT").unwrap().into());
     let account = vault
         .credentials()
         .expect("Could not open the selected vault");
@@ -179,7 +184,8 @@ async fn taxonomy_scope_probe() {
     ] {
         for authenticate in [false, true] {
             let mut request = client
-                .api
+                .api_client()
+                .unwrap()
                 .get(format!("{}genre/list", super::super::API))
                 .header("X-App-Id", &account.app_id)
                 .header("Accept-Language", "en-GB")
@@ -254,15 +260,13 @@ async fn taxonomy_scope_probe() {
 #[tokio::test]
 #[ignore = "Resolves storefront category IDs omitted by the acceptance account's genre/list tree"]
 async fn resolve_storefront_genre_ids() {
-    let vault =
-        crate::vault::Vault::new(std::env::var_os("SUONELO_SEARCH_VAULT").unwrap().into());
+    let vault = crate::vault::Vault::new(std::env::var_os("SUONELO_SEARCH_VAULT").unwrap().into());
     let account = vault
         .credentials()
         .expect("Could not open the selected vault");
     let client = QobuzClient::new().unwrap();
     let capture: Value = serde_json::from_reader(
-        std::fs::File::open(std::env::var_os("SUONELO_SEARCH_TAXONOMY_CAPTURE").unwrap())
-            .unwrap(),
+        std::fs::File::open(std::env::var_os("SUONELO_SEARCH_TAXONOMY_CAPTURE").unwrap()).unwrap(),
     )
     .unwrap();
     let ids = capture["genres"]

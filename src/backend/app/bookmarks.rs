@@ -1,10 +1,11 @@
 use super::{App, AppState, SubmissionReport};
 use crate::{
     error::Result,
-    qobuz::{CanonicalResource, ResourceKey},
+    qobuz::{CanonicalResource, Credentials, ResourceKey},
     queue,
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 impl App {
     pub fn download_bookmarks(self: &Arc<Self>, ids: Option<Vec<u64>>) -> Result<SubmissionReport> {
@@ -90,72 +91,142 @@ impl App {
             );
         let app = self.clone();
         let cancel = state.account_cancel.clone();
+        let params = BookmarkResolveParams {
+            id,
+            epoch,
+            key,
+            account,
+            fingerprint,
+            activity_at,
+            expand_activity,
+        };
         self.spawn_task(async move {
-            let result = tokio::select! {
-                _ = cancel.cancelled() => None,
-                result = async {
-                    let _worker = app.bookmark_workers.acquire().await.ok();
-                    let mut summary = app.qobuz.resolve_bookmark_summary(&key, &account).await?;
-                    if let Some(url) = &summary.thumbnail_url {
-                        summary.thumbnail = app.media.thumbnail(url).await;
-                    }
-                    let credits = if expand_activity {
-                        let resolved = tokio::time::timeout(Duration::from_secs(8), app.qobuz.resolve_resource_for_job(&key, &account, false, false)).await;
-                        resolved.ok().and_then(std::result::Result::ok)
-                            .map(|plan| plan.tracks.iter().filter_map(|track| {
-                                crate::search::activity::Credit::from_track(track, key.kind)
-                            }).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>())
-                            .unwrap_or_default()
-                    } else {
-                        summary.activity.iter().cloned().collect::<Vec<_>>()
-                    };
-                    Ok::<_, crate::qobuz::QobuzError>((summary, credits))
-                } => Some(result),
-            };
-            if result.as_ref().is_some_and(|result| {
-                result
-                    .as_ref()
-                    .is_err_and(|error| error.code == "invalid_token")
-            }) {
-                app.reject_runtime_account(epoch);
-            }
-            let writer = app.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut state = writer.state();
-                state.bookmark_requests.remove(&(id, epoch));
-                if state.account_epoch != epoch || state.closing {
-                    return;
-                }
-                let Some(mut next) = state.bookmarks.get(&id).cloned() else {
-                    return;
-                };
-                let Some(result) = result else {
-                    return;
-                };
-                let credits = match result {
-                    Ok((summary, credits)) => {
-                        next.update(summary, fingerprint);
-                        credits
-                    }
-                    Err(error) => {
-                        next.dto.reason = Some(error.message);
-                        Vec::new()
-                    }
-                };
-                let saved = if let Some(at) = activity_at {
-                    writer.storage.save_bookmarks_with_activity(std::slice::from_ref(&next), &[], &credits, at)
-                } else {
-                    writer.storage.save_bookmarks([&next])
-                };
-                if let Err(error) = saved {
-                    next.dto.reason = Some(error.message);
-                } else if !credits.is_empty() {
-                    state.bookmark_activity.remove(&id);
-                }
-                state.bookmarks.insert(id, next);
-                state.bookmarks_changed();
-            })
-            .await;
+            resolve_bookmark_task(app, cancel, params).await;
         });
     }
+}
+
+struct BookmarkResolveParams {
+    id: u64,
+    epoch: u64,
+    key: ResourceKey,
+    account: Credentials,
+    fingerprint: String,
+    activity_at: Option<i64>,
+    expand_activity: bool,
+}
+
+async fn resolve_bookmark_task(
+    app: Arc<App>,
+    cancel: CancellationToken,
+    params: BookmarkResolveParams,
+) {
+    let result = tokio::select! {
+        _ = cancel.cancelled() => None,
+        result = fetch_bookmark_update(&app, &params.key, &params.account, params.expand_activity) => Some(result),
+    };
+    if result.as_ref().is_some_and(|result| {
+        result
+            .as_ref()
+            .is_err_and(|error| error.code == "invalid_token")
+    }) {
+        app.reject_runtime_account(params.epoch);
+    }
+    let writer = app.clone();
+    let _ = tokio::task::spawn_blocking(move || apply_bookmark_resolution(&writer, params, result))
+        .await;
+}
+
+async fn fetch_bookmark_update(
+    app: &App,
+    key: &ResourceKey,
+    account: &Credentials,
+    expand_activity: bool,
+) -> std::result::Result<
+    (
+        crate::qobuz::BookmarkSummary,
+        Vec<crate::search::activity::Credit>,
+    ),
+    crate::qobuz::QobuzError,
+> {
+    let _worker = app.bookmark_workers.acquire().await.ok();
+    let mut summary = app.qobuz.resolve_bookmark_summary(key, account).await?;
+    if let Some(url) = &summary.thumbnail_url {
+        summary.thumbnail = app.media.thumbnail(url).await;
+    }
+    let credits = if expand_activity {
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(8),
+            app.qobuz
+                .resolve_resource_for_job(key, account, false, false),
+        )
+        .await;
+        resolved
+            .ok()
+            .and_then(std::result::Result::ok)
+            .map(|plan| {
+                plan.tracks
+                    .iter()
+                    .filter_map(|track| {
+                        crate::search::activity::Credit::from_track(track, key.kind)
+                    })
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        summary.activity.iter().cloned().collect::<Vec<_>>()
+    };
+    Ok((summary, credits))
+}
+
+fn apply_bookmark_resolution(
+    writer: &App,
+    params: BookmarkResolveParams,
+    result: Option<
+        std::result::Result<
+            (
+                crate::qobuz::BookmarkSummary,
+                Vec<crate::search::activity::Credit>,
+            ),
+            crate::qobuz::QobuzError,
+        >,
+    >,
+) {
+    let mut state = writer.state();
+    state.bookmark_requests.remove(&(params.id, params.epoch));
+    if state.account_epoch != params.epoch || state.closing {
+        return;
+    }
+    let Some(mut next) = state.bookmarks.get(&params.id).cloned() else {
+        return;
+    };
+    let Some(result) = result else {
+        return;
+    };
+    let credits = match result {
+        Ok((summary, credits)) => {
+            next.update(summary, params.fingerprint);
+            credits
+        }
+        Err(error) => {
+            next.dto.reason = Some(error.message);
+            Vec::new()
+        }
+    };
+    let saved = if let Some(at) = params.activity_at {
+        writer
+            .storage
+            .save_bookmarks_with_activity(std::slice::from_ref(&next), &[], &credits, at)
+    } else {
+        writer.storage.save_bookmarks([&next])
+    };
+    if let Err(error) = saved {
+        next.dto.reason = Some(error.message);
+    } else if !credits.is_empty() {
+        state.bookmark_activity.remove(&params.id);
+    }
+    state.bookmarks.insert(params.id, next);
+    state.bookmarks_changed();
 }

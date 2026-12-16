@@ -81,7 +81,10 @@ pub(crate) struct WorkerSnapshot {
 
 impl CpuWorker {
     pub fn snapshot(&self) -> WorkerSnapshot {
-        let queue = self.queue.lock().unwrap();
+        let queue = self
+            .queue
+            .lock()
+            .expect("artwork worker queue mutex poisoned");
         WorkerSnapshot {
             lifecycle_generation: self.cycle.load(Ordering::Relaxed),
             running: self.running.load(Ordering::Relaxed),
@@ -91,13 +94,20 @@ impl CpuWorker {
             queue_micros: self.queue_micros.load(Ordering::Relaxed),
             transform_micros: self.transform_micros.load(Ordering::Relaxed),
             peak_bytes: self.peak_bytes.load(Ordering::Relaxed),
-            cpu_extensions: self.dispatch.lock().unwrap().clone(),
+            cpu_extensions: self
+                .dispatch
+                .lock()
+                .expect("artwork worker dispatch mutex poisoned")
+                .clone(),
             operation: self.operation.load(Ordering::Relaxed),
         }
     }
 
     pub(super) fn promote(&self, identity: i64) {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self
+            .queue
+            .lock()
+            .expect("artwork worker queue mutex poisoned");
         if let Some(index) = queue
             .speculative
             .iter()
@@ -124,7 +134,10 @@ impl CpuWorker {
         } = request;
         let (reply, receiver) = oneshot::channel();
         let start = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self
+                .queue
+                .lock()
+                .expect("artwork worker queue mutex poisoned");
             if queue.foreground.len() + queue.speculative.len() >= MAX_QUEUED
                 || app.stop.is_cancelled()
             {
@@ -162,76 +175,102 @@ impl CpuWorker {
             .unwrap_or_else(|_| Err(MediaError::cancelled()))
     }
 
-    async fn run(&self, stop: CancellationToken) {
-        let mut worker: Option<TransformWorker> = None;
-        let initial = TransformWorker::default();
-        *self.dispatch.lock().unwrap() = initial.cpu_extensions();
-        drop(initial);
+    async fn pop_or_wait(
+        &self,
+        stop: &CancellationToken,
+        worker: &mut Option<TransformWorker>,
+    ) -> Option<Job> {
         loop {
             let notified = self.ready.notified();
             let next = {
-                let mut queue = self.queue.lock().unwrap();
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .expect("artwork worker queue mutex poisoned");
                 queue
                     .foreground
                     .pop_front()
                     .or_else(|| queue.speculative.pop_front())
             };
-            let Some(job) = next else {
-                if worker.is_some() {
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => break,
-                        _ = notified => continue,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
-                            // Release resize scratch buffers when artwork encoding goes idle.
-                            worker = None;
-                            continue;
-                        }
+            if let Some(job) = next {
+                return Some(job);
+            }
+            if worker.is_some() {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return None,
+                    _ = notified => continue,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
+                        // Release resize scratch buffers when artwork encoding goes idle.
+                        *worker = None;
+                        continue;
                     }
                 }
-                tokio::select! { biased; _ = stop.cancelled() => break, _ = notified => continue }
-            };
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return None,
+                _ = notified => continue,
+            }
+        }
+    }
+
+    async fn execute_job(&self, job: Job, worker: &mut Option<TransformWorker>) {
+        self.cycle.store(job.cycle, Ordering::Relaxed);
+        self.operation.store(job.identity, Ordering::Relaxed);
+        self.queue_micros
+            .fetch_add(job.queued.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.running.store(1, Ordering::Release);
+        let mut active_worker = worker.take().unwrap_or_default();
+        // Never select/drop this join on cancellation. Ownership and the one-worker slot
+        // remain here until the actual CPU closure exits, even if all requesters disappear.
+        let joined = tokio::task::spawn_blocking(move || {
+            let result = active_worker.transform(&job.bytes, job.class, job.ladder, &job.cancel);
+            (active_worker, job.reply, result)
+        })
+        .await;
+        self.running.store(0, Ordering::Release);
+        match joined {
+            Ok((reusable, reply, result)) => {
+                *worker = Some(reusable);
+                if let Ok(set) = &result {
+                    self.transform_micros
+                        .fetch_add((set.timings.total_ms * 1000.0) as u64, Ordering::Relaxed);
+                    self.peak_bytes
+                        .fetch_max(set.timings.estimated_peak_bytes, Ordering::Relaxed);
+                    self.completed.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.cancelled.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = reply.send(result);
+            }
+            Err(_) => {
+                *worker = None;
+                self.cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    async fn run(&self, stop: CancellationToken) {
+        let mut worker: Option<TransformWorker> = None;
+        let initial = TransformWorker::default();
+        *self
+            .dispatch
+            .lock()
+            .expect("artwork worker dispatch mutex poisoned") = initial.cpu_extensions();
+        drop(initial);
+        while let Some(job) = self.pop_or_wait(&stop, &mut worker).await {
             if job.cancel.is_cancelled() || stop.is_cancelled() {
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
                 let _ = job.reply.send(Err(MediaError::cancelled()));
                 continue;
             }
-            self.cycle.store(job.cycle, Ordering::Relaxed);
-            self.operation.store(job.identity, Ordering::Relaxed);
-            self.queue_micros
-                .fetch_add(job.queued.elapsed().as_micros() as u64, Ordering::Relaxed);
-            self.running.store(1, Ordering::Release);
-            let mut active_worker = worker.take().unwrap_or_default();
-            // Never select/drop this join on cancellation. Ownership and the one-worker slot
-            // remain here until the actual CPU closure exits, even if all requesters disappear.
-            let joined = tokio::task::spawn_blocking(move || {
-                let result =
-                    active_worker.transform(&job.bytes, job.class, job.ladder, &job.cancel);
-                (active_worker, job.reply, result)
-            })
-            .await;
-            self.running.store(0, Ordering::Release);
-            match joined {
-                Ok((reusable, reply, result)) => {
-                    worker = Some(reusable);
-                    if let Ok(set) = &result {
-                        self.transform_micros
-                            .fetch_add((set.timings.total_ms * 1000.0) as u64, Ordering::Relaxed);
-                        self.peak_bytes
-                            .fetch_max(set.timings.estimated_peak_bytes, Ordering::Relaxed);
-                        self.completed.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        self.cancelled.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let _ = reply.send(result);
-                }
-                Err(_) => {
-                    worker = None;
-                    self.cancelled.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            self.execute_job(job, &mut worker).await;
         }
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self
+            .queue
+            .lock()
+            .expect("artwork worker queue mutex poisoned");
         queue.foreground.clear();
         queue.speculative.clear();
     }

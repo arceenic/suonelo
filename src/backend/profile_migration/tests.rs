@@ -131,3 +131,16 @@ fn fresh_profile_does_not_invent_a_migration() {
     assert_eq!(prepare(&data).unwrap(), data.join(CURRENT));
     assert!(!data.join(JOURNAL).exists());
 }
+
+#[test]
+fn clean_existing_profile_without_legacy_or_journal_skips_integrity_check() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let current = data.join(CURRENT);
+    // Write a newer user_version that `checked()` would reject if `prepare()` opened SQLite.
+    let db = Connection::open(&current).unwrap();
+    db.pragma_update(None, "user_version", 99).unwrap();
+    drop(db);
+    assert_eq!(prepare(&data).unwrap(), current);
+}

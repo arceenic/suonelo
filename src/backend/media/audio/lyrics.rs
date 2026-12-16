@@ -2,8 +2,6 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use super::super::{Media, MediaError, output_store::Receipt};
-#[cfg(target_os = "macos")]
-use super::inspect::verify_full_duration;
 use super::{AudioRequest, LyricsOutput, inspect::bad_audio};
 use crate::qobuz::Lyrics;
 

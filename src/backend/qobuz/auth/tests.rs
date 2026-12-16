@@ -1,5 +1,5 @@
-use super::*;
 use super::discovery::player_bundle_path;
+use super::*;
 #[cfg(target_os = "macos")]
 use zeroize::Zeroizing;
 
@@ -46,7 +46,11 @@ async fn rejected_discovered_app_id_can_use_the_remembered_pair() {
             std::future::ready(if accepted {
                 Ok(("42".into(), SessionSummary::default()))
             } else {
-                Err(QobuzError::new("account_rejected", "Qobuz rejected the token or App ID without identifying which.", false))
+                Err(QobuzError::new(
+                    "account_rejected",
+                    "Qobuz rejected the token or App ID without identifying which.",
+                    false,
+                ))
             })
         },
     )
@@ -69,12 +73,21 @@ async fn remembered_pair_is_not_tried_after_an_unrelated_error_or_repeated_app_i
         ("", "987654321", "rate_limit", &["123456789"][..]),
         ("", "987654321", "network", &["123456789"][..]),
         ("", "123456789", "invalid_app_id", &["123456789"][..]),
-        ("987654321", "987654321", "account_rejected", &["987654321", "123456789"][..]),
+        (
+            "987654321",
+            "987654321",
+            "account_rejected",
+            &["987654321", "123456789"][..],
+        ),
     ] {
         let input = Credentials {
             token: "fixture-token".into(),
             app_id: first_id.into(),
-            app_secret: if first_id.is_empty() { String::new() } else { "previous-fixture-key".into() },
+            app_secret: if first_id.is_empty() {
+                String::new()
+            } else {
+                "previous-fixture-key".into()
+            },
             transport: TokenTransport::Query,
             access_mode: AccessMode::Unknown,
             app_pair_discovered: false,
@@ -89,15 +102,18 @@ async fn remembered_pair_is_not_tried_after_an_unrelated_error_or_repeated_app_i
             !first_id.is_empty(),
             Some(&remembered),
             |_| {},
-            || async { Ok(Candidates {
-                app_id: "123456789".into(),
-                secrets: vec!["discovered-fixture-key".into()],
-            }) },
+            || async {
+                Ok(Candidates {
+                    app_id: "123456789".into(),
+                    secrets: vec!["discovered-fixture-key".into()],
+                })
+            },
             |candidate| {
                 calls.borrow_mut().push(candidate.app_id.clone());
                 std::future::ready(Err(QobuzError::new(error_code, "fixture", false)))
             },
-        ).await;
+        )
+        .await;
         assert_eq!(result.err().unwrap().code, error_code);
         assert_eq!(calls.into_inner(), expected_calls);
     }
@@ -117,7 +133,10 @@ async fn token_validation_requests_only_identity_for_fresh_manual_saved_and_reus
         api: Box::new({
             let calls = api_calls.clone();
             move |endpoint, params, credentials| {
-                calls.lock().unwrap().push((endpoint, credentials.app_id.clone()));
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((endpoint, credentials.app_id.clone()));
                 assert_eq!(endpoint, "user/get");
                 assert!(params.is_empty(), "identity needs no legacy parameters");
                 assert_eq!(credentials.transport, TokenTransport::Query);
@@ -156,21 +175,38 @@ async fn token_validation_requests_only_identity_for_fresh_manual_saved_and_reus
         let credentials = Credentials {
             token: "fixture-token".into(),
             app_id: app_id.into(),
-            app_secret: if app_id.is_empty() { String::new() } else { "fixture-key".into() },
+            app_secret: if app_id.is_empty() {
+                String::new()
+            } else {
+                "fixture-key".into()
+            },
             transport: TokenTransport::Query,
             access_mode: AccessMode::Unknown,
             app_pair_discovered: false,
         };
-        let (verified, id) = client.validate_account(&credentials, retry, None).await.unwrap();
+        let (verified, id) = client
+            .validate_account(&credentials, retry, None)
+            .await
+            .unwrap();
         assert_eq!(id, "42");
         assert_eq!(verified.access_mode, AccessMode::Unknown);
         if discovered {
             assert_eq!(verified.app_secret, "test-secret");
         }
         let actual = std::mem::take(&mut *api_calls.lock().unwrap());
-        assert_eq!(actual.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), expected_api);
+        assert_eq!(
+            actual.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(),
+            expected_api
+        );
         let actual = std::mem::take(&mut *player_calls.lock().unwrap());
-        assert_eq!(actual, if discovered { vec!["/login", "/resources/1.2.3/bundle.js"] } else { vec![] });
+        assert_eq!(
+            actual,
+            if discovered {
+                vec!["/login", "/resources/1.2.3/bundle.js"]
+            } else {
+                vec![]
+            }
+        );
     }
     let mut saved = Credentials {
         token: "fixture-token".into(),
@@ -183,7 +219,15 @@ async fn token_validation_requests_only_identity_for_fresh_manual_saved_and_reus
     let (_, id) = client.validate_account(&saved, false, None).await.unwrap();
     assert_eq!(id, "42");
     saved.token = "invalid-identity".into();
-    assert_eq!(client.validate_account(&saved, true, None).await.err().unwrap().code, "invalid_response");
+    assert_eq!(
+        client
+            .validate_account(&saved, true, None)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "invalid_response"
+    );
     assert_eq!(api_calls.lock().unwrap().len(), 2);
     assert!(player_calls.lock().unwrap().is_empty());
 }
@@ -209,7 +253,13 @@ async fn hosted_validation_prefers_a_signed_full_offer_and_revalidates_saved_pre
                     }
                     "track/search" => Ok(json!({"tracks":{"items":[]}})),
                     "track/getFileUrl" => {
-                        let format = params.iter().find(|(key, _)| *key == "format_id").unwrap().1.parse::<u32>().unwrap();
+                        let format = params
+                            .iter()
+                            .find(|(key, _)| *key == "format_id")
+                            .unwrap()
+                            .1
+                            .parse::<u32>()
+                            .unwrap();
                         let preview = credentials.app_secret == "preview-key";
                         Ok(json!({
                             "sample":preview, "format_id":format, "url":"https://example.test/offer"
@@ -219,7 +269,9 @@ async fn hosted_validation_prefers_a_signed_full_offer_and_revalidates_saved_pre
                 }
             }
         }),
-        player_text: Box::new(|_| panic!("hosted verification uses an existing pair or fetched bundle")),
+        player_text: Box::new(|_| {
+            panic!("hosted verification uses an existing pair or fetched bundle")
+        }),
     }));
     let input = Credentials {
         token: "hosted-token".into(),
@@ -231,16 +283,39 @@ async fn hosted_validation_prefers_a_signed_full_offer_and_revalidates_saved_pre
     };
     let (verified, _) = client.validate_account(&input, false, None).await.unwrap();
     assert_eq!(verified.access_mode, AccessMode::Preview);
-    assert_eq!(*calls.lock().unwrap(), ["user/get", "track/getFileUrl", "track/getFileUrl", "track/search"]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "user/get",
+            "track/getFileUrl",
+            "track/getFileUrl",
+            "track/search"
+        ]
+    );
     calls.lock().unwrap().clear();
 
-    let (verified, _) = client.validate_with_candidates(&input, Some(Candidates {
-        app_id: input.app_id.clone(),
-        secrets: vec!["preview-key".into(), "full-key".into()],
-    })).await.unwrap();
+    let (verified, _) = client
+        .validate_with_candidates(
+            &input,
+            Some(Candidates {
+                app_id: input.app_id.clone(),
+                secrets: vec!["preview-key".into(), "full-key".into()],
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(verified.access_mode, AccessMode::Full);
     assert_eq!(verified.app_secret, "full-key");
-    assert_eq!(*calls.lock().unwrap(), ["user/get", "track/getFileUrl", "track/getFileUrl", "track/search", "track/getFileUrl"]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "user/get",
+            "track/getFileUrl",
+            "track/getFileUrl",
+            "track/search",
+            "track/getFileUrl"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -396,8 +471,7 @@ fn requires_one_distinct_well_formed_production_id_and_deduplicates_keys() {
     let candidates = parse_player_bundle(&format!("{valid},{duplicate}{parts}")).unwrap();
     assert_eq!(candidates.secrets, ["test-secret"]);
     assert!(
-        parse_player_bundle(&format!(r#"staging:{{api:{{appId:"123456789"}}}}{parts}"#))
-            .is_none()
+        parse_player_bundle(&format!(r#"staging:{{api:{{appId:"123456789"}}}}{parts}"#)).is_none()
     );
     for extra in [
         r#"production:{api:{appId:"987654321"}}"#,
@@ -456,8 +530,7 @@ fn distinguishes_full_streams_and_explicit_mp3_previews() {
         verify_discovered_offer(Ok(valid.clone()), 5).unwrap(),
         SigningProbe::Verified
     );
-    let cd =
-        json!({"sample":false,"format_id":6,"url":"https://example.test/stream?sig=fixture"});
+    let cd = json!({"sample":false,"format_id":6,"url":"https://example.test/stream?sig=fixture"});
     assert_eq!(
         verify_discovered_offer(Ok(cd), 6).unwrap(),
         SigningProbe::Verified
@@ -660,14 +733,18 @@ async fn rediscovery_shares_the_original_forty_five_second_deadline() {
         || async {
             discovery_calls.set(discovery_calls.get() + 1);
             tokio::time::sleep(Duration::from_secs(20)).await;
-            Ok(Candidates { app_id: "987654321".into(), secrets: vec!["fresh-key".into()] })
+            Ok(Candidates {
+                app_id: "987654321".into(),
+                secrets: vec!["fresh-key".into()],
+            })
         },
         |_| async {
             identity_calls.set(identity_calls.get() + 1);
             tokio::time::sleep(Duration::from_secs(30)).await;
             Err(QobuzError::new("invalid_app_id", "fixture", false))
         },
-    )).await;
+    ))
+    .await;
     assert_eq!(result.err().unwrap().code, "validation_timeout");
     assert_eq!(start.elapsed(), Duration::from_secs(45));
     assert_eq!((identity_calls.get(), discovery_calls.get()), (1, 1));
@@ -709,7 +786,8 @@ fn token_extract_parses_all_supported_formats_and_zeroizes() {
     assert_eq!(&*padded.token, "fixture-token_123");
     assert!(!padded.extracted);
 
-    let header = extract_token_input("X-User-Auth-Token: hdr-tok-1\r\nX-App-Id: 123456789").unwrap();
+    let header =
+        extract_token_input("X-User-Auth-Token: hdr-tok-1\r\nX-App-Id: 123456789").unwrap();
     assert_eq!(&*header.token, "hdr-tok-1");
     assert_eq!(header.app_id.as_deref(), Some("123456789"));
     assert!(header.extracted);
@@ -719,7 +797,10 @@ fn token_extract_parses_all_supported_formats_and_zeroizes() {
     assert_eq!(query.app_id.as_deref(), Some("123456789"));
     assert!(query.extracted);
 
-    let json_primary = extract_token_input(r#"{"token":"fallback","user_auth_token":"json\/tok","app_id":"987654321"}"#).unwrap();
+    let json_primary = extract_token_input(
+        r#"{"token":"fallback","user_auth_token":"json\/tok","app_id":"987654321"}"#,
+    )
+    .unwrap();
     assert_eq!(&*json_primary.token, "json/tok");
     assert_eq!(json_primary.app_id.as_deref(), Some("987654321"));
     assert!(json_primary.extracted);
@@ -738,6 +819,16 @@ fn token_extract_parses_all_supported_formats_and_zeroizes() {
     assert_eq!(&*wiped, "curl-tok");
     wiped.zeroize();
     assert!(wiped.is_empty());
+}
+
+#[test]
+fn extracted_token_debug_redacts_secret_token() {
+    let extracted =
+        extract_token_input("X-User-Auth-Token: super-secret-tok\r\nX-App-Id: 123456789").unwrap();
+    let rendered = format!("{extracted:?}");
+    assert!(!rendered.contains("super-secret-tok"));
+    assert!(rendered.contains("REDACTED"));
+    assert!(rendered.contains("123456789"));
 }
 
 #[test]

@@ -19,6 +19,7 @@ pub(crate) struct NegotiatedPcm {
     pub representation: PcmRepresentation,
     pub alignment: PcmAlignment,
 }
+
 impl From<&PcmFormatDto> for NegotiatedPcm {
     fn from(format: &PcmFormatDto) -> Self {
         Self {
@@ -70,6 +71,86 @@ pub(super) struct OutputPipe {
     pub decoder_thread: Thread,
 }
 
+/// Wait-free SPSC frame-aligned byte ring producer (sole writer, `!Sync`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) struct ByteRingProducer {
+    tx: Producer<u8>,
+    stride: usize,
+}
+
+/// Wait-free SPSC frame-aligned byte ring consumer (sole reader, `!Sync`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) struct ByteRingConsumer {
+    rx: Consumer<u8>,
+    stride: usize,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn byte_ring(frames: usize, stride: usize) -> (ByteRingProducer, ByteRingConsumer) {
+    let stride = stride.max(1);
+    let capacity = frames.max(1).saturating_mul(stride);
+    let (tx, rx) = RingBuffer::new(capacity);
+    (
+        ByteRingProducer { tx, stride },
+        ByteRingConsumer { rx, stride },
+    )
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl ByteRingProducer {
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    pub fn write(&mut self, src: &[u8]) -> usize {
+        let avail = (self.tx.slots() / self.stride) * self.stride;
+        let aligned = (src.len() / self.stride) * self.stride;
+        let take = avail.min(aligned);
+        if take == 0 {
+            return 0;
+        }
+        let Ok(mut chunk) = self.tx.write_chunk(take) else {
+            return 0;
+        };
+        let (first, second) = chunk.as_mut_slices();
+        let split = first.len();
+        first.copy_from_slice(&src[..split]);
+        second.copy_from_slice(&src[split..take]);
+        chunk.commit_all();
+        take
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl ByteRingConsumer {
+    pub fn read(&mut self, dst: &mut [u8]) -> usize {
+        let avail = (self.rx.slots() / self.stride) * self.stride;
+        let aligned = (dst.len() / self.stride) * self.stride;
+        let want = avail.min(aligned);
+        if want == 0 {
+            return 0;
+        }
+        let Ok(chunk) = self.rx.read_chunk(want) else {
+            return 0;
+        };
+        let (first, second) = chunk.as_slices();
+        let split = first.len();
+        dst[..split].copy_from_slice(first);
+        dst[split..want].copy_from_slice(second);
+        chunk.commit_all();
+        want
+    }
+
+    pub fn clear(&mut self) {
+        let avail = self.rx.slots();
+        if avail > 0
+            && let Ok(chunk) = self.rx.read_chunk(avail)
+        {
+            chunk.commit_all();
+        }
+    }
+}
+
 pub(super) fn create_pipe(
     header: BlockHeader,
     period: usize,
@@ -82,8 +163,7 @@ pub(super) fn create_pipe(
     for _ in 0..slots {
         returned
             .push(PcmBlock::new(period, header.channels, header))
-            .ok()
-            .unwrap();
+            .expect("rtrb ring buffer has capacity for preallocated slots");
     }
     (
         DecoderPipe {
@@ -159,3 +239,7 @@ impl PcmBlock {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "blocks_tests.rs"]
+mod tests;

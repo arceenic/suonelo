@@ -12,6 +12,7 @@ pub(super) struct ContentTimeline {
     length: usize,
     completed: u64,
 }
+
 impl ContentTimeline {
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -21,27 +22,27 @@ impl ContentTimeline {
             completed: 0,
         }
     }
+
     pub fn reset(&mut self) {
         self.head = 0;
         self.length = 0;
         self.completed = 0;
     }
+
     pub fn presented(&self, position: u64) -> u64 {
-        self.completed
-            + (0..self.length)
-                .map(|n| {
-                    let span = self.spans[(self.head + n) % self.spans.len()];
-                    position.saturating_sub(span.start).min(span.frames)
-                })
-                .sum::<u64>()
+        (0..self.length).fold(self.completed, |acc, n| {
+            let span = self.spans[(self.head + n) % self.spans.len()];
+            acc.saturating_add(position.saturating_sub(span.start).min(span.frames))
+        })
     }
+
     pub fn submit(&mut self, position: u64, start: u64, frames: u64) -> bool {
         while self.length > 0 {
             let span = self.spans[self.head];
             if span.start.saturating_add(span.frames) > position {
                 break;
             }
-            self.completed += span.frames;
+            self.completed = self.completed.saturating_add(span.frames);
             self.head = (self.head + 1) % self.spans.len();
             self.length -= 1;
         }
@@ -75,6 +76,7 @@ pub(crate) struct SinkMeasurement {
 #[cfg(test)]
 mod tests {
     use super::ContentTimeline;
+
     #[test]
     fn device_silence_never_advances_content_and_bounded_intervals_retire() {
         let mut ledger = ContentTimeline::new(2);
@@ -87,5 +89,13 @@ mod tests {
         assert_eq!(ledger.presented(1017), 22);
         ledger.reset();
         assert_eq!(ledger.presented(2000), 0);
+    }
+
+    #[test]
+    fn saturating_timeline_math_prevents_u64_overflow() {
+        let mut ledger = ContentTimeline::new(2);
+        assert!(ledger.submit(0, 0, u64::MAX - 4));
+        assert!(ledger.submit(u64::MAX - 1, u64::MAX - 10, 10));
+        assert_eq!(ledger.presented(u64::MAX), u64::MAX);
     }
 }

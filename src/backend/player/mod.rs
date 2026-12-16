@@ -1,20 +1,22 @@
 mod artwork;
+#[cfg(all(test, feature = "artwork-qualification"))]
+pub(crate) mod artwork_qualification;
 mod blocks;
 mod control;
 mod controls;
 mod decoder;
 mod decoder_owner;
 pub mod dto;
+mod error;
 mod flac_seek;
 mod ledger;
 mod library;
 mod output;
 mod transport;
-#[cfg(all(test, feature = "artwork-qualification"))]
-pub(crate) mod artwork_qualification;
 
-use crate::error::{AppError, Result};
+use crate::error::Result;
 use dto::{AudioDeviceDto, LocalTrackEntry, PlayerEvent, PlayerSnapshot};
+use error::PlayerError;
 use output::{OpenedOutput, OutputRequest, VolumeControl, open_output};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -138,15 +140,14 @@ impl Player {
     }
 
     pub fn list_devices() -> Result<Vec<AudioDeviceDto>> {
-        output::list_audio_devices()
-            .map_err(|m| AppError::new("player_devices_failed", "player", m, true))
+        output::list_audio_devices().map_err(|m| PlayerError::DevicesFailed(m).into_app_error())
     }
 
     pub fn snapshot(&self) -> PlayerSnapshot {
         self.shared
             .snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("player snapshot mutex poisoned")
             .clone()
     }
 
@@ -160,36 +161,21 @@ impl Player {
         build: impl FnOnce(mpsc::SyncSender<PlayerSnapshot>) -> Cmd,
     ) -> Result<PlayerSnapshot> {
         if self.shared.closed.load(Ordering::Acquire) {
-            return Err(AppError::new(
-                "player_unavailable",
-                "player",
-                "Audio transport shut down.",
-                false,
-            ));
+            return Err(PlayerError::Unavailable("Audio transport shut down.").into());
         }
         ensure_worker(&self.shared);
         let (tx, rx) = mpsc::sync_channel(1);
 
         let command_id = {
-            let mut q = self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = self.shared.cmds.lock().expect("player cmds mutex poisoned");
             if self.shared.closed.load(Ordering::Acquire) {
-                return Err(AppError::new(
-                    "player_unavailable",
-                    "player",
-                    "Audio transport shut down.",
-                    false,
-                ));
+                return Err(PlayerError::Unavailable("Audio transport shut down.").into());
             }
             let command = build(tx);
             if self.shared.suspended.load(Ordering::Acquire)
                 && !matches!(command, Cmd::Suspend { .. } | Cmd::Stop { .. })
             {
-                return Err(AppError::new(
-                    "application_suspended",
-                    "player",
-                    "Playback is paused while the computer sleeps.",
-                    true,
-                ));
+                return Err(PlayerError::Suspended.into());
             }
             let id = self.shared.command_sequence.fetch_add(1, Ordering::Relaxed) + 1;
             q.push_back(QueuedCommand { id, command });
@@ -197,21 +183,11 @@ impl Player {
             id
         };
         self.shared.wake.notify_all();
-        let snapshot = rx.recv().map_err(|_| {
-            AppError::new(
-                "player_unavailable",
-                "player",
-                "Audio worker shut down.",
-                false,
-            )
-        })?;
+        let snapshot = rx
+            .recv()
+            .map_err(|_| PlayerError::Unavailable("Audio worker shut down."))?;
         if self.shared.command_sequence.load(Ordering::Acquire) != command_id {
-            return Err(AppError::new(
-                "player_superseded",
-                "player",
-                "A newer playback command superseded this operation.",
-                false,
-            ));
+            return Err(PlayerError::Superseded.into());
         }
         Ok(snapshot)
     }
@@ -225,7 +201,7 @@ impl Drop for Player {
 
 fn shutdown_sync(shared: &Arc<Shared>) {
     {
-        let mut q = shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = shared.cmds.lock().expect("player cmds mutex poisoned");
         if shared.closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -240,7 +216,7 @@ fn shutdown_sync(shared: &Arc<Shared>) {
     let handle = shared
         .worker
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .expect("player worker mutex poisoned")
         .take();
     if let Some(h) = handle {
         let _ = h.join();
@@ -248,7 +224,7 @@ fn shutdown_sync(shared: &Arc<Shared>) {
 }
 
 fn ensure_worker(shared: &Arc<Shared>) {
-    let mut guard = shared.worker.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = shared.worker.lock().expect("player worker mutex poisoned");
     if shared.closed.load(Ordering::Acquire) {
         return;
     }
@@ -268,7 +244,7 @@ pub(super) fn emit_event(shared: &Shared, ev: PlayerEvent) {
     let channels = shared
         .channels
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .expect("player channels mutex poisoned")
         .clone();
     let mut failed = Vec::new();
     for ch in &channels {
@@ -280,7 +256,7 @@ pub(super) fn emit_event(shared: &Shared, ev: PlayerEvent) {
         shared
             .channels
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("player channels mutex poisoned")
             .retain(|ch| !failed.contains(&ch.id()));
     }
 }

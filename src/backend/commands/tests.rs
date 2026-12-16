@@ -76,3 +76,13 @@ async fn confirm_exit_on_pending_gates_close_confirmation_and_shutdown_clears_qu
     app.shutdown().await;
     assert!(!app.state().queue.pending());
 }
+
+#[tokio::test]
+async fn account_stop_player_if_active_offloads_off_async_worker_cleanly() {
+    let root = tempfile::tempdir().unwrap();
+    let app = App::initialize_root(root.path().to_owned()).unwrap();
+    super::account::stop_player_if_active(app.clone())
+        .await
+        .unwrap();
+    app.shutdown().await;
+}

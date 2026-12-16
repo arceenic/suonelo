@@ -56,7 +56,7 @@ pub(super) fn app() -> (tempfile::TempDir, Arc<App>, String) {
                 .map_err(crate::error::AppError::database)
         })
         .unwrap();
-    (directory, app, target.source())
+    (directory, app, target.source.to_string())
 }
 
 pub(super) fn publish(

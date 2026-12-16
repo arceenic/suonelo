@@ -99,26 +99,50 @@ pub(super) fn persist(path: &Path, record: &SecretRecord) -> Result<()> {
 }
 
 #[cfg(windows)]
+struct DpapiOutput(windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB);
+
+#[cfg(windows)]
+impl Drop for DpapiOutput {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use zeroize::Zeroize;
+
+        if !self.0.pbData.is_null() {
+            if self.0.cbData > 0 {
+                // SAFETY: `pbData` was allocated by DPAPI with `cbData` writable bytes
+                // and has not been freed yet.
+                let slice = unsafe {
+                    std::slice::from_raw_parts_mut(self.0.pbData, self.0.cbData as usize)
+                };
+                slice.zeroize();
+            }
+            // SAFETY: `pbData` was allocated by `CryptProtectData`/`CryptUnprotectData`
+            // and is freed once in `Drop` via `LocalFree`.
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0.pbData.cast()))) };
+            self.0.pbData = std::ptr::null_mut();
+            self.0.cbData = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn protect(bytes: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     #[cfg(test)]
     use windows::Win32::Security::Cryptography::CRYPTPROTECT_LOCAL_MACHINE;
     use windows::{
-        Win32::{
-            Foundation::{HLOCAL, LocalFree},
-            Security::Cryptography::{
-                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-            },
+        Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
         },
         core::w,
     };
-    use zeroize::Zeroize;
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(bytes.len()).map_err(|_| vault_io())?,
         pbData: bytes.as_mut_ptr(),
     };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // DPAPI allocates the output. Copy it out, then clear and free the native buffer.
-    unsafe {
+    let mut output = DpapiOutput(CRYPT_INTEGER_BLOB::default());
+    // SAFETY: `input` borrows `bytes` (`cbData` bytes) for the synchronous DPAPI call,
+    // and `output` wraps the DPAPI-allocated result in `DpapiOutput` for RAII zeroize and `LocalFree`.
+    let status = unsafe {
         if encrypt {
             let status = CryptProtectData(
                 &input,
@@ -127,13 +151,13 @@ pub(super) fn protect(bytes: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u
                 None,
                 None,
                 CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
+                &mut output.0,
             );
             // Headless Windows CI services can lack a loaded user profile for user-scoped DPAPI.
             // Production builds always require user-scoped DPAPI; only tests fall back to machine scope.
             #[cfg(test)]
             let status = status.or_else(|_| {
-                output = CRYPT_INTEGER_BLOB::default();
+                output = DpapiOutput(CRYPT_INTEGER_BLOB::default());
                 CryptProtectData(
                     &input,
                     w!("suonelo credentials"),
@@ -141,7 +165,7 @@ pub(super) fn protect(bytes: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u
                     None,
                     None,
                     CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
-                    &mut output,
+                    &mut output.0,
                 )
             });
             status
@@ -153,19 +177,24 @@ pub(super) fn protect(bytes: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u
                 None,
                 None,
                 CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
+                &mut output.0,
             )
         }
-        .map_err(|_| vault_io())?;
-        if output.pbData.is_null() {
-            return Err(vault_io());
-        }
-        let buffer = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
-        let result = Zeroizing::new(buffer.to_vec());
-        buffer.zeroize();
-        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-        Ok(result)
+    };
+    status.map_err(|_| vault_io())?;
+    let len = output.0.cbData as usize;
+    if len == 0 {
+        return Ok(Zeroizing::new(Vec::new()));
     }
+    if output.0.pbData.is_null() {
+        return Err(vault_io());
+    }
+    let mut result = Zeroizing::new(vec![0_u8; len]);
+    // SAFETY: `output.0.pbData` is non-null and DPAPI guarantees `len` valid bytes;
+    // `DpapiOutput::drop` zeroizes and frees the native buffer after copying.
+    let buffer = unsafe { std::slice::from_raw_parts(output.0.pbData, len) };
+    result.copy_from_slice(buffer);
+    Ok(result)
 }
 
 #[cfg(not(windows))]

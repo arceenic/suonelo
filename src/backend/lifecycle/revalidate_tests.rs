@@ -309,3 +309,76 @@ async fn current_probe_invalid_token_still_rejects_the_matching_account() {
     assert!(!app.lifecycle.queue_ready(8));
     app.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn non_retryable_error_exhausts_immediately_and_ignores_host_cooldowns() {
+    let (_directory, app, account) = fixture();
+    wake(&app).await;
+    app.qobuz
+        .recovery()
+        .rate_limited_host("cdn.fixture", Some("120"));
+    let start = tokio::time::Instant::now();
+    let admission = app.lifecycle.begin_queue_probe(7).unwrap();
+    let calls = AtomicUsize::new(0);
+    queue_with(
+        app.clone(),
+        admission,
+        7,
+        Some("verified-account".into()),
+        Some("42".into()),
+        account.clone(),
+        || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async {
+                Err(QobuzError {
+                    code: "missing_entitlement",
+                    message: "No streaming access".into(),
+                    retryable: false,
+                })
+            }
+        },
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(!app.lifecycle.queue_ready(7));
+    assert!(app.state().account.as_ref() == Some(&account));
+    assert!(app.qobuz.recovery_status(Some(&account)).retry_connection);
+
+    app.retry_connection().unwrap();
+    let retry_start = tokio::time::Instant::now();
+    let retry = app.lifecycle.begin_queue_probe(7).unwrap();
+    let retry_calls = AtomicUsize::new(0);
+    queue_with(
+        app.clone(),
+        retry,
+        7,
+        Some("verified-account".into()),
+        Some("42".into()),
+        account,
+        || {
+            retry_calls.fetch_add(1, Ordering::Relaxed);
+            async { Err(network_error()) }
+        },
+    )
+    .await;
+    assert_eq!(retry_calls.load(Ordering::Relaxed), 3);
+    assert!(
+        retry_start.elapsed() < Duration::from_secs(15),
+        "unrelated media host cooldown must not delay account wake probe"
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_suspend_after_rapid_resume_does_not_suspend_queue() {
+    let (_directory, app, _account) = fixture();
+    app.lifecycle.notify(PowerEvent::Suspend);
+    app.lifecycle.notify(PowerEvent::Resume);
+    service::suspend(&app, 1).await;
+    assert_eq!(app.lifecycle.snapshot().phase, Phase::Resuming);
+    assert!(!app.state().queue.suspended);
+    service::resume(&app, 1).await;
+    assert_eq!(app.lifecycle.snapshot().phase, Phase::Awake);
+    app.shutdown().await;
+}

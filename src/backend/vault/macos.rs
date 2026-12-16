@@ -258,11 +258,12 @@ pub(super) fn keychain_write(account: &str, record: &SecretRecord) -> Result<()>
     let bytes = encode_keychain_record(record)?;
     // Security.framework adds the generic password or atomically updates its data
     // on a duplicate item. It never deletes the previous item before writing.
-    security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, account, &bytes)
-        .map_err(|error| match error.code() {
+    security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, account, &bytes).map_err(
+        |error| match error.code() {
             KEYCHAIN_ITEM_NOT_FOUND => keychain_changed(),
             status => keychain_error(status),
-        })
+        },
+    )
 }
 
 pub(super) fn keychain_remove(account: &str) -> Result<()> {

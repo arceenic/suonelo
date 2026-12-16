@@ -9,8 +9,7 @@ mod playlist;
 mod template;
 mod thumbnail;
 mod transfer;
-#[cfg(all(test, feature = "artwork-qualification"))]
-pub(crate) use transfer::qualification::DownloadLoad;
+mod types;
 
 pub use assets::{
     ArtworkCache, ArtworkResolution, BookletSource, resolve_booklets, validate_cover_filename,
@@ -20,219 +19,30 @@ pub use audio::{AudioRequest, LyricsOutput};
 pub use metadata::{MetadataField, embed_lyrics_in_place};
 pub use output_store::{AudioReplacement, RECEIPT_SCHEMA, migrate_replacement_receipts};
 pub use template::{plan_output, preview_output};
+pub use types::{
+    AudioFormat, DeliveredQuality, LyricsMode, MediaError, OutputOptions, ReleaseLayout,
+    TransferPhase, TransferProgress,
+};
 
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, OwnedMutexGuard, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::qobuz::{QobuzError, ResolvedTrack};
+use crate::qobuz::ResolvedTrack;
 use crate::recovery::TransferContext;
-use output_store::{CheckCancelled, OutputStore, Stage};
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaError {
-    pub code: &'static str,
-    pub message: String,
-    pub retryable: bool,
-    pub path: Option<PathBuf>,
-}
-
-impl MediaError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>, retryable: bool) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            retryable,
-            path: None,
-        }
-    }
-
-    pub(crate) fn cancelled() -> Self {
-        Self::new("cancelled", "Work was cancelled.", true)
-    }
-
-    fn disk(error: std::io::Error) -> Self {
-        if error.kind() == std::io::ErrorKind::StorageFull
-            || cfg!(windows) && matches!(error.raw_os_error(), Some(39 | 112))
-        {
-            return Self::new(
-                "disk_full",
-                "The output drive is full. Free disk space and retry.",
-                true,
-            );
-        }
-        let message = match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                "The output location is missing. Choose a working destination and retry."
-            }
-            std::io::ErrorKind::PermissionDenied => {
-                "The output location denied access. Check its permissions and retry."
-            }
-            _ => "A file could not be written or read in the output location.",
-        };
-        Self::new("disk", message, true)
-    }
-
-    fn at_path(mut self, path: &Path) -> Self {
-        if self.path.is_none() {
-            self.path = Some(path.to_owned());
-        }
-        self
-    }
-}
-
-impl From<QobuzError> for MediaError {
-    fn from(error: QobuzError) -> Self {
-        Self::new(error.code, error.message, error.retryable)
-    }
-}
-
-impl std::fmt::Display for MediaError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for MediaError {}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LyricsMode {
-    Off,
-    Embed,
-    #[default]
-    External,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct OutputOptions {
-    pub quality: u8,
-    pub folder_template: String,
-    pub filename_template: String,
-    pub lyrics_mode: LyricsMode,
-    pub artwork: ArtworkResolution,
-    pub tags: BTreeMap<String, bool>,
-    pub limited_to_album_releases: bool,
-    pub allow_fallback: bool,
-    pub booklet_only: bool,
-    pub create_playlist: bool,
-    pub smart_discography: bool,
-    pub download_cover_art: bool,
-    pub embed_cover_art: bool,
-    pub cover_filename: String,
-    pub safe_mode: bool,
-}
-
-impl Default for OutputOptions {
-    fn default() -> Self {
-        Self {
-            quality: 4,
-            folder_template: "%album artist%/[(%year%)] %album name% [[Q%target quality%]][[%bit depth%-Bit %sampling rate%kHz]]".into(),
-            filename_template: "%track number%. %artist% - %track title%".into(),
-            lyrics_mode: LyricsMode::default(),
-            artwork: ArtworkResolution::Original,
-            tags: BTreeMap::new(),
-            limited_to_album_releases: false,
-            allow_fallback: true,
-            booklet_only: false,
-            create_playlist: false,
-            smart_discography: true,
-            download_cover_art: true,
-            embed_cover_art: true,
-            cover_filename: "cover".into(),
-            safe_mode: true,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum AudioFormat {
-    Mp3,
-    Flac,
-}
-
-impl AudioFormat {
-    fn extension(self) -> &'static str {
-        match self {
-            Self::Mp3 => "mp3",
-            Self::Flac => "flac",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeliveredQuality {
-    pub tier: u8,
-    pub format: AudioFormat,
-    pub bit_depth: Option<u32>,
-    /// Sample rate in kHz.
-    pub sample_rate: Option<f64>,
-}
-
-impl DeliveredQuality {
-    pub fn requested(tier: u8) -> Self {
-        let (format, bit_depth, sample_rate) = match tier {
-            1 => (AudioFormat::Mp3, None, Some(44.1)),
-            2 => (AudioFormat::Flac, Some(16), Some(44.1)),
-            3 => (AudioFormat::Flac, Some(24), Some(96.0)),
-            _ => (AudioFormat::Flac, Some(24), Some(192.0)),
-        };
-        Self {
-            tier,
-            format,
-            bit_depth,
-            sample_rate,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ReleaseLayout {
-    pub album_root: PathBuf,
-    pub disc_dirs: BTreeMap<u32, PathBuf>,
-    pub cover_dir: Option<PathBuf>,
-}
-
-impl ReleaseLayout {
-    pub fn disc_dir(&self, disc: u32) -> &Path {
-        self.disc_dirs
-            .get(&disc)
-            .map_or(self.album_root.as_path(), PathBuf::as_path)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct TransferProgress {
-    pub attempt: u64,
-    pub phase: TransferPhase,
-    pub received: u64,
-    pub total: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TransferPhase {
-    Connecting,
-    Transferring,
-    Processing,
-}
+use output_store::{CheckCancelled, OutputStore};
 
 pub struct Media {
-    client: Client,
+    client: OnceLock<std::result::Result<Client, ()>>,
     store: OutputStore,
     track_locks: [AsyncMutex<()>; 32],
     path_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
@@ -244,13 +54,38 @@ pub struct Media {
     next_transfer_attempt: AtomicU64,
 }
 
+fn build_media_client() -> Result<Client, MediaError> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("suonelo/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .https_only(true)
+        .build()
+        .map_err(|_| {
+            MediaError::new(
+                "http_client",
+                "Could not initialize media networking.",
+                true,
+            )
+        })
+}
+
 impl Media {
     pub(crate) fn advance_transfer_attempt(&self, highest: u64) {
         self.next_transfer_attempt
             .fetch_max(highest.saturating_add(1), Ordering::Relaxed);
     }
 
-    pub fn new(client: Client, db_path: PathBuf, portable_root: PathBuf) -> Self {
+    pub(crate) fn new_lazy(db_path: PathBuf, portable_root: PathBuf) -> Self {
+        Self::with_client_cell(OnceLock::new(), db_path, portable_root)
+    }
+
+    fn with_client_cell(
+        client: OnceLock<std::result::Result<Client, ()>>,
+        db_path: PathBuf,
+        portable_root: PathBuf,
+    ) -> Self {
         Self {
             client,
             store: OutputStore::new(db_path, portable_root),
@@ -265,6 +100,27 @@ impl Media {
         }
     }
 
+    pub(super) fn client(&self) -> Result<&Client, MediaError> {
+        self.client
+            .get_or_init(|| build_media_client().map_err(|_| ()))
+            .as_ref()
+            .map_err(|_| {
+                MediaError::new(
+                    "http_client",
+                    "Could not initialize media networking.",
+                    true,
+                )
+            })
+    }
+
+    pub(crate) fn has_retained(&self) -> bool {
+        !self
+            .retained
+            .lock()
+            .expect("media retained mutex poisoned")
+            .is_empty()
+    }
+
     pub(crate) fn retarget_storage(
         &self,
         db_path: PathBuf,
@@ -275,7 +131,7 @@ impl Media {
     }
 
     pub fn observe_track_metadata(&self, track: &ResolvedTrack) {
-        let mut observed = self.fields.lock().unwrap();
+        let mut observed = self.fields.lock().expect("media fields mutex poisoned");
         for field in metadata::catalog_track(track) {
             if observed.len() >= 512 && !observed.contains_key(&field.id) {
                 continue;
@@ -292,7 +148,7 @@ impl Media {
     }
 
     pub fn metadata_catalog(&self) -> Vec<MetadataField> {
-        let observed = self.fields.lock().unwrap();
+        let observed = self.fields.lock().expect("media fields mutex poisoned");
         let mut fields = metadata::metadata_catalog();
         for field in &mut fields {
             if let Some(seen) = observed.get(&field.id) {
@@ -309,7 +165,8 @@ impl Media {
     }
 
     pub async fn cleanup_stages(&self) -> Result<(), MediaError> {
-        let retained = std::mem::take(&mut *self.retained.lock().unwrap());
+        let retained =
+            std::mem::take(&mut *self.retained.lock().expect("media retained mutex poisoned"));
         for stage in retained.into_values() {
             self.store.discard(stage.file).await;
         }
@@ -322,7 +179,7 @@ impl Media {
             .copied()
             .collect::<std::collections::HashSet<_>>();
         let removed = {
-            let mut retained = self.retained.lock().unwrap();
+            let mut retained = self.retained.lock().expect("media retained mutex poisoned");
             retained
                 .extract_if(|_, source| owners.contains(&source.owner))
                 .map(|(_, source)| source)
@@ -340,7 +197,10 @@ impl Media {
     ) -> Result<OwnedMutexGuard<()>, MediaError> {
         let key = crate::platform::paths::case_folded_key(path);
         let mutex = {
-            let mut paths = self.path_locks.lock().unwrap();
+            let mut paths = self
+                .path_locks
+                .lock()
+                .expect("media path locks mutex poisoned");
             if paths.len() >= 256 {
                 paths.retain(|_, lock| lock.strong_count() > 0);
             }
@@ -375,16 +235,7 @@ impl Media {
     }
 }
 
-pub(super) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
+pub(super) use crate::platform::paths::is_reparse_or_symlink;
 
 async fn read_media<T>(
     cancel: &CancellationToken,
@@ -496,27 +347,76 @@ async fn copy_stage(
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn paused_response_read_yields_its_permit_and_does_not_consume_a_ready_chunk() {
-    use futures_util::poll;
-    use std::pin::pin;
-    let recovery = Arc::new(crate::recovery::Recovery::default());
-    let transfer = recovery.transfer(1, 0, 1, |_| {});
-    let cancel = CancellationToken::new();
-    let permit = transfer.acquire("example.test", &cancel).await.unwrap();
-    let (send, recv) = tokio::sync::oneshot::channel::<&str>();
-    let mut read = pin!(async {
-        let permit = permit;
-        read_media(&cancel, &permit.pause, async { Ok(recv.await.unwrap()) }).await
-    });
-    assert!(poll!(&mut read).is_pending());
-    send.send("payload").unwrap();
-    recovery.set_media_paused(true);
-    assert_eq!(read.await.unwrap_err().code, "media_paused");
-    recovery.set_media_paused(false);
-    let mut resumed = pin!(transfer.acquire("example.test", &cancel));
-    assert!(matches!(
-        poll!(&mut resumed),
-        std::task::Poll::Ready(Some(_))
-    ));
+pub(crate) mod tests {
+    use super::*;
+
+    #[cfg(feature = "artwork-qualification")]
+    pub(crate) use super::transfer::qualification::DownloadLoad;
+
+    impl Media {
+        pub fn new(client: Client, db_path: PathBuf, portable_root: PathBuf) -> Self {
+            Self::with_client_cell(OnceLock::from(Ok(client)), db_path, portable_root)
+        }
+
+        pub(crate) fn is_client_initialized(&self) -> bool {
+            self.client.get().is_some()
+        }
+
+        pub(crate) async fn bench_vorbis_cover(
+            &self,
+            source: &Path,
+            staging_dir: &Path,
+        ) -> Result<usize, MediaError> {
+            assets::bench_vorbis_cover(self, source, staging_dir).await
+        }
+
+        pub(crate) async fn bench_codec_encode(
+            input: &Path,
+            output: &Path,
+            cancel: &CancellationToken,
+        ) -> Result<(), MediaError> {
+            codec::encode(input, output, cancel).await
+        }
+
+        pub(crate) async fn bench_codec_verify(
+            path: &Path,
+            cancel: &CancellationToken,
+        ) -> Result<(), MediaError> {
+            codec::verify(path, cancel).await
+        }
+    }
+
+    #[test]
+    fn lazy_media_defers_http_client_construction_until_first_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = Media::new_lazy(dir.path().join("db.sqlite3"), dir.path().to_path_buf());
+        assert!(!media.is_client_initialized());
+        let _ = media.client().unwrap();
+        assert!(media.is_client_initialized());
+    }
+
+    #[tokio::test]
+    async fn paused_response_read_yields_its_permit_and_does_not_consume_a_ready_chunk() {
+        use futures_util::poll;
+        use std::pin::pin;
+        let recovery = Arc::new(crate::recovery::Recovery::default());
+        let transfer = recovery.transfer(1, 0, 1, |_| {});
+        let cancel = CancellationToken::new();
+        let permit = transfer.acquire("example.test", &cancel).await.unwrap();
+        let (send, recv) = tokio::sync::oneshot::channel::<&str>();
+        let mut read = pin!(async {
+            let permit = permit;
+            read_media(&cancel, &permit.pause, async { Ok(recv.await.unwrap()) }).await
+        });
+        assert!(poll!(&mut read).is_pending());
+        send.send("payload").unwrap();
+        recovery.set_media_paused(true);
+        assert_eq!(read.await.unwrap_err().code, "media_paused");
+        recovery.set_media_paused(false);
+        let mut resumed = pin!(transfer.acquire("example.test", &cancel));
+        assert!(matches!(
+            poll!(&mut resumed),
+            std::task::Poll::Ready(Some(_))
+        ));
+    }
 }

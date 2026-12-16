@@ -52,27 +52,29 @@ pub(super) fn owner_loop(
         }
         match render_one(cur, &context.volume, &context.control) {
             Ok(true) => {}
-            Ok(false) => {
-                cur.measurements.publish(cur.opened.sink.measurement());
-                if cur
-                    .measurements
-                    .read()
-                    .downstream_queue_frames
-                    .is_some_and(|frames| frames > 0)
-                {
-                    thread::park_timeout(Duration::from_millis(5));
-                } else {
-                    thread::park();
-                }
-            }
+            Ok(false) => park_idle_render(cur),
             Err(error) => {
                 *cur.measurements
                     .error
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    .expect("output measurement error mutex poisoned") = Some(error);
                 cur.running = false;
             }
         }
+    }
+}
+
+fn park_idle_render(cur: &Session) {
+    cur.measurements.publish(cur.opened.sink.measurement());
+    if cur
+        .measurements
+        .read()
+        .downstream_queue_frames
+        .is_some_and(|frames| frames > 0)
+    {
+        thread::park_timeout(Duration::from_millis(5));
+    } else {
+        thread::park();
     }
 }
 
@@ -102,49 +104,19 @@ fn handle(operation: Operation, active: &mut Option<Session>, context: &Context)
                 measured(cur, |cur| cur.opened.sink.pause())
             }));
         }
-        Operation::Resume { session, reply } => {
-            let _ = reply.send(session_mut(active, session).and_then(|cur| {
-                cur.running = true;
-                measured(cur, |cur| {
-                    if cur.activated {
-                        cur.opened.sink.resume()
-                    } else {
-                        cur.activated = true;
-                        Ok(())
-                    }
-                })
-            }));
-        }
+        Operation::Resume { session, reply } => handle_resume(active, session, reply),
         Operation::Flush {
             session,
             token,
             reply,
-        } => {
-            let _ = reply.send(session_mut(active, session).and_then(|cur| {
-                measured(cur, |cur| {
-                    cur.opened.sink.fade_out()?;
-                    cur.running = false;
-                    return_slots(cur)?;
-                    cur.token = Some(token);
-                    cur.opened.sink.flush()
-                })
-            }));
-        }
+        } => handle_flush(active, session, token, reply),
         Operation::Drain { session, reply } => {
             let _ = reply.send(
                 session_mut(active, session)
                     .and_then(|cur| measured(cur, |cur| drain(cur, context))),
             );
         }
-        Operation::Close { session, reply } => {
-            let result = if active.as_ref().is_some_and(|cur| cur.id == session) {
-                let mut cur = active.take().expect("matching output session");
-                cur.opened.sink.close()
-            } else {
-                Ok(())
-            };
-            let _ = reply.send(result);
-        }
+        Operation::Close { session, reply } => handle_close(active, session, reply),
         Operation::ReleaseAll { reply } => {
             let result = active
                 .take()
@@ -153,6 +125,49 @@ fn handle(operation: Operation, active: &mut Option<Session>, context: &Context)
         }
     }
     true
+}
+
+fn handle_resume(active: &mut Option<Session>, session: u64, reply: Reply<()>) {
+    let result = session_mut(active, session).and_then(|cur| {
+        cur.running = true;
+        measured(cur, |cur| {
+            if cur.activated {
+                cur.opened.sink.resume()
+            } else {
+                cur.activated = true;
+                Ok(())
+            }
+        })
+    });
+    let _ = reply.send(result);
+}
+
+fn handle_flush(
+    active: &mut Option<Session>,
+    session: u64,
+    token: crate::player::blocks::TransportToken,
+    reply: Reply<()>,
+) {
+    let result = session_mut(active, session).and_then(|cur| {
+        measured(cur, |cur| {
+            cur.opened.sink.fade_out()?;
+            cur.running = false;
+            return_slots(cur)?;
+            cur.token = Some(token);
+            cur.opened.sink.flush()
+        })
+    });
+    let _ = reply.send(result);
+}
+
+fn handle_close(active: &mut Option<Session>, session: u64, reply: Reply<()>) {
+    let result = if active.as_ref().is_some_and(|cur| cur.id == session) {
+        let mut cur = active.take().expect("matching output session");
+        cur.opened.sink.close()
+    } else {
+        Ok(())
+    };
+    let _ = reply.send(result);
 }
 
 fn measured(

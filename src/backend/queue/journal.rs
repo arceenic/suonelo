@@ -42,53 +42,7 @@ impl Queue {
             jobs: self
                 .ordered_jobs()
                 .into_iter()
-                .map(|job| {
-                    let mut dto = job.dto.clone();
-                    dto.thumbnail = None;
-                    dto.url = format!(
-                        "https://play.qobuz.com/{}/{}",
-                        job.link.key.kind.as_str(),
-                        job.link.key.id
-                    );
-                    if dto.title == job.link.original_url {
-                        dto.title.clone_from(&dto.url);
-                    }
-                    for file in &mut dto.files {
-                        file.replacement_token = None;
-                    }
-                    let tracks = job
-                        .plan
-                        .as_ref()
-                        .map(|plan| {
-                            plan.tracks
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(index, track)| {
-                                    dto.files
-                                        .iter()
-                                        .find(|file| file.id == job.audio_file_id(index))
-                                        .map(|file| (track.id.clone(), file.clone()))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_else(|| job.restored_files.clone());
-                    SavedJob {
-                        dto,
-                        settings: job.settings.clone(),
-                        scope: job.release_scope.clone(),
-                        release_id: job.release_id.clone(),
-                        pinned: job.pinned.clone(),
-                        tracks,
-                        track_order: job
-                            .plan
-                            .as_ref()
-                            .map(|plan| plan.tracks.iter().map(|track| track.id.clone()).collect())
-                            .unwrap_or_else(|| job.restored_order.clone()),
-                        playlist: job.playlist.clone(),
-                        paths: job.paths.clone(),
-                        row_order: job.row_order,
-                    }
-                })
+                .map(checkpoint_job)
                 .collect(),
         }
     }
@@ -97,67 +51,130 @@ impl Queue {
         if !self.jobs.is_empty() {
             return;
         }
-        self.user_paused = saved.paused;
-        self.playlists = saved.playlists;
-        for saved in saved.jobs {
-            let Ok(link) = normalize_link(&saved.dto.url) else {
-                continue;
-            };
-            let id = saved.dto.id;
-            if id == 0 || self.jobs.contains_key(&id) {
-                continue;
+        self.coalesce(|queue| {
+            queue.user_paused = saved.paused;
+            queue.playlists = saved.playlists;
+            for job in saved.jobs {
+                queue.restore_one_job(job);
             }
-            let high_water = self.next_id;
-            self.next_id = id.saturating_sub(1);
-            self.next_batch += 1;
-            let batch = self.next_batch;
-            let created = self.insert_single_job(
-                link,
-                &saved.settings,
-                batch,
-                "Restoring the saved queue.",
-                None,
-                false,
-                saved.release_id.is_some(),
-                saved.release_id,
-                saved.scope,
-                None,
-                None,
-                None,
-            );
-            self.next_id = self.next_id.max(high_water);
-            let job = self.jobs.get_mut(&created).expect("inserted recovery job");
-            job.dto = saved.dto;
-            job.dto.id = created;
-            job.generation = job.dto.generation.saturating_add(1);
-            job.pinned = saved.pinned;
-            job.playlist = saved.playlist;
-            job.paths = saved.paths;
-            job.row_order = saved.row_order;
-            job.restored_files = saved.tracks;
-            job.restored_order = saved.track_order;
-            job.phase = if matches!(
-                job.dto.status,
-                Status::Completed
-                    | Status::Cancelled
-                    | Status::Failed
-                    | Status::Unavailable
-                    | Status::Incomplete
-            ) {
-                Phase::Finished
-            } else {
-                Phase::Waiting
-            };
-            self.batches.insert(
-                batch,
-                Batch {
-                    jobs: vec![created],
-                    confirmation: None,
-                    planning: false,
-                },
-            );
+            queue.changed();
+        });
+    }
+
+    fn restore_one_job(&mut self, saved: SavedJob) {
+        let Ok(link) = normalize_link(&saved.dto.url) else {
+            return;
+        };
+        let id = saved.dto.id;
+        if id == 0 || self.jobs.contains_key(&id) {
+            return;
         }
-        self.changed();
+        let high_water = self.next_id;
+        self.next_id = id.saturating_sub(1);
+        self.next_batch += 1;
+        let batch = self.next_batch;
+        let created = self.insert_single_job(
+            link,
+            &saved.settings,
+            batch,
+            "Restoring the saved queue.",
+            None,
+            false,
+            saved.release_id.is_some(),
+            saved.release_id,
+            saved.scope,
+            None,
+            None,
+            None,
+        );
+        self.next_id = self.next_id.max(high_water);
+        let Some(job) = self.jobs.get_mut(&created) else {
+            return;
+        };
+        job.dto = saved.dto;
+        job.dto.id = created;
+        job.generation = job.dto.generation.saturating_add(1);
+        job.pinned = saved.pinned;
+        job.playlist = saved.playlist;
+        job.paths = saved.paths;
+        job.row_order = saved.row_order;
+        job.restored_files = saved.tracks;
+        job.restored_order = saved.track_order;
+        job.phase = restored_phase(job.dto.status);
+        job.sync_file_index();
+        job.sync_audio_index();
+        self.sync_job_indexes(created);
+        self.batches.insert(
+            batch,
+            Batch {
+                jobs: vec![created],
+                confirmation: None,
+                planning: false,
+            },
+        );
+    }
+}
+
+fn restored_phase(status: Status) -> Phase {
+    if matches!(
+        status,
+        Status::Completed
+            | Status::Cancelled
+            | Status::Failed
+            | Status::Unavailable
+            | Status::Incomplete
+    ) {
+        Phase::Finished
+    } else {
+        Phase::Waiting
+    }
+}
+
+fn checkpoint_job(job: &super::Job) -> SavedJob {
+    let mut dto = job.dto.clone();
+    dto.thumbnail = None;
+    dto.url = format!(
+        "https://play.qobuz.com/{}/{}",
+        job.link.key.kind.as_str(),
+        job.link.key.id
+    );
+    if dto.title == job.link.original_url {
+        dto.title.clone_from(&dto.url);
+    }
+    for file in &mut dto.files {
+        file.replacement_token = None;
+    }
+    let tracks = job
+        .plan
+        .as_ref()
+        .map(|plan| {
+            plan.tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, track)| {
+                    job.file(job.audio_file_id(index)).cloned().map(|mut file| {
+                        file.replacement_token = None;
+                        (track.id.clone(), file)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| job.restored_files.clone());
+    SavedJob {
+        dto,
+        settings: job.settings.clone(),
+        scope: job.release_scope.clone(),
+        release_id: job.release_id.clone(),
+        pinned: job.pinned.clone(),
+        tracks,
+        track_order: job
+            .plan
+            .as_ref()
+            .map(|plan| plan.tracks.iter().map(|track| track.id.clone()).collect())
+            .unwrap_or_else(|| job.restored_order.clone()),
+        playlist: job.playlist.clone(),
+        paths: job.paths.clone(),
+        row_order: job.row_order,
     }
 }
 
@@ -259,26 +276,31 @@ impl App {
                 .ok()
                 .flatten()
                 .and_then(|value| serde_json::from_str::<Checkpoint>(&value).ok());
-            let mut state = app.state();
-            if state.account_epoch == epoch {
-                state.queue_restore_pending = false;
-            }
-            if state.queue.revision == revision
-                && state.account_epoch == epoch
-                && state.fingerprint.as_ref() == Some(&fingerprint)
-                && !state.closing
-                && let Some(saved) = saved
-            {
-                let highest = saved
-                    .jobs
-                    .iter()
-                    .flat_map(|job| job.dto.files.iter())
-                    .map(|file| file.attempt)
-                    .max()
-                    .unwrap_or(0);
-                app.media.advance_transfer_attempt(highest);
-                state.queue.restore(saved);
-            }
+            let dispatch = {
+                let mut state = app.state();
+                if state.account_epoch == epoch {
+                    state.queue_restore_pending = false;
+                }
+                if state.queue.revision == revision
+                    && state.account_epoch == epoch
+                    && state.fingerprint.as_ref() == Some(&fingerprint)
+                    && !state.closing
+                    && let Some(saved) = saved
+                {
+                    let highest = saved
+                        .jobs
+                        .iter()
+                        .flat_map(|job| job.dto.files.iter())
+                        .map(|file| file.attempt)
+                        .max()
+                        .unwrap_or(0);
+                    app.media.advance_transfer_attempt(highest);
+                    state.queue.with_dispatch(|queue| queue.restore(saved)).1
+                } else {
+                    super::PendingDispatch::default()
+                }
+            };
+            dispatch.flush(&app);
         })
         .await;
         self.wake_scheduler();

@@ -1,60 +1,122 @@
 # ==============================
-# macOS
+# Project files
 # ==============================
-.DS_Store
-.AppleDouble
-.LSOverride
-._*
-.Spotlight-V100
-.Trashes
-.fseventsd
-.DocumentRevisions-V100
-.TemporaryItems
-.VolumeIcon.icns
-.AppleDB
-.AppleDesktop
-.apdisk
-Icon?
+
+AGENTS.md
+/gen/
+/node_modules/
+/target/
+/.agent-backups/
+/.agents/
+/.gemini/
+/.codex/
+/.claude/
+/.tools/
+/release/
+*.tsbuildinfo
+next-env.d.ts
+
 
 # ==============================
 # Windows
 # ==============================
+# Windows thumbnail cache files
 Thumbs.db
 Thumbs.db:encryptable
 ehthumbs.db
 ehthumbs_vista.db
-[Dd]esktop.ini
-$RECYCLE.BIN/
-System Volume Information/
+
+# Dump file
 *.stackdump
+
+# Folder config file
+[Dd]esktop.ini
+
+# Recycle Bin used on file shares
+$RECYCLE.BIN/
+
+# Windows Installer files
+*.cab
+*.msi
+*.msix
+*.msm
+*.msp
+*.cmd
+
+# Windows shortcuts
+*.lnk
+
+
+# ==============================
+# macOS
+# ==============================
+# General
+.DS_Store
+.localized
+__MACOSX/
+.AppleDouble
+.LSOverride
+Icon[]
+
+# Resource forks
+._*
+
+# Files and directories that might appear in the root of a volume
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.com.apple.timemachine.supported
+.PKInstallSandboxManager
+.PKInstallSandboxManager-SystemSoftware
+.hotfiles.btree
+.vol
+.file
+.disk_label*
+lost+found
+.HFS+ Private Directory Data[]
+
+# Directories potentially created on remote AFP share
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# Quota system
+.quota.group
+.quota.user
+.quota.ops.group
+.quota.ops.user
+
+# TimeMachine
+Backups.backupdb
+.MobileBackups
+.MobileBackups.trash
+MobileBackups.trash
+tmbootpicker.efi
+
 
 # ==============================
 # Linux
 # ==============================
 *~
-.directory
-.Trash-*
-.nfs*
+
+# temporary files which can be created if a process still has a handle open of a deleted file
 .fuse_hidden*
 
-# ==============================
-# Documentation
-# ==============================
-/docs/*
-!/docs/ASSET-NOTICES.windows.md
-!/docs/changelog.md
+# Metadata left by Dolphin file manager, which comes with KDE Plasma
+.directory
 
-# ==============================
-# Project files
-# ==============================
-/target/
-/.agent-backups/*
-/.agents/*
-/suonelo-v[0-9]*-win-*/
-/suonelo-v[0-9]*-macos-*/
-/suonelo-v[0-9]*-linux-*/
-/scripts/test-*.mjs
-/scripts/__pycache__/
-/scripts/helpers/*
-/scripts/prepare-*.ps1
-/scripts/inspect-*.py
+# Linux trash folder which might appear on any partition or disk
+.Trash/
+.Trash-*
+
+# .nfs files are created when an open file is removed but is still being accessed
+.nfs*
+
+# Log files created by default by the nohup command
+nohup.out

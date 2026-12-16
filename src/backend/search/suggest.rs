@@ -1,16 +1,11 @@
-use super::{
-    rank::Scores,
-    recent::RecentSearch,
-    stale,
-};
+use super::{rank::Scores, recent::RecentSearch, session::stale};
 use crate::{
     app::App,
     error::Result,
-    qobuz::search::{Kind, Row, row, sanitize_query},
+    qobuz::search::{Kind, Row, sanitize_query},
 };
 use serde::Serialize;
-use serde_json::Value;
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 const MAX_RECENT_SUGGESTIONS: usize = 3;
@@ -43,14 +38,32 @@ pub struct Suggestion {
     pub kind: SuggestionKind,
 }
 
-fn nfc_lower(text: &str) -> String {
-    text.nfc().collect::<String>().to_lowercase().nfc().collect()
+fn nfc_lower_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        if text.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(text.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        }
+    } else {
+        Cow::Owned(
+            text.nfc()
+                .collect::<String>()
+                .to_lowercase()
+                .nfc()
+                .collect(),
+        )
+    }
 }
 
 pub(crate) fn sanitize_suggest_query(raw: &str) -> Option<String> {
-    sanitize_query(raw)
-        .map(|s| s.nfc().collect::<String>())
-        .filter(|s| s.chars().count() >= 2)
+    let cleaned = sanitize_query(raw)?;
+    if cleaned.is_ascii() {
+        (cleaned.len() >= 2).then_some(cleaned)
+    } else {
+        let normalized: String = cleaned.nfc().collect();
+        (normalized.chars().count() >= 2).then_some(normalized)
+    }
 }
 
 fn row_activity(item: &Row, scores: &Scores) -> (i64, i64) {
@@ -65,18 +78,33 @@ fn row_activity(item: &Row, scores: &Scores) -> (i64, i64) {
         .unwrap_or_default()
 }
 
-pub(crate) fn parse_catalog_candidates(response: &Value) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for (group, kind) in [
-        ("albums", Kind::Album),
-        ("tracks", Kind::Track),
-        ("artists", Kind::Artist),
-    ] {
-        if let Some(items) = response[group]["items"].as_array() {
-            rows.extend(items.iter().filter_map(|item| row(kind, item, None)));
+fn collect_recent_suggestions(
+    key: &str,
+    recents: &[RecentSearch],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Suggestion>,
+) {
+    let mut matched: Vec<(bool, usize, &RecentSearch, Cow<'_, str>)> = recents
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let folded = nfc_lower_cow(&item.query);
+            folded
+                .contains(key)
+                .then_some((folded.starts_with(key), idx, item, folded))
+        })
+        .collect();
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, item, folded) in matched.into_iter().take(MAX_RECENT_SUGGESTIONS) {
+        if !seen.contains(folded.as_ref()) {
+            seen.insert(folded.into_owned());
+            out.push(Suggestion {
+                value: item.query.clone(),
+                byline: None,
+                kind: SuggestionKind::Recent,
+            });
         }
     }
-    rows
 }
 
 pub(crate) fn blend_suggestions(
@@ -85,39 +113,19 @@ pub(crate) fn blend_suggestions(
     catalog: Vec<Row>,
     scores: &Scores,
 ) -> Vec<Suggestion> {
-    let key = nfc_lower(query);
-    let mut matched_recents: Vec<(bool, usize, &RecentSearch)> = recents
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
-            let folded = nfc_lower(&item.query);
-            folded
-                .contains(&key)
-                .then_some((folded.starts_with(&key), idx, item))
-        })
-        .collect();
-    matched_recents.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
+    let key = nfc_lower_cow(query);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for (_, _, item) in matched_recents.into_iter().take(MAX_RECENT_SUGGESTIONS) {
-        if seen.insert(nfc_lower(&item.query)) {
-            out.push(Suggestion {
-                value: item.query.clone(),
-                byline: None,
-                kind: SuggestionKind::Recent,
-            });
-        }
-    }
+    collect_recent_suggestions(key.as_ref(), recents, &mut seen, &mut out);
 
     let mut ranked: Vec<((i64, i64), u8, usize, Row)> = catalog
         .into_iter()
         .enumerate()
         .map(|(idx, item)| {
-            let folded = nfc_lower(&item.title);
-            let tier = if folded.starts_with(&key) {
+            let folded = nfc_lower_cow(&item.title);
+            let tier = if folded.starts_with(key.as_ref()) {
                 2
-            } else if folded.contains(&key) {
+            } else if folded.contains(key.as_ref()) {
                 1
             } else {
                 0
@@ -136,8 +144,12 @@ pub(crate) fn blend_suggestions(
         if added_catalog >= MAX_CATALOG_SUGGESTIONS {
             break;
         }
-        if seen.insert(nfc_lower(&item.title)) {
-            let byline = (item.key.kind != Kind::Artist).then_some(item.byline).flatten();
+        let folded = nfc_lower_cow(&item.title);
+        if !seen.contains(folded.as_ref()) {
+            seen.insert(folded.into_owned());
+            let byline = (item.key.kind != Kind::Artist)
+                .then_some(item.byline)
+                .flatten();
             out.push(Suggestion {
                 value: item.title,
                 byline,
@@ -162,17 +174,18 @@ pub async fn suggest(app: &App, sequence: u64, query: String) -> Result<Vec<Sugg
     let recents = app.storage.list_recent_searches().unwrap_or_default();
     let Some(account) = account else {
         app.state().search.check_suggest(sequence)?;
-        return Ok(blend_suggestions(&sanitized, &recents, Vec::new(), &Scores::new()));
+        return Ok(blend_suggestions(
+            &sanitized,
+            &recents,
+            Vec::new(),
+            &Scores::new(),
+        ));
     };
-    let catalog_value = tokio::select! {
+    let candidates = tokio::select! {
         biased;
         _ = stop.cancelled() => return Err(stale()),
-        result = app.qobuz.suggest_catalog(&sanitized, &account) => result.ok(),
+        result = app.qobuz.suggest_catalog_candidates(&sanitized, &account) => result.unwrap_or_default(),
     };
-    let candidates = catalog_value
-        .as_ref()
-        .map(parse_catalog_candidates)
-        .unwrap_or_default();
     let scores = app
         .storage
         .search_scores()
@@ -191,10 +204,22 @@ mod tests {
     #[test]
     fn blends_prefix_recents_and_activity_boosted_catalog_without_duplicates() {
         let recents = vec![
-            RecentSearch { query: "Blue Note Classics".into(), used_at_us: 40 },
-            RecentSearch { query: "Midnight Blue".into(), used_at_us: 30 },
-            RecentSearch { query: "Blue Train".into(), used_at_us: 20 },
-            RecentSearch { query: "Blue Miles".into(), used_at_us: 10 },
+            RecentSearch {
+                query: "Blue Note Classics".into(),
+                used_at_us: 40,
+            },
+            RecentSearch {
+                query: "Midnight Blue".into(),
+                used_at_us: 30,
+            },
+            RecentSearch {
+                query: "Blue Train".into(),
+                used_at_us: 20,
+            },
+            RecentSearch {
+                query: "Blue Miles".into(),
+                used_at_us: 10,
+            },
         ];
         let catalog = vec![
             row(Kind::Album, &json!({"id": "a1", "title": "Blue Train", "artist": {"id": 10, "name": "John Coltrane"}}), None).unwrap(),
@@ -214,7 +239,10 @@ mod tests {
             .filter(|s| s.kind == SuggestionKind::Recent)
             .map(|s| s.value.as_str())
             .collect();
-        assert_eq!(recent_vals, ["Blue Note Classics", "Blue Train", "Blue Miles"]);
+        assert_eq!(
+            recent_vals,
+            ["Blue Note Classics", "Blue Train", "Blue Miles"]
+        );
 
         // Up to 5 catalog completions; "Blue Train" deduplicated; "Blue in Green" (artist 20 boosted) leads catalog items.
         let catalog_items: Vec<_> = blended
@@ -234,6 +262,10 @@ mod tests {
         let sanitized = sanitize_suggest_query(&long).unwrap();
         assert_eq!(sanitized.chars().count(), 512);
         assert!(!sanitized.chars().any(char::is_control));
+        assert_eq!(
+            sanitize_suggest_query("Cafe\u{0301}").as_deref(),
+            Some("Caf\u{00e9}")
+        );
 
         let mut session = super::super::Session::default();
         let t1 = session.start_suggest(1).unwrap();
@@ -251,7 +283,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = App::initialize_root(dir.path().to_path_buf()).unwrap();
         app.storage
-            .with_db(|db| crate::search::recent::migrate(db).map_err(crate::error::AppError::database))
+            .with_db(|db| {
+                crate::search::recent::migrate(db).map_err(crate::error::AppError::database)
+            })
             .unwrap();
         app.storage.record_recent_search("Radiohead").unwrap();
         let result = suggest(&app, 1, "rad".into()).await.unwrap();

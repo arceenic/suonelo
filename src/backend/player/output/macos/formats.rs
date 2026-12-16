@@ -1,5 +1,6 @@
 use super::lease::HogGuard;
 use super::{GLOBAL, addr, ca, cat, get_prop_vec};
+use crate::player::output::negotiation::{RankKey, rank_with_source};
 use crate::player::output::{OutputRequest, PcmTarget};
 
 pub(super) struct Candidate {
@@ -42,44 +43,54 @@ fn target(asbd: &cat::AudioStreamBasicDescription, channels: u16) -> Option<PcmT
 }
 
 pub(super) fn candidates(hog: &HogGuard, req: &OutputRequest) -> Result<Vec<Candidate>, String> {
-    let mut candidates = Vec::new();
+    let mut rates = vec![
+        req.sample_rate,
+        44_100,
+        48_000,
+        88_200,
+        96_000,
+        176_400,
+        192_000,
+    ];
+    rates.sort_unstable();
+    rates.dedup();
+    let source = super::super::source_format(req);
+    let channel_layout = super::layout::preferred_layout(hog.dev, u32::from(req.channels));
+    let mut ranked: Vec<(
+        RankKey,
+        ca::AudioObjectID,
+        cat::AudioStreamBasicDescription,
+        PcmTarget,
+    )> = Vec::new();
     for (stream, _) in &hog.original_streams {
         let available = get_prop_vec::<ca::AudioStreamRangedDescription>(
             *stream,
             addr(ca::kAudioStreamPropertyAvailablePhysicalFormats, GLOBAL),
         )?;
         for range in available {
-            if let Some(target) = target(&range.mFormat, req.channels) {
-                for rate in [
-                    req.sample_rate,
-                    44_100,
-                    48_000,
-                    88_200,
-                    96_000,
-                    176_400,
-                    192_000,
-                ] {
-                    if !(range.mSampleRateRange.mMinimum - 0.5
-                        ..=range.mSampleRateRange.mMaximum + 0.5)
-                        .contains(&f64::from(rate))
-                    {
-                        continue;
-                    }
-                    let mut fmt = range.mFormat;
-                    fmt.mSampleRate = f64::from(rate);
-                    let descriptor = super::unit::describe_client(hog.dev, &fmt)?;
-                    candidates.push((
-                        super::super::negotiation::rank(req, &descriptor),
-                        *stream,
-                        fmt,
-                        target,
-                    ));
+            let Some(target) = target(&range.mFormat, req.channels) else {
+                continue;
+            };
+            for &rate in &rates {
+                if !(range.mSampleRateRange.mMinimum - 0.5..=range.mSampleRateRange.mMaximum + 0.5)
+                    .contains(&f64::from(rate))
+                {
+                    continue;
                 }
+                let mut fmt = range.mFormat;
+                fmt.mSampleRate = f64::from(rate);
+                let descriptor = super::unit::describe_with_layout(&fmt, channel_layout.clone())?;
+                ranked.push((
+                    rank_with_source(req, &source, &descriptor),
+                    *stream,
+                    fmt,
+                    target,
+                ));
             }
         }
     }
-    candidates.sort_by_key(|(rank, _, _, _)| *rank);
-    Ok(candidates
+    ranked.sort_by_key(|(rank, _, _, _)| *rank);
+    Ok(ranked
         .into_iter()
         .map(|(_, stream, format, target)| Candidate {
             stream,

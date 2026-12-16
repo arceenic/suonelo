@@ -16,6 +16,8 @@ pub fn check_webview_runtime() -> bool {
     .any(|(hive, flags)| {
         let mut value = [0u16; 64];
         let mut size = std::mem::size_of_val(&value) as u32;
+        // SAFETY: `value` is a 64-element `[u16; 64]` stack buffer matching `size` bytes,
+        // `subkey` and `w!("pv")` are static null-terminated UTF-16 literals.
         let result = unsafe {
             RegGetValueW(
                 hive,
@@ -44,6 +46,7 @@ pub fn show_error(message: &str) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
+    // SAFETY: `message` is a valid null-terminated UTF-16 string and `w!("suonelo")` is static.
     unsafe {
         MessageBoxW(
             None,

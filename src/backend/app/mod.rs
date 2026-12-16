@@ -1,21 +1,27 @@
 mod bookmarks;
 mod startup;
 mod state;
+mod submit;
+
+pub use submit::{Destination, SubmissionReport};
+
 use crate::{
     data_folder::{DataFolderDto, StorageReadiness},
-    error::{AppError, Result},
     media::Media,
     platform::fs_kind::SessionLock,
-    qobuz::{CanonicalResource, Credentials, QobuzClient, ResourceKey, normalize_link},
+    qobuz::{Credentials, QobuzClient},
     queue::{self, Queue, QueueSnapshot},
     storage::{Bookmark, BookmarkDto, JournalPolicy, Settings, SettingsDto, Storage},
     vault::{AccountDto, Vault},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tauri::{AppHandle, Emitter, ipc::Channel};
 use tokio::sync::{Semaphore, watch};
@@ -26,6 +32,7 @@ pub(crate) struct MountedStorage {
     pub settings: Settings,
     pub bookmarks: BTreeMap<u64, Bookmark>,
     pub next_bookmark: u64,
+    pub has_pending_stages: bool,
     pub lock: SessionLock,
     pub readiness: StorageReadiness,
     pub db_path: PathBuf,
@@ -54,6 +61,7 @@ pub struct App {
     pub(crate) queue_journal_operations: tokio::sync::Mutex<()>,
     initial_storage: watch::Sender<bool>,
     pending_startup_custom: Mutex<Option<PathBuf>>,
+    startup_pending_stages: AtomicBool,
     bookmark_workers: Semaphore,
     pub handle: OnceLock<AppHandle>,
     state: Mutex<AppState>,
@@ -79,7 +87,7 @@ pub struct AppState {
     pub fingerprint: Option<String>,
     pub(crate) account_attempt: Option<crate::account::AccountAttempt>,
     pub validating: bool,
-    pub account_error: Option<AppError>,
+    pub account_error: Option<crate::error::AppError>,
     pub account_epoch: u64,
     pub account_cancel: CancellationToken,
     pub closing: bool,
@@ -107,26 +115,6 @@ pub struct BootstrapDto {
     pub data_folder: DataFolderDto,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Destination {
-    Downloads,
-    Bookmarks,
-}
-
-#[derive(Serialize)]
-pub struct RejectedLink {
-    url: String,
-    reason: String,
-}
-
-#[derive(Default, Serialize)]
-pub struct SubmissionReport {
-    accepted: Vec<String>,
-    duplicates: Vec<String>,
-    invalid: Vec<RejectedLink>,
-}
-
 impl App {
     pub(crate) fn install_power(&self) {
         self.install_power_with(crate::platform::power::register);
@@ -141,7 +129,10 @@ impl App {
     ) {
         match register(self.lifecycle.clone()) {
             Ok(registration) => {
-                *self.power.lock().unwrap_or_else(|error| error.into_inner()) = Some(registration);
+                *self
+                    .power
+                    .lock()
+                    .expect("power registration mutex poisoned") = Some(registration);
                 eprintln!("System sleep/wake notifications registered.");
             }
             Err(error) => eprintln!("System sleep/wake notifications unavailable: {error}"),
@@ -179,6 +170,8 @@ impl App {
         self.storage.mount(mounted.storage);
         self.media
             .retarget_storage(mounted.db_path, self.root.clone(), mounted.policy);
+        self.startup_pending_stages
+            .store(mounted.has_pending_stages, Ordering::Release);
         let old_lock = {
             let mut state = self.state();
             state
@@ -248,9 +241,37 @@ impl App {
         self.tasks.spawn_blocking_on(task, &handle)
     }
 
+    pub(crate) async fn cleanup_startup_stages(&self) {
+        if self.startup_pending_stages.swap(false, Ordering::AcqRel) {
+            let _ = self.media.cleanup_stages().await;
+        }
+    }
+
+    async fn cleanup_shutdown_stages(&self) {
+        let needs_cleanup = if self.media.has_retained()
+            || self.startup_pending_stages.swap(false, Ordering::AcqRel)
+        {
+            true
+        } else {
+            let storage = self.storage.clone();
+            tokio::task::spawn_blocking(move || storage.has_pending_media_stages())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or(true)
+        };
+        if needs_cleanup {
+            let _ = self.media.cleanup_stages().await;
+        }
+    }
+
     pub async fn start(self: Arc<Self>) {
         self.lifecycle.start(self.clone());
-        let pending_custom = self.pending_startup_custom.lock().unwrap().take();
+        let pending_custom = self
+            .pending_startup_custom
+            .lock()
+            .expect("pending startup custom mutex poisoned")
+            .take();
         if let Some(custom_dir) = pending_custom {
             crate::data_folder::open_startup_custom(&self, custom_dir).await;
             if self.stop.is_cancelled() {
@@ -279,7 +300,7 @@ impl App {
             matches!(state.readiness, StorageReadiness::Ready { .. })
         };
         if ready {
-            let _ = self.media.cleanup_stages().await;
+            self.cleanup_startup_stages().await;
         }
         queue::scheduler(self).await;
     }
@@ -341,148 +362,13 @@ impl App {
         }
     }
 
-    pub fn submit(
-        self: &Arc<Self>,
-        text: String,
-        destination: Destination,
-    ) -> Result<SubmissionReport> {
-        self.submit_with_options(text, destination, None, false)
-    }
-
-    pub fn submit_with_options(
-        self: &Arc<Self>,
-        text: String,
-        destination: Destination,
-        quality_override: Option<u8>,
-        strict_file: bool,
-    ) -> Result<SubmissionReport> {
-        if quality_override.is_some_and(|tier| !(1..=4).contains(&tier)) {
-            return Err(AppError::invalid(
-                "links",
-                "Choose a quality tier from 1 through 4.",
-            ));
-        }
-        if text.len() > crate::link_import::MAX_LINK_BYTES {
-            return Err(AppError::invalid(
-                "links",
-                "The pasted link list is too large.",
-            ));
-        }
-        let preflight = if strict_file {
-            Some(crate::link_import::validate_import_snapshot(&text)?)
-        } else {
-            None
-        };
-        let mut report = SubmissionReport::default();
-        let mut state = self.state();
-        state.ensure_ready()?;
-        let mut effective_settings = state.settings.clone();
-        if let Some(quality) = quality_override {
-            effective_settings.output.quality = quality;
-        }
-        let mut seen: HashSet<ResourceKey> = match destination {
-            Destination::Downloads => HashSet::new(),
-            Destination::Bookmarks => state
-                .bookmarks
-                .values()
-                .map(|bookmark| bookmark.key.clone())
-                .collect(),
-        };
-        let is_duplicate = |key: &ResourceKey, seen: &mut HashSet<ResourceKey>| -> bool {
-            if !seen.insert(key.clone()) {
-                return true;
-            }
-            matches!(destination, Destination::Downloads)
-                && state
-                    .queue
-                    .is_duplicate_request(key, None, &effective_settings)
-        };
-        let links = if let Some(preflight) = preflight {
-            preflight
-                .links
-                .into_iter()
-                .filter_map(|link| {
-                    if !is_duplicate(&link.key, &mut seen) {
-                        report.accepted.push(link.original_url.clone());
-                        Some(link)
-                    } else {
-                        report.duplicates.push(link.original_url);
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            text.split_whitespace()
-                .filter_map(|raw| match normalize_link(raw) {
-                    Ok(link) if !is_duplicate(&link.key, &mut seen) => {
-                        report.accepted.push(raw.to_owned());
-                        Some(link)
-                    }
-                    Ok(_) => {
-                        report.duplicates.push(raw.to_owned());
-                        None
-                    }
-                    Err(error) => {
-                        report.invalid.push(RejectedLink {
-                            url: raw.to_owned(),
-                            reason: error.message,
-                        });
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        self.accept_links(&mut state, links, destination, quality_override)?;
-        Ok(report)
-    }
-
-    fn accept_links(
-        self: &Arc<Self>,
-        state: &mut AppState,
-        links: Vec<CanonicalResource>,
-        destination: Destination,
-        quality_override: Option<u8>,
-    ) -> Result<()> {
-        let reason = state.waiting_reason();
-        match destination {
-            Destination::Downloads => {
-                let settings = state.settings.clone();
-                let requests = links
-                    .into_iter()
-                    .map(queue::QueueEntryRequest::from_link)
-                    .collect();
-                state
-                    .queue
-                    .enqueue_requests(requests, &settings, reason, quality_override);
-            }
-            Destination::Bookmarks if !links.is_empty() => {
-                let bookmarks = links
-                    .into_iter()
-                    .map(|link| {
-                        let id = state.next_bookmark;
-                        state.next_bookmark += 1;
-                        Bookmark::new(id, link, reason.to_owned())
-                    })
-                    .collect::<Vec<_>>();
-                self.storage.save_bookmarks(&bookmarks)?;
-                for bookmark in bookmarks {
-                    let id = bookmark.dto.id;
-                    state
-                        .bookmark_activity
-                        .insert(id, crate::search::activity::event_time());
-                    state.bookmarks.insert(id, bookmark);
-                    self.resolve_bookmark(state, id);
-                }
-                state.bookmarks_changed();
-            }
-            _ => (),
-        }
-        Ok(())
-    }
-
     pub async fn shutdown(&self) {
         let fingerprint = self.state().fingerprint.clone();
-        let registration = self.power.lock().unwrap().take();
+        let registration = self
+            .power
+            .lock()
+            .expect("power registration mutex poisoned")
+            .take();
         drop(registration);
         let ready = {
             let mut state = self.state();
@@ -503,8 +389,10 @@ impl App {
         self.tasks.wait().await;
         self.clear_queue_checkpoint(fingerprint).await;
         if ready {
-            let _ = self.media.cleanup_stages().await;
+            self.cleanup_shutdown_stages().await;
         }
+        let session_lock = self.state().session_lock.take();
+        drop(session_lock);
     }
 }
 

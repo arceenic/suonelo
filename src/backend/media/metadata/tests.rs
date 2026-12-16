@@ -129,8 +129,7 @@ fn standard_values_and_write_tags_include_album_version_when_present() {
         Some("Moonlight (Deluxe Edition)")
     );
     let flac_p =
-        FlacFile::read_from(&mut File::open(&flac_plain).unwrap(), ParseOptions::new())
-            .unwrap();
+        FlacFile::read_from(&mut File::open(&flac_plain).unwrap(), ParseOptions::new()).unwrap();
     assert_eq!(
         flac_p.vorbis_comments().unwrap().get("ALBUM"),
         Some("Moonlight")
@@ -176,8 +175,7 @@ fn standard_values_and_write_tags_include_album_version_when_present() {
         Some("Moonlight (Deluxe Edition)")
     );
     let mp3_p =
-        MpegFile::read_from(&mut File::open(&mp3_plain).unwrap(), ParseOptions::new())
-            .unwrap();
+        MpegFile::read_from(&mut File::open(&mp3_plain).unwrap(), ParseOptions::new()).unwrap();
     assert_eq!(
         mp3_p
             .id3v2()
@@ -306,4 +304,101 @@ fn embed_lyrics_in_place_reports_sharing_violation_when_file_is_open_by_player()
         err.message,
         "Close or pause playback on this track before embedding lyrics."
     );
+}
+
+#[test]
+fn custom_tags_sanitizes_control_chars_and_enforces_limits() {
+    let mut track_obj = serde_json::Map::new();
+    let mut options = OutputOptions::default();
+    for i in 0..80 {
+        let key = format!("field_{i:02}");
+        track_obj.insert(key.clone(), json!(format!("val\0_{i}\x07\nok")));
+        options.tags.insert(format!("track/{key}"), true);
+    }
+    track_obj.insert("bad=key".into(), json!("ignored"));
+    options.tags.insert("track/bad=key".into(), true);
+    track_obj.insert("ctrl_only".into(), json!("\0\x01\x02"));
+    options.tags.insert("track/ctrl_only".into(), true);
+
+    let track = ResolvedTrack {
+        id: "99".into(),
+        title: "Song".into(),
+        album_id: "album99".into(),
+        disc: 1,
+        number: 1,
+        unavailable: None,
+        track: serde_json::Value::Object(track_obj),
+        album: json!({"title": "Album"}).into(),
+    };
+    let tags = custom_tags(&track, &options);
+    assert_eq!(tags.len(), 64);
+    assert!(!tags.contains_key("QOBUZ:track/bad=key"));
+    assert!(!tags.contains_key("QOBUZ:track/ctrl_only"));
+    assert_eq!(tags["QOBUZ:track/field_00"], ["val_0\nok"]);
+}
+
+#[test]
+fn write_tags_grows_and_shrinks_via_fast_splice_without_corrupting_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let flac_path = dir.path().join("splice.flac");
+    std::fs::write(
+        &flac_path,
+        include_bytes!("../../../tests/fixtures/pipeline-pcm16-mono.flac"),
+    )
+    .unwrap();
+    let orig_info = lyrics::read_flac_streaminfo_payload(&flac_path).unwrap();
+
+    let track = ResolvedTrack {
+        id: "77".into(),
+        title: "Splice Test".into(),
+        album_id: "album77".into(),
+        disc: 1,
+        number: 1,
+        unavailable: None,
+        track: json!({"title": "Splice Test", "notes": "A".repeat(12_000)}),
+        album: json!({"title": "Album"}).into(),
+    };
+    let mut big_opts = OutputOptions::default();
+    big_opts.tags.insert("track/notes".into(), true);
+    write_tags(
+        &flac_path,
+        AudioFormat::Flac,
+        &track,
+        &big_opts,
+        Some(&crate::qobuz::Lyrics {
+            text: "Line\n".repeat(500),
+            timed: false,
+            source: crate::qobuz::LyricsSource::Lrclib,
+        }),
+        None,
+    )
+    .unwrap();
+    let grown_len = std::fs::metadata(&flac_path).unwrap().len();
+    assert!(grown_len > 14_000);
+    super::super::codec::verify_sync(&flac_path).unwrap();
+
+    let small_track = ResolvedTrack {
+        track: serde_json::json!({"title": "Splice Test", "notes": "short"}),
+        ..track
+    };
+    write_tags(
+        &flac_path,
+        AudioFormat::Flac,
+        &small_track,
+        &big_opts,
+        Some(&crate::qobuz::Lyrics {
+            text: "end".into(),
+            timed: false,
+            source: crate::qobuz::LyricsSource::Lrclib,
+        }),
+        None,
+    )
+    .unwrap();
+    let shrunk_len = std::fs::metadata(&flac_path).unwrap().len();
+    assert!(shrunk_len < grown_len);
+    assert_eq!(
+        orig_info,
+        lyrics::read_flac_streaminfo_payload(&flac_path).unwrap()
+    );
+    super::super::codec::verify_sync(&flac_path).unwrap();
 }

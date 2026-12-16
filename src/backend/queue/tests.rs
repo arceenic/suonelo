@@ -7,9 +7,10 @@ use super::{
     },
     playlists::playlist_input,
     runner::{
-        complete, fail, final_size, lyric_failure, run_file_stage, settle_audio_pass, update_file,
+        complete, fail, final_size, lyric_failure, release::settle_audio_pass, run_file_stage,
+        update_file,
     },
-    scheduler::{RunTask, schedule, write_destinations},
+    scheduler::{RunTask, admission::write_destinations, schedule},
     telemetry::{RateWindow, transfer_context},
 };
 use crate::{
@@ -2603,7 +2604,7 @@ async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_
     }
 
     // External mode retry writes sidecar .lrc and updates projected FileDto.lyrics.
-    actions::retry_track_lyrics_with(
+    actions::lyrics::retry_track_lyrics_with(
         &app,
         1,
         1,
@@ -2632,7 +2633,7 @@ async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_
     );
 
     // Embed mode retry embeds in-place and updates FileDto.lyrics without "Lyrics · " in file.reason.
-    actions::retry_track_lyrics_with(
+    actions::lyrics::retry_track_lyrics_with(
         &app,
         2,
         1,
@@ -2675,7 +2676,7 @@ async fn retry_track_lyrics_succeeds_for_external_and_embed_and_reports_file_in_
             .share_mode(1)
             .open(&embed_audio)
             .unwrap();
-        let err = actions::retry_track_lyrics_with(
+        let err = actions::lyrics::retry_track_lyrics_with(
             &app,
             2,
             1,

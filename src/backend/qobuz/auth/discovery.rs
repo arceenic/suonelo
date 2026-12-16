@@ -11,31 +11,37 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 static SCRIPTS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<script\b[^>]*?\ssrc\s*=\s*(?:"([^"]+)"|'([^']+)')"#).unwrap()
+    Regex::new(r#"(?i)<script\b[^>]*?\ssrc\s*=\s*(?:"([^"]+)"|'([^']+)')"#)
+        .expect("valid script tag regex")
 });
 static ALLOWED_BUNDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^/resources/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/bundle\.js$").unwrap()
+    Regex::new(r"^/resources/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/bundle\.js$")
+        .expect("valid bundle path regex")
 });
 static PRODUCTION_APP_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[,{;\s])(?:production|"production"|'production')\s*:\s*\{\s*(?:api|["']api["'])\s*:\s*\{\s*(?:appId|["']appId["'])\s*:\s*"#).unwrap()
+    Regex::new(r#"(?:^|[,{;\s])(?:production|"production"|'production')\s*:\s*\{\s*(?:api|["']api["'])\s*:\s*\{\s*(?:appId|["']appId["'])\s*:\s*"#)
+        .expect("valid production appId regex")
 });
 static QUOTED_APP_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^(?:"([0-9]{9})"|'([0-9]{9})')\s*[,}]"#).unwrap()
+    Regex::new(r#"^(?:"([0-9]{9})"|'([0-9]{9})')\s*[,}]"#).expect("valid quoted appId regex")
 });
 static INITIAL_SEED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\.initialSeed\(["']([a-zA-Z0-9+/=_-]+)["'],\s*window\.utimezone\.([a-zA-Z]+)\)"#)
-        .unwrap()
+        .expect("valid initialSeed regex")
 });
 static ZONE_PARTS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"name\s*:\s*["'][a-zA-Z_]+/([a-zA-Z]+)["'],\s*info\s*:\s*["']([a-zA-Z0-9+/=_-]+)["'],\s*extras\s*:\s*["']([a-zA-Z0-9+/=_-]+)["']"#).unwrap()
+    Regex::new(r#"name\s*:\s*["'][a-zA-Z_]+/([a-zA-Z]+)["'],\s*info\s*:\s*["']([a-zA-Z0-9+/=_-]+)["'],\s*extras\s*:\s*["']([a-zA-Z0-9+/=_-]+)["']"#)
+        .expect("valid zone parts regex")
 });
 static EXCHANGE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"authenticate\(\{\s*privateKey\s*:\s*"([A-Za-z0-9_-]{8,128})"\s*,\s*code\s*:"#)
-        .unwrap()
+        .expect("valid exchange key regex")
 });
 
 impl QobuzClient {
-    pub(in crate::qobuz) async fn discover_app_credentials(&self) -> Result<Candidates, QobuzError> {
+    pub(in crate::qobuz) async fn discover_app_credentials(
+        &self,
+    ) -> Result<Candidates, QobuzError> {
         let bundle = self.player_bundle().await?;
         parse_player_bundle(&bundle).ok_or_else(discovery_unavailable)
     }
@@ -57,7 +63,8 @@ impl QobuzClient {
         }
         // The API client uses HTTPS and refuses redirects. No auth headers or query are added here.
         let response = self
-            .api
+            .api_client()
+            .map_err(|_| discovery_unavailable())?
             .get(format!("{PLAYER}{path}"))
             .header("Accept-Language", "en-US,en;q=0.9")
             .send()

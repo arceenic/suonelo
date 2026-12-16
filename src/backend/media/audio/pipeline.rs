@@ -10,8 +10,6 @@ use super::super::{
     output_store::{CheckCancelled, safe_directory},
     plan_output,
 };
-#[cfg(target_os = "macos")]
-use super::inspect::verify_full_duration;
 use super::{
     AUDIO_LIMIT, AudioOutput, AudioRequest, StagedAudio, StagedKey,
     inspect::{bad_audio, delivered_quality, inspect, offered_quality},
@@ -277,21 +275,20 @@ impl Media {
                     offer.tier,
                 )?)
             };
-            if let Some(quality) = existing_quality {
-                if let Some(enrichment) =
+            if let Some(quality) = existing_quality
+                && let Some(enrichment) =
                     self.verify_audio(request, &path, &quality, cancel).await?
-                {
-                    drop(guard);
-                    return Ok(Self::finish_audio(
-                        path,
-                        layout,
-                        quality,
-                        true,
-                        #[cfg(target_os = "macos")]
-                        request.credentials.access_mode.is_preview(),
-                        enrichment,
-                    ));
-                }
+            {
+                drop(guard);
+                return Ok(Self::finish_audio(
+                    path,
+                    layout,
+                    quality,
+                    true,
+                    #[cfg(target_os = "macos")]
+                    request.credentials.access_mode.is_preview(),
+                    enrichment,
+                ));
             }
             Some((path, guard))
         } else {
@@ -314,7 +311,7 @@ impl Media {
             })
         {
             let discarded = {
-                let mut retained = self.retained.lock().unwrap();
+                let mut retained = self.retained.lock().expect("media retained mutex poisoned");
                 if cancel.is_cancelled() && !request.transfer.is_suspended() {
                     Some(source)
                 } else {
@@ -411,7 +408,11 @@ impl Media {
         cancel: &CancellationToken,
         progress: &(impl Fn(TransferProgress) + Send + Sync),
     ) -> Result<StagedAudio, MediaError> {
-        let retained = self.retained.lock().unwrap().remove(key);
+        let retained = self
+            .retained
+            .lock()
+            .expect("media retained mutex poisoned")
+            .remove(key);
         let mut source = if let Some(source) = retained {
             let same_offer = source.tier == offer.tier
                 && offered_quality(&offer).is_none_or(|quality| {

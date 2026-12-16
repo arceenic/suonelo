@@ -54,8 +54,11 @@ async fn offline_custom_path_recovers_on_retry_and_supports_appdata_fallback() {
         dunce::canonicalize(dir.path().join("local")).unwrap()
     });
     let custom_dir = dir.path().join("offline-mount").join("suonelo-data");
-    BootstrapConfig::save(&local_root, &BootstrapConfig::custom(custom_dir.clone()).unwrap())
-        .unwrap();
+    BootstrapConfig::save(
+        &local_root,
+        &BootstrapConfig::custom(custom_dir.clone()).unwrap(),
+    )
+    .unwrap();
 
     let app = App::initialize_from_local_root(local_root.clone(), None).unwrap();
     open_startup_custom(&app, custom_dir.clone()).await;
@@ -78,8 +81,11 @@ async fn offline_custom_path_recovers_on_retry_and_supports_appdata_fallback() {
     let second_root = dir.path().join("local2");
     fs::create_dir_all(&second_root).unwrap();
     let missing_dir = dir.path().join("still-missing").join("data");
-    BootstrapConfig::save(&second_root, &BootstrapConfig::custom(missing_dir.clone()).unwrap())
-        .unwrap();
+    BootstrapConfig::save(
+        &second_root,
+        &BootstrapConfig::custom(missing_dir.clone()).unwrap(),
+    )
+    .unwrap();
     let app2 = App::initialize_from_local_root(second_root.clone(), None).unwrap();
     open_startup_custom(&app2, missing_dir).await;
     assert_eq!(

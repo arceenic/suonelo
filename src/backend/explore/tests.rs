@@ -1,6 +1,13 @@
 use super::*;
-use crate::{app::Destination, qobuz::search::{Kind, row}};
+use crate::{
+    app::Destination,
+    qobuz::{
+        explore::ExploreItemKind,
+        search::{Kind, row},
+    },
+};
 use serde_json::json;
+use std::time::Instant;
 
 pub(super) fn sample_album(id: &str, title: &str) -> ExploreItem {
     ExploreItem {
@@ -46,32 +53,47 @@ fn session_caches_within_ttl_expires_and_clears_on_account_switch() {
         now,
     );
     let hit = session
-        .cached_feed(ExploreCategory::NewReleases, &[80, 112], now + Duration::from_secs(599))
+        .cached_feed(
+            ExploreCategory::NewReleases,
+            &[80, 112],
+            now + Duration::from_secs(599),
+        )
         .unwrap();
     assert!(hit.cached);
     assert_eq!(hit.items.len(), 1);
     assert_eq!(hit.next_offset, 1);
     assert!(hit.has_more);
     assert_eq!(
-        session.artwork_url(ExploreItemKind::Album, "001", false).as_deref(),
+        session
+            .artwork_url(ExploreItemKind::Album, "001", false)
+            .as_deref(),
         Some("https://static.qobuz.com/images/cover.jpg")
     );
     assert_eq!(
-        session.artwork_url(ExploreItemKind::Album, "001", true).as_deref(),
+        session
+            .artwork_url(ExploreItemKind::Album, "001", true)
+            .as_deref(),
         Some("https://static.qobuz.com/images/cover-hires.jpg")
     );
 
     session.append_feed(
         ExploreCategory::NewReleases,
         genres.clone(),
-        &[sample_album("001", "First Light"), sample_album("003", "Second Light")],
+        &[
+            sample_album("001", "First Light"),
+            sample_album("003", "Second Light"),
+        ],
         Some(2),
         2,
         false,
         now,
     );
     let appended = session
-        .cached_feed(ExploreCategory::NewReleases, &[80, 112], now + Duration::from_secs(10))
+        .cached_feed(
+            ExploreCategory::NewReleases,
+            &[80, 112],
+            now + Duration::from_secs(10),
+        )
         .unwrap();
     assert_eq!(appended.items.len(), 2);
     assert_eq!(appended.next_offset, 2);
@@ -94,8 +116,16 @@ fn session_caches_within_ttl_expires_and_clears_on_account_switch() {
     );
     session.clear();
     assert!(stop.is_cancelled());
-    assert!(session.cached_feed(ExploreCategory::Awards, &[], now).is_none());
-    assert!(session.artwork_url(ExploreItemKind::Album, "002", false).is_none());
+    assert!(
+        session
+            .cached_feed(ExploreCategory::Awards, &[], now)
+            .is_none()
+    );
+    assert!(
+        session
+            .artwork_url(ExploreItemKind::Album, "002", false)
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -109,8 +139,18 @@ async fn submit_delegates_through_queue_enqueue_grouped_and_bookmarks() {
         "streamable": true,
         "artist": {"id": 42, "name": "Miles"}
     });
-    let t1 = row(Kind::Track, &json!({"id": 101, "title": "One", "album": album_json}), None).unwrap();
-    let t2 = row(Kind::Track, &json!({"id": 102, "title": "Two", "album": album_json}), None).unwrap();
+    let t1 = row(
+        Kind::Track,
+        &json!({"id": 101, "title": "One", "album": album_json}),
+        None,
+    )
+    .unwrap();
+    let t2 = row(
+        Kind::Track,
+        &json!({"id": 102, "title": "Two", "album": album_json}),
+        None,
+    )
+    .unwrap();
     {
         let mut state = app.state();
         state.account = Some(Credentials::default());
@@ -220,8 +260,16 @@ async fn sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categorie
     cache::save_feed(&app.storage, "acct-fp-1", &populated);
     cache::save_feed(&app.storage, "acct-fp-1", &empty_awards);
     let mut legacy_png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(1,1).write_to(&mut legacy_png,image::ImageFormat::Png).unwrap();
-    let legacy_uri = format!("data:image/png;base64,{}",base64::Engine::encode(&base64::engine::general_purpose::STANDARD,legacy_png.get_ref()));
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut legacy_png, image::ImageFormat::Png)
+        .unwrap();
+    let legacy_uri = format!(
+        "data:image/png;base64,{}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            legacy_png.get_ref()
+        )
+    );
     cache::save_artwork(
         &app.storage,
         "https://static.qobuz.com/images/cover.jpg",
@@ -261,7 +309,14 @@ async fn sqlite_explore_cache_persists_feeds_artwork_and_reports_empty_categorie
     assert_eq!(art.variants.len(), 1);
     assert_eq!((art.variants[0].width, art.variants[0].height), (1, 1));
     assert!(art.variants[0].encoded_bytes > 0);
-    assert!(cache::load_artwork(&app.storage,"https://static.qobuz.com/images/cover.jpg",false).is_none());
+    assert!(
+        cache::load_artwork(
+            &app.storage,
+            "https://static.qobuz.com/images/cover.jpg",
+            false
+        )
+        .is_none()
+    );
 
     cache::clear_feeds(&app.storage);
     assert!(cache::load_feed(&app.storage, "acct-fp-1", ExploreCategory::Playlists, &[]).is_none());
@@ -281,10 +336,7 @@ fn tracked_async_task_spawn_works_outside_tokio_runtime() {
     app.spawn_task(async move {
         let _ = tx.send(true);
     });
-    assert_eq!(
-        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
-        true
-    );
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
     tauri::async_runtime::block_on(app.shutdown());
 }
 
@@ -292,14 +344,21 @@ fn tracked_async_task_spawn_works_outside_tokio_runtime() {
 fn explore_prefetch_session_deduplicates_within_ttl_and_cancels_when_disabled() {
     let mut session = ExploreSession::default();
     let now = Instant::now();
-    let first = session.begin_prefetch(1, now).expect("first prefetch admitted");
+    let first = session
+        .begin_prefetch(1, now)
+        .expect("first prefetch admitted");
     assert!(!first.is_cancelled());
     assert!(
-        session.begin_prefetch(1, now + std::time::Duration::from_secs(30)).is_none(),
+        session
+            .begin_prefetch(1, now + std::time::Duration::from_secs(30))
+            .is_none(),
         "repeated focus within TTL should not restart background prefetch"
     );
     session.cancel_prefetch();
-    assert!(first.is_cancelled(), "disabling Pre-fetch Explore cancels active prefetch");
+    assert!(
+        first.is_cancelled(),
+        "disabling Pre-fetch Explore cancels active prefetch"
+    );
     let restarted = session
         .begin_prefetch(1, now + std::time::Duration::from_secs(31))
         .expect("re-enabling Pre-fetch Explore admits prefetch immediately");

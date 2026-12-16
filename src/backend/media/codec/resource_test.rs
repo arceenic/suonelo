@@ -1,4 +1,8 @@
-use std::{io::{BufWriter, Write}, path::PathBuf, sync::mpsc};
+use std::{
+    io::{BufWriter, Write},
+    path::PathBuf,
+    sync::mpsc,
+};
 
 use decibri_decode::{AudioSpec, FlacWriter};
 use tokio::sync::oneshot;
@@ -6,10 +10,13 @@ use tokio::sync::oneshot;
 use super::*;
 
 #[test]
-#[ignore = "run through scripts/measure-flac.ps1"]
+#[ignore = "run through scripts/tests/measure-flac.ps1"]
 fn generate_pcm() {
     let path = std::env::var_os("SUONELO_FLAC_PCM").unwrap();
-    let seconds: u64 = std::env::var("SUONELO_FLAC_SECONDS").unwrap().parse().unwrap();
+    let seconds: u64 = std::env::var("SUONELO_FLAC_SECONDS")
+        .unwrap()
+        .parse()
+        .unwrap();
     let mut output = BufWriter::new(File::create(path).unwrap());
     for frame in 0..192_000 * seconds {
         let left = ((frame * 697 % 4096) as i32 - 2048) * 4096;
@@ -21,7 +28,7 @@ fn generate_pcm() {
 }
 
 #[tokio::test]
-#[ignore = "run through scripts/measure-flac.ps1"]
+#[ignore = "run through scripts/tests/measure-flac.ps1"]
 async fn repair_and_verify() {
     let source = PathBuf::from(std::env::var_os("SUONELO_FLAC_INPUT").unwrap());
     let jobs: usize = std::env::var("SUONELO_FLAC_JOBS").unwrap().parse().unwrap();
@@ -78,7 +85,11 @@ async fn worker_bound_and_queued_cancellation() {
     let queued_cancel = CancellationToken::new();
     let queued = run(&queued_cancel, |_| panic!("cancelled queued job started"));
     tokio::pin!(queued);
-    assert!(tokio::time::timeout(Duration::from_millis(50), &mut queued).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut queued)
+            .await
+            .is_err()
+    );
 
     queued_cancel.cancel();
     let queued_error = tokio::time::timeout(Duration::from_secs(1), queued)
@@ -90,10 +101,14 @@ async fn worker_bound_and_queued_cancellation() {
     active_cancel.cancel();
     assert_eq!(CODEC_WORKERS.available_permits(), 0);
     first_release.send(()).unwrap();
-    assert_eq!(first.await.unwrap().unwrap_err().code, MediaError::cancelled().code);
+    assert_eq!(
+        first.await.unwrap().unwrap_err().code,
+        MediaError::cancelled().code
+    );
     assert_eq!(CODEC_WORKERS.available_permits(), 1);
 
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/codec-24-192000-2.flac");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/codec-24-192000-2.flac");
     verify(&fixture, &CancellationToken::new()).await.unwrap();
     second_release.send(()).unwrap();
     second.await.unwrap().unwrap();
@@ -118,10 +133,19 @@ fn current_working_set_bytes() -> u64 {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, ppsmem: *mut Counters, cb: u32) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem: *mut Counters,
+            cb: u32,
+        ) -> i32;
     }
-    let mut info = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Default::default() };
+    let mut info = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle for the current process.
     let proc = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+    // SAFETY: `info` is an initialized `Counters` buffer with matching size `info.cb`.
     let ok = unsafe { K32GetProcessMemoryInfo(proc.0, &mut info, info.cb) };
     assert_ne!(ok, 0);
     info.working_set_size as u64
@@ -130,10 +154,16 @@ fn current_working_set_bytes() -> u64 {
 #[cfg(unix)]
 fn current_working_set_bytes() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage.as_mut_ptr()` points to valid writable storage for `libc::rusage`.
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
     assert_eq!(rc, 0);
+    // SAFETY: `getrusage` returned 0, initializing `usage`.
     let maxrss = unsafe { usage.assume_init().ru_maxrss } as u64;
-    if cfg!(target_os = "macos") { maxrss } else { maxrss * 1024 }
+    if cfg!(target_os = "macos") {
+        maxrss
+    } else {
+        maxrss * 1024
+    }
 }
 
 fn correlated_24_192_samples(seconds: usize) -> Vec<f32> {
@@ -164,7 +194,15 @@ async fn encode_ratio_speed_working_set_and_cancellation() {
 
     let xiph_out = dir.path().join("xiph_30s.flac");
     let baseline_bytes = if let Ok(status) = std::process::Command::new("flac")
-        .args(["-s", "-8", "--threads=1", "--no-padding", "--no-seektable", "-f", "-o"])
+        .args([
+            "-s",
+            "-8",
+            "--threads=1",
+            "--no-padding",
+            "--no-seektable",
+            "-f",
+            "-o",
+        ])
         .arg(&xiph_out)
         .arg(&input)
         .status()
@@ -194,8 +232,15 @@ async fn encode_ratio_speed_working_set_and_cancellation() {
         baseline_bytes,
         ratio
     );
-    assert!(ratio <= 1.002, "compression ratio {ratio:.5} exceeded 1.002x");
-    assert!(elapsed < Duration::from_millis(300), "wall time {:?} exceeded 0.30s", elapsed);
+    assert!(
+        ratio <= 1.002,
+        "compression ratio {ratio:.5} exceeded 1.002x"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "wall time {:?} exceeded 0.30s",
+        elapsed
+    );
     verify(&encoded, &cancel).await.unwrap();
 
     let baseline_ws = current_working_set_bytes();
@@ -205,7 +250,10 @@ async fn encode_ratio_speed_working_set_and_cancellation() {
     let done_clone = done.clone();
     let monitor = std::thread::spawn(move || {
         while !done_clone.load(std::sync::atomic::Ordering::Relaxed) {
-            peak_clone.fetch_max(current_working_set_bytes(), std::sync::atomic::Ordering::Relaxed);
+            peak_clone.fetch_max(
+                current_working_set_bytes(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     });
@@ -223,8 +271,13 @@ async fn encode_ratio_speed_working_set_and_cancellation() {
     let peak_bytes = peak.load(std::sync::atomic::Ordering::Relaxed);
     let delta_mib = peak_bytes.saturating_sub(baseline_ws) as f64 / (1024.0 * 1024.0);
     let total_mib = peak_bytes as f64 / (1024.0 * 1024.0);
-    eprintln!("3 concurrent 30s 24/192 stereo jobs working set: delta={delta_mib:.2} MiB total={total_mib:.2} MiB");
-    assert!(delta_mib < 24.0, "working set delta {delta_mib:.2} MiB exceeded 24 MiB");
+    eprintln!(
+        "3 concurrent 30s 24/192 stereo jobs working set: delta={delta_mib:.2} MiB total={total_mib:.2} MiB"
+    );
+    assert!(
+        delta_mib < 24.0,
+        "working set delta {delta_mib:.2} MiB exceeded 24 MiB"
+    );
 
     let cancel_mid = CancellationToken::new();
     let mid_out = dir.path().join("cancelled_mid.flac");

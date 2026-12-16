@@ -1,24 +1,15 @@
-mod account;
-mod bookmarks;
-mod explore;
+pub(crate) mod account;
+pub(crate) mod bookmarks;
+pub(crate) mod explore;
 mod handler;
-mod lyrics;
-mod player;
-mod queue;
-mod search;
-mod settings;
-mod system;
+pub(crate) mod lyrics;
+pub(crate) mod player;
+pub(crate) mod queue;
+pub(crate) mod search;
+pub(crate) mod settings;
+pub(crate) mod system;
 
-pub use account::*;
-pub use bookmarks::*;
-pub use explore::*;
 pub(crate) use handler::application_handler;
-pub use lyrics::*;
-pub use player::*;
-pub use queue::*;
-pub use search::*;
-pub use settings::*;
-pub use system::*;
 
 use crate::{
     app::App,

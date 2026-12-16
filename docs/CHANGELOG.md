@@ -1,5 +1,33 @@
 # suonelo changelog
 
+## [1.0.14] - 2026-12-16
+
+### Added
+
+- [win/mac/linux] Added system-adaptive Light and Dark desktop app icons (plus native macOS Light, Dark, and Tinted asset catalog support) that automatically follow your operating system's appearance.
+
+### Changed
+
+- [win/mac/linux] Re-engineered the desktop backend for snappier responsiveness across the board—launching over 5x faster cold (and over 11x faster warm) while more than doubling catalog search and API throughput through lazy client initialization, version-gated SQLite startup, typed wire parsing, and precomputed search ranking keys.
+- [win/mac/linux] Accelerated native SIMD FLAC encoding by nearly 3x and cut concurrent encoding memory usage nearly in half using pipelined parallel workers, recycled frame scratch buffers, and cached LPC windows while keeping lossless output size unchanged.
+- [win/mac/linux] Nearly doubled Explore and embedded cover-art compression throughput via parallel variant ladders, cached color-profile transforms, cache-blocked orientation handling, and streaming in-place metadata rewrites.
+- [win/mac/linux] Lowered runtime memory overhead and lock contention across queues, playback, and thumbnails with `O(1)`/`O(log N)` queue indexes, out-of-lock IPC batching, lock-free audio ring buffers, and bounded artwork caches.
+- [win/mac/linux] Streamlined cross-platform build, verification, and packaging scripts for faster local rebuilds, unified release outputs and checksums, and fully native macOS compilation without Python wrapper dependencies.
+
+### Fixed
+
+- [mac] Hardened CoreAudio FFI callbacks and property reads against panics and uninitialized reads, and replaced per-period polling with native property listeners.
+- [linux] Added ALSA underrun (`EPIPE`) recovery across playback operations and eliminated a 100% CPU `POLLOUT` busy-spin during buffered output waits.
+- [win] Fixed Windows file-handle sharing violations during metadata rewrites, added RAII safety for WASAPI render buffers and DPAPI credential memory, prevented 64-bit audio clock overflow, and normalized forward-slash paths in sensitive system-folder checks.
+- [win/mac/linux] Fixed sequential download queue deadlocks, playlist export edge cases on empty plans, lock-free transfer progress wake races, bounded FLAC residual buffer pooling, and clean session-lock release on exit.
+
+### Note
+
+- These are unsigned binaries, your system may try to block it from executing. When prompted on Windows, click **Run Anyway**. On macOS go to Settings > Privacy & Security then scroll down to find **suonelo** and click **Open anyway**.
+- There is a known issue with Windows wherein RTSS may cause webview2 to crash, as a workaround open up RTSS profile editor, add the executable file and set the app detection level to *None*.
+- Each release will come with corresponding packages for Windows, macOS and Linux builds. Cross-check with SHA256SUMS.txt to verify your downloads.
+
+
 ## [1.0.13] - 2026-12-07
 
 ### Added

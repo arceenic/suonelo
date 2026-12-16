@@ -51,7 +51,10 @@ pub(super) fn step_audio(
     if last_tick.elapsed() >= Duration::from_millis(60) {
         update_checkpoint(shared, Some(cur));
         let tick = {
-            let snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = shared
+                .snapshot
+                .lock()
+                .expect("player snapshot mutex poisoned");
             PlayerTick {
                 command_id: snapshot.command_id,
                 generation: snapshot.generation,
@@ -68,7 +71,10 @@ pub(super) fn step_audio(
 fn prepare_next(shared: &Shared, owner: &super::Owners, cur: &mut Active) {
     cur.preparation_attempted = true;
     let (track, index, epoch, revision) = {
-        let snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         let index = cur.ledger.latest().index + 1;
         (
             snapshot.queue.get(index).cloned(),
@@ -98,6 +104,57 @@ fn prepare_next(shared: &Shared, owner: &super::Owners, cur: &mut Active) {
     }
 }
 
+fn advance_to_prepared(
+    shared: &Shared,
+    owner: &super::Owners,
+    active: &mut Option<Active>,
+    prepared: Prepared,
+) {
+    let Some(cur) = active.as_mut() else {
+        return;
+    };
+    let (track, device, bit_perfect, epoch) = {
+        let snapshot = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
+        (
+            snapshot.queue.get(prepared.index).cloned(),
+            snapshot.device.clone(),
+            snapshot.bit_perfect_requested,
+            snapshot.command_id,
+        )
+    };
+    let Some(track) = track.filter(|track| track_identity(track) == prepared.identity) else {
+        return;
+    };
+    if prepared.queue_revision != shared.queue_revision.load(Ordering::Acquire) {
+        return;
+    }
+    if prepared.compatible {
+        if let Err(error) = install_compatible(shared, owner, cur, prepared, &track) {
+            clear_active(shared, active);
+            set_error(shared, error);
+        }
+        return;
+    }
+    if let Err(error) = cur.opened.sink.drain() {
+        clear_active(shared, active);
+        set_error(shared, error);
+        return;
+    }
+    if shared.command_sequence.load(Ordering::Acquire) != epoch {
+        return;
+    }
+    clear_active(shared, active);
+    open_and_set(
+        shared,
+        owner,
+        active,
+        OpenTarget::fresh(&track, prepared.index, device, bit_perfect),
+    );
+}
+
 fn finish_or_advance(shared: &Shared, owner: &super::Owners, active: &mut Option<Active>) {
     let Some(cur) = active.as_mut() else {
         return;
@@ -110,55 +167,18 @@ fn finish_or_advance(shared: &Shared, owner: &super::Owners, active: &mut Option
         set_error(shared, error);
         return;
     }
-    let next = cur.prepared.take();
-    if let Some(prepared) = next {
-        let (track, device, bit_perfect, epoch) = {
-            let snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                snapshot.queue.get(prepared.index).cloned(),
-                snapshot.device.clone(),
-                snapshot.bit_perfect_requested,
-                snapshot.command_id,
-            )
-        };
-        let Some(track) = track.filter(|track| track_identity(track) == prepared.identity) else {
-            return;
-        };
-        if prepared.queue_revision != shared.queue_revision.load(Ordering::Acquire) {
-            return;
-        }
-        if prepared.compatible {
-            if let Err(error) = install_compatible(shared, owner, cur, prepared, &track) {
-                clear_active(shared, active);
-                set_error(shared, error);
-            }
-        } else {
-            if let Err(error) = cur.opened.sink.drain() {
-                clear_active(shared, active);
-                set_error(shared, error);
-                return;
-            }
-            if shared.command_sequence.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            clear_active(shared, active);
-            open_and_set(
-                shared,
-                owner,
-                active,
-                OpenTarget::fresh(&track, prepared.index, device, bit_perfect),
-            );
-        }
-    } else {
-        let result = cur.opened.sink.drain();
-        if shared.control.cancelled.load(Ordering::Acquire) {
-            return;
-        }
-        clear_active(shared, active);
-        match result {
-            Ok(()) => set_idle(shared),
-            Err(error) => set_error(shared, error),
-        }
+    if let Some(prepared) = cur.prepared.take() {
+        advance_to_prepared(shared, owner, active, prepared);
+        return;
+    }
+    let result = cur.opened.sink.drain();
+    if shared.control.cancelled.load(Ordering::Acquire) {
+        return;
+    }
+    clear_active(shared, active);
+    match result {
+        Ok(()) => set_idle(shared),
+        Err(error) => set_error(shared, error),
     }
 }
 
@@ -174,7 +194,10 @@ fn recover(shared: &Shared, owner: &super::Owners, active: &mut Option<Active>, 
     }
     cur.recovery_attempted = true;
     let (device, bit_perfect) = {
-        let snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         (snapshot.device.clone(), snapshot.bit_perfect_requested)
     };
     super::set_output_cmd(shared, owner, active, device, bit_perfect);
@@ -191,7 +214,10 @@ fn install_compatible(
     track: &crate::player::dto::LocalTrackEntry,
 ) -> Result<(), String> {
     let (device, bit_perfect, epoch) = {
-        let snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         (
             snapshot.device.clone(),
             snapshot.bit_perfect_requested,
@@ -206,7 +232,9 @@ fn install_compatible(
         .as_ref()
         .and_then(|s| s.accepted_format.as_ref())
         .map_or(cur.dec.rate, |f| f.sample_rate);
-    let marker = source_count.saturating_mul(u64::from(device_rate)) / u64::from(cur.dec.rate);
+    let marker = ((u128::from(source_count) * u128::from(device_rate))
+        / u128::from(cur.dec.rate.max(1)))
+    .min(u128::from(u64::MAX)) as u64;
     let generation = advance_generation(shared);
     cur.dec = prepared.info;
     cur.track_start = source_count;

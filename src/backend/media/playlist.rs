@@ -11,63 +11,66 @@ use super::{
     template::sanitize,
 };
 
-impl Media {
-    pub async fn write_playlist(
-        &self,
-        title: &str,
-        playlist_id: &str,
-        destination: &Path,
-        recorded_path: Option<&Path>,
-        ordered_outputs: &[PathBuf],
-        safe_mode: bool,
-        cancel: &CancellationToken,
-    ) -> Result<PathBuf, MediaError> {
-        cancel.check()?;
-        let safe_id = sanitize(playlist_id, safe_mode);
-        if safe_id.is_empty() || safe_id != playlist_id {
-            return Err(MediaError::new(
-                "playlist_id",
-                "Qobuz did not provide a valid playlist ID.",
+async fn resolve_playlist_target(
+    title: &str,
+    playlist_id: &str,
+    destination: &Path,
+    recorded_path: Option<&Path>,
+    safe_mode: bool,
+) -> Result<(PathBuf, PathBuf), MediaError> {
+    let safe_id = sanitize(playlist_id, safe_mode);
+    if safe_id.is_empty() || safe_id != playlist_id {
+        return Err(MediaError::new(
+            "playlist_id",
+            "Qobuz did not provide a valid playlist ID.",
+            false,
+        ));
+    }
+    if let Some(recorded) = recorded_path {
+        let directory = recorded.parent().ok_or_else(|| {
+            MediaError::new(
+                "playlist_location",
+                "The recorded playlist path has no containing folder.",
                 false,
-            ));
-        }
-        let safe_title = sanitize(title, safe_mode);
-        let safe_title = if safe_title.is_empty() {
-            "Playlist"
-        } else {
-            &safe_title
-        };
-        let prefix = safe_title.floor_char_boundary(220_usize.saturating_sub(safe_id.len() + 3));
-        let name = format!("{} ({safe_id}).m3u", safe_title[..prefix].trim_end());
-        let (directory, path) = if let Some(recorded) = recorded_path {
-            let directory = recorded.parent().ok_or_else(|| {
-                MediaError::new(
-                    "playlist_location",
-                    "The recorded playlist path has no containing folder.",
-                    false,
-                )
-            })?;
-            let directory = existing_root(directory).await?;
-            let name = recorded.file_name().ok_or_else(|| {
-                MediaError::new(
-                    "playlist_location",
-                    "The recorded playlist filename is invalid.",
-                    false,
-                )
-            })?;
-            (directory.clone(), directory.join(name))
-        } else {
-            let directory = existing_root(destination).await?;
-            (directory.clone(), directory.join(name))
-        };
-        let _guard = self.lock_path(&path, cancel).await?;
+            )
+        })?;
+        let directory = existing_root(directory).await?;
+        let name = recorded.file_name().ok_or_else(|| {
+            MediaError::new(
+                "playlist_location",
+                "The recorded playlist filename is invalid.",
+                false,
+            )
+        })?;
+        return Ok((directory.clone(), directory.join(name)));
+    }
+    let safe_title = sanitize(title, safe_mode);
+    let safe_title = if safe_title.is_empty() {
+        "Playlist"
+    } else {
+        &safe_title
+    };
+    let prefix = safe_title.floor_char_boundary(220_usize.saturating_sub(safe_id.len() + 3));
+    let name = format!("{} ({safe_id}).m3u", safe_title[..prefix].trim_end());
+    let directory = existing_root(destination).await?;
+    Ok((directory.clone(), directory.join(name)))
+}
+
+impl Media {
+    async fn collect_playlist_body(
+        &self,
+        directory: &Path,
+        ordered_outputs: &[PathBuf],
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<String, MediaError> {
         let mut verified = HashMap::new();
         let mut body = String::from("#EXTM3U\n");
-        let mut entries = 0;
+        let mut entries = 0_usize;
         for output in ordered_outputs {
             cancel.check()?;
-            let is_verified = if let Some(&verified) = verified.get(output) {
-                verified
+            let is_verified = if let Some(&cached) = verified.get(output) {
+                cached
             } else {
                 let result = self.store.verified_audio(output, cancel).await?;
                 verified.insert(output, result);
@@ -76,7 +79,7 @@ impl Media {
             if !is_verified {
                 continue;
             }
-            let Some(entry) = playlist_entry(output, &directory) else {
+            let Some(entry) = playlist_entry(output, directory) else {
                 continue;
             };
             body.push_str(&entry);
@@ -89,8 +92,30 @@ impl Media {
                 "No verified audio is available for this playlist.",
                 true,
             )
-            .at_path(&path));
+            .at_path(path));
         }
+        Ok(body)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_playlist(
+        &self,
+        title: &str,
+        playlist_id: &str,
+        destination: &Path,
+        recorded_path: Option<&Path>,
+        ordered_outputs: &[PathBuf],
+        safe_mode: bool,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf, MediaError> {
+        cancel.check()?;
+        let (directory, path) =
+            resolve_playlist_target(title, playlist_id, destination, recorded_path, safe_mode)
+                .await?;
+        let _guard = self.lock_path(&path, cancel).await?;
+        let body = self
+            .collect_playlist_body(&directory, ordered_outputs, &path, cancel)
+            .await?;
         let stage = self
             .store
             .stage(&directory, ".m3u")
@@ -113,8 +138,12 @@ impl Media {
 }
 
 fn playlist_entry(path: &Path, directory: &Path) -> Option<String> {
-    let path = path.strip_prefix(directory).unwrap_or(path);
-    let entry = path.to_str()?;
+    let simplified_path = dunce::simplified(path);
+    let simplified_dir = dunce::simplified(directory);
+    let relative = simplified_path
+        .strip_prefix(simplified_dir)
+        .unwrap_or(simplified_path);
+    let entry = relative.to_str()?;
     if entry.is_empty() || entry.contains(['\r', '\n']) {
         return None;
     }
@@ -266,5 +295,23 @@ mod tests {
             .await
             .unwrap();
         assert!(off.ends_with("Late_ Jazz (4321).m3u"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn playlist_entry_normalizes_unc_vs_dunce_directory_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let unc_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let dunce_dir = dunce::canonicalize(dir.path()).unwrap();
+        let track_unc = unc_dir.join("Album").join("01 - Track.flac");
+        let track_dunce = dunce_dir.join("Album").join("01 - Track.flac");
+        assert_eq!(
+            playlist_entry(&track_dunce, &unc_dir).as_deref(),
+            Some("Album\\01 - Track.flac")
+        );
+        assert_eq!(
+            playlist_entry(&track_unc, &dunce_dir).as_deref(),
+            Some("Album\\01 - Track.flac")
+        );
     }
 }

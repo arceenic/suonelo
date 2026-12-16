@@ -1,14 +1,14 @@
 use super::{AudioFrames, AudioSink, SinkMeasurement, load_volume};
 use crate::player::blocks::BlockHeader;
 use crate::player::control::ControlSignal;
-use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
-};
+use rubato::{Resampler, SincFixedIn};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-const MAX_INPUT: usize = 512;
-const SINC_LEN: usize = 256;
+mod dsp;
+use dsp::{
+    adaptive_chunk, build_resampler, compute_lookahead, deinterleave_into, interleave_f64_to_f32,
+};
 
 /// One bandlimited f64 conversion stage. Exact streams never construct this wrapper.
 pub(super) struct ConvertedSink {
@@ -43,36 +43,9 @@ impl ConvertedSink {
         if input_rate == 0 || output_rate == 0 || channels == 0 {
             return Err("Converter requires nonzero rates and channels.".into());
         }
-        let period = sink.measurement().period_frames;
-        let chunk = if period == 0 {
-            MAX_INPUT
-        } else {
-            u64::from(period)
-                .saturating_mul(u64::from(input_rate))
-                .div_ceil(u64::from(output_rate))
-                .clamp(1, MAX_INPUT as u64) as usize
-        };
-        let resampler = SincFixedIn::<f64>::new(
-            f64::from(output_rate) / f64::from(input_rate),
-            1.0,
-            SincInterpolationParameters {
-                sinc_len: SINC_LEN,
-                f_cutoff: 0.95,
-                interpolation: SincInterpolationType::Cubic,
-                oversampling_factor: 256,
-                window: WindowFunction::BlackmanHarris2,
-            },
-            chunk,
-            channels,
-        )
-        .map_err(|e| e.to_string())?;
+        let chunk = adaptive_chunk(sink.measurement().period_frames, input_rate, output_rate);
+        let resampler = build_resampler(input_rate, output_rate, chunk, channels)?;
         let capacity = resampler.output_frames_max();
-        // rubato 0.15 also retains the cubic interpolation neighborhood:
-        // end_idx = chunk - (sinc_len + 1) - ceil(input/output). Report that
-        // complete intrinsic bound, not only its nominal half-filter delay.
-        let lookahead_source =
-            SINC_LEN as u64 / 2 + 1 + u64::from(input_rate).div_ceil(u64::from(output_rate));
-        let lookahead = (lookahead_source * u64::from(output_rate)).div_ceil(u64::from(input_rate));
         Ok(Box::new(Self {
             sink,
             input: vec![vec![0.0; chunk]; channels],
@@ -91,14 +64,14 @@ impl ConvertedSink {
             gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             gain_attached: false,
             chunk,
-            lookahead,
+            lookahead: compute_lookahead(input_rate, output_rate),
         }))
     }
 
     fn expected_frames(&self) -> u64 {
-        self.source_frames
-            .saturating_mul(u64::from(self.output_rate))
-            / u64::from(self.input_rate)
+        (u128::from(self.source_frames) * u128::from(self.output_rate)
+            / u128::from(self.input_rate))
+        .min(u128::from(u64::MAX)) as u64
     }
 
     fn convert(&mut self) -> Result<(), String> {
@@ -109,19 +82,45 @@ impl ConvertedSink {
         // rubato 0.15 SincFixedIn starts its interpolation cursor at -sinc_len/2.
         // Its first returned sample already corresponds to the source origin;
         // output_delay() describes buffered lookahead, not leading zero samples.
-        // Removing it here would discard real source frames (impulse regression).
         let content = output.min(self.expected_frames().saturating_sub(self.generated) as usize);
-        for frame in 0..content {
-            for channel in 0..self.channels {
-                self.interleaved[frame * self.channels + channel] =
-                    self.output[channel][frame] as f32;
-            }
-        }
+        interleave_f64_to_f32(&self.output, &mut self.interleaved, content, self.channels);
         self.filled = 0;
         self.generated += content as u64;
         self.output_frames = content;
         self.output_offset = 0;
         Ok(())
+    }
+
+    fn stage_input(&mut self, frames: AudioFrames<'_>, accepted: usize, count: usize) {
+        let ch = self.channels;
+        let start = accepted * ch;
+        let end = (accepted + count) * ch;
+        match frames {
+            AudioFrames::I32 {
+                samples,
+                bits_per_sample,
+            } => {
+                let inv = 1.0_f64 / (1_u64 << bits_per_sample.saturating_sub(1).min(31)) as f64;
+                deinterleave_into(
+                    &samples[start..end],
+                    &mut self.input,
+                    self.filled,
+                    count,
+                    ch,
+                    |s| f64::from(s) * inv,
+                );
+            }
+            AudioFrames::F32 { samples } => {
+                deinterleave_into(
+                    &samples[start..end],
+                    &mut self.input,
+                    self.filled,
+                    count,
+                    ch,
+                    f64::from,
+                );
+            }
+        }
     }
 
     fn flush_output(&mut self, gain: &AtomicU32, cancel: &AtomicBool) -> Result<bool, String> {
@@ -134,6 +133,29 @@ impl ConvertedSink {
             .sink
             .write(AudioFrames::F32 { samples }, gain, cancel)?;
         self.output_offset += count;
+        Ok(self.output_offset == self.output_frames)
+    }
+
+    fn flush_all(&mut self, gain: &AtomicU32, cancel: &AtomicBool) -> Result<bool, String> {
+        let mut zero_writes = 0_u32;
+        while self.output_offset < self.output_frames {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let before = self.output_offset;
+            if self.flush_output(gain, cancel)? {
+                break;
+            }
+            if self.output_offset == before {
+                zero_writes += 1;
+                if zero_writes > 2_000 {
+                    return Err("Downstream audio sink stalled while draining converter.".into());
+                }
+                std::thread::yield_now();
+            } else {
+                zero_writes = 0;
+            }
+        }
         Ok(self.output_offset == self.output_frames)
     }
 }
@@ -158,10 +180,7 @@ impl AudioSink for ConvertedSink {
             downstream_queue_frames: native
                 .downstream_queue_frames
                 .map(|q| q + submitted.saturating_sub(native.submitted_frames)),
-            // Lookahead/pending input is already included in the queue above.
             converter_delay_frames: 0,
-            // These diagnostics describe intrinsic filter history and transfer
-            // granularity. Both are already included in the queue above.
             converter_lookahead_frames: self.lookahead,
             converter_block_frames: (self.chunk as u64 * u64::from(self.output_rate))
                 .div_ceil(u64::from(self.input_rate)) as u32,
@@ -179,32 +198,16 @@ impl AudioSink for ConvertedSink {
             return Err("Cannot append PCM after converter EOF; flush before reuse.".into());
         }
         if !self.gain_attached {
-            self.gain.store(
-                load_volume(gain).to_bits(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            self.gain
+                .store(load_volume(gain).to_bits(), Ordering::Relaxed);
         }
         let mut accepted = 0;
-        while accepted < total && !cancel.load(std::sync::atomic::Ordering::Acquire) {
+        while accepted < total && !cancel.load(Ordering::Acquire) {
             if !self.flush_output(gain, cancel)? {
                 break;
             }
             let count = (self.chunk - self.filled).min(total - accepted);
-            for channel in 0..self.channels {
-                for offset in 0..count {
-                    let index = (accepted + offset) * self.channels + channel;
-                    self.input[channel][self.filled + offset] = match frames {
-                        AudioFrames::I32 {
-                            samples,
-                            bits_per_sample,
-                        } => {
-                            f64::from(samples[index])
-                                / (1_u64 << bits_per_sample.saturating_sub(1).min(31)) as f64
-                        }
-                        AudioFrames::F32 { samples } => f64::from(samples[index]),
-                    };
-                }
-            }
+            self.stage_input(frames, accepted, count);
             self.filled += count;
             accepted += count;
             self.source_frames += count as u64;
@@ -239,12 +242,10 @@ impl AudioSink for ConvertedSink {
     fn drain(&mut self, cancel: &AtomicBool) -> Result<(), String> {
         self.draining = true;
         let gain = self.gain.clone();
-        if !self.flush_output(&gain, cancel)? {
+        if !self.flush_all(&gain, cancel)? {
             return Ok(());
         }
-        while self.generated < self.expected_frames()
-            && !cancel.load(std::sync::atomic::Ordering::Acquire)
-        {
+        while self.generated < self.expected_frames() && !cancel.load(Ordering::Acquire) {
             for channel in &mut self.input {
                 channel[self.filled..].fill(0.0);
             }
@@ -254,11 +255,11 @@ impl AudioSink for ConvertedSink {
             for channel in &mut self.input {
                 channel.fill(0.0);
             }
-            if !self.flush_output(&gain, cancel)? {
+            if !self.flush_all(&gain, cancel)? {
                 return Ok(());
             }
         }
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) {
             return Ok(());
         }
         self.sink.drain(cancel)

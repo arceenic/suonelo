@@ -1,8 +1,4 @@
-use std::{
-    fs::File,
-    io::Read,
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 use lofty::{
     config::ParseOptions,
@@ -10,7 +6,10 @@ use lofty::{
     mpeg::{Layer, MpegFile},
 };
 
-use super::{AudioProperties, super::{AudioFormat, DeliveredQuality, MediaError, blocking}};
+use super::{
+    super::{AudioFormat, DeliveredQuality, MediaError, blocking},
+    AudioProperties,
+};
 #[cfg(target_os = "macos")]
 use crate::qobuz::ResolvedTrack;
 use crate::qobuz::StreamOffer;
@@ -82,7 +81,10 @@ pub(super) fn read_flac(path: &Path) -> Result<FlacInfo, MediaError> {
     })
 }
 
-pub(super) async fn inspect(path: &Path, format: AudioFormat) -> Result<AudioProperties, MediaError> {
+pub(super) async fn inspect(
+    path: &Path,
+    format: AudioFormat,
+) -> Result<AudioProperties, MediaError> {
     let path = path.to_owned();
     blocking(move || match format {
         AudioFormat::Flac => read_flac(&path).map(AudioProperties::Flac),
@@ -108,23 +110,38 @@ pub(super) async fn inspect(path: &Path, format: AudioFormat) -> Result<AudioPro
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn verify_full_duration(track: &ResolvedTrack, properties: AudioProperties) -> Result<(), MediaError> {
-    let expected = track.track["duration"].as_f64().filter(|s| s.is_finite() && *s > 0.0);
+pub(super) fn verify_full_duration(
+    track: &ResolvedTrack,
+    properties: AudioProperties,
+) -> Result<(), MediaError> {
+    let expected = track.track["duration"]
+        .as_f64()
+        .filter(|s| s.is_finite() && *s > 0.0);
     let actual = match properties {
         AudioProperties::Flac(info) => info.samples as f64 / f64::from(info.sample_rate),
         AudioProperties::Mp3 { duration_ms, .. } => duration_ms as f64 / 1_000.0,
     };
-    if !expected.is_some_and(|seconds| actual > 0.0 && (actual - seconds).abs() <= (seconds * 0.02).max(2.0)) {
-        return Err(MediaError::new("full_track_duration", "The audio duration could not be verified against the full track. No full-track file was saved.", false));
+    if !expected.is_some_and(|seconds| {
+        actual > 0.0 && (actual - seconds).abs() <= (seconds * 0.02).max(2.0)
+    }) {
+        return Err(MediaError::new(
+            "full_track_duration",
+            "The audio duration could not be verified against the full track. No full-track file was saved.",
+            false,
+        ));
     }
     Ok(())
 }
 
 pub(super) fn actual_tier(depth: u32, hz: f64) -> Option<u8> {
+    if !hz.is_finite() || hz <= 0.0 || hz > 200.0 {
+        return None;
+    }
+    let hz = (hz * 1_000.0).round() as u32;
     match (depth, hz) {
-        (16, 44.1) => Some(2),
-        (16..=24, 44.1..=96.0) => Some(3),
-        (16..=24, 96.0..=192.0) => Some(4),
+        (16, 44_100) => Some(2),
+        (16..=24, 44_100..=96_000) => Some(3),
+        (16..=24, 96_001..=192_000) => Some(4),
         _ => None,
     }
 }

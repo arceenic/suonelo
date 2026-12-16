@@ -1,6 +1,10 @@
-use super::{Scores, new_token, stale};
+use super::{
+    catalog::Catalog,
+    rank::Scores,
+    session::{ROW_LIMIT, account, new_token, stale},
+};
 use crate::{
-    app::{App, Destination},
+    app::{App, AppState, Destination},
     error::{AppError, Result},
     qobuz::{
         CanonicalResource, normalize_link,
@@ -49,25 +53,16 @@ pub struct SubmissionReport {
     pub conflicts: Vec<Id>,
 }
 
-pub fn prepare(app: &App, request: Submission) -> Result<Review> {
-    if request.selected.len() > super::ROW_LIMIT || request.selected.iter().any(|id| !id.valid()) {
-        return Err(AppError::invalid("search", "Invalid catalog selection."));
-    }
-    let mut state = app.state();
-    state.ensure_open()?;
-    let can_preview = super::account(&state)?
-        .access_mode
-        .allows_preview_selection();
-    let catalog = state.search.catalog(request.generation)?;
+fn collect_eligible(catalog: &Catalog, request: &Submission) -> Result<HashMap<Id, Row>> {
     let scores = Scores::new();
     let eligible = match &request.detail {
         Some(key) if request.whole_release => {
             let detail = catalog
                 .details
                 .get(key)
-                .filter(|detail| detail.row.key.kind == Kind::Album)
+                .filter(|detail| detail.row.row.key.kind == Kind::Album)
                 .ok_or_else(stale)?;
-            vec![detail.row.clone()]
+            vec![(*detail.row.row).clone()]
         }
         Some(key) => {
             if !catalog.details.contains_key(key) {
@@ -78,14 +73,40 @@ pub fn prepare(app: &App, request: Submission) -> Result<Review> {
         None if !request.whole_release => catalog.rows(request.category, &scores),
         _ => return Err(stale()),
     };
-    let eligible = eligible
+    Ok(eligible
         .into_iter()
         .map(|row| (row.key.clone(), row))
-        .collect::<HashMap<_, _>>();
-    let mut selected = request.selected.into_iter().collect::<HashSet<_>>();
-    if request.whole_release {
-        selected = request.detail.into_iter().collect();
+        .collect())
+}
+
+fn collect_track_parents(catalog: &Catalog) -> HashMap<String, String> {
+    catalog.groups[&Kind::Track]
+        .rows
+        .values()
+        .chain(
+            catalog
+                .details
+                .values()
+                .flat_map(|detail| detail.pages.rows.values()),
+        )
+        .filter_map(|entry| Some((entry.row.key.id.clone(), entry.row.release.clone()?)))
+        .collect()
+}
+
+pub fn prepare(app: &App, request: Submission) -> Result<Review> {
+    if request.selected.len() > ROW_LIMIT || request.selected.iter().any(|id| !id.valid()) {
+        return Err(AppError::invalid("search", "Invalid catalog selection."));
     }
+    let mut state = app.state();
+    state.ensure_open()?;
+    let can_preview = account(&state)?.access_mode.allows_preview_selection();
+    let catalog = state.search.catalog(request.generation)?;
+    let eligible = collect_eligible(catalog, &request)?;
+    let selected: HashSet<_> = if request.whole_release {
+        request.detail.into_iter().collect()
+    } else {
+        request.selected.into_iter().collect()
+    };
     let mut skipped = Vec::new();
     let mut rows = Vec::new();
     for key in selected {
@@ -105,17 +126,7 @@ pub fn prepare(app: &App, request: Submission) -> Result<Review> {
             .cmp(b.key.kind.name())
             .then(a.key.id.cmp(&b.key.id))
     });
-    let track_parents = catalog.groups[&Kind::Track]
-        .rows
-        .values()
-        .chain(
-            catalog
-                .details
-                .values()
-                .flat_map(|detail| detail.pages.rows.values()),
-        )
-        .filter_map(|row| Some((row.key.id.clone(), row.release.clone()?)))
-        .collect();
+    let track_parents = collect_track_parents(catalog);
     let catalog_query = catalog.query.clone();
     let count = rows.len();
     let token = (count > 0).then(new_token);
@@ -144,10 +155,161 @@ fn canonical(row: &Row) -> Result<CanonicalResource> {
     normalize_link(&url).map_err(|e| AppError::qobuz(e, "search"))
 }
 
+fn commit_bookmarks(
+    app: &Arc<App>,
+    state: &mut AppState,
+    prepared: &Prepared,
+    reason: &str,
+    result: &mut SubmissionReport,
+) -> Result<()> {
+    let mut next_id = state.next_bookmark;
+    let existing: HashSet<_> = state
+        .bookmarks
+        .values()
+        .map(|bookmark| &bookmark.key)
+        .collect();
+    let mut additions = Vec::new();
+    let mut covered = HashSet::new();
+    let mut credits = Vec::new();
+    for row in &prepared.rows {
+        let link = canonical(row)?;
+        if row.key.kind == Kind::Album {
+            covered.insert(row.key.id.as_str());
+        }
+        if existing.contains(&link.key) {
+            result.skipped.push(row.key.clone());
+            continue;
+        }
+        let mut bookmark = Bookmark::new(next_id, link, reason.to_owned());
+        next_id += 1;
+        bookmark.release_id.clone_from(&row.release);
+        credits.extend(super::activity::Credit::from_row(row));
+        additions.push(bookmark);
+        result.accepted.push(row.key.clone());
+    }
+    let removals: Vec<_> = state
+        .bookmarks
+        .iter()
+        .filter_map(|(id, bookmark)| {
+            if bookmark.key.kind != crate::qobuz::ResourceKind::Track {
+                return None;
+            }
+            let release = bookmark
+                .release_id
+                .as_ref()
+                .or_else(|| prepared.track_parents.get(&bookmark.key.id))?;
+            covered.contains(release.as_str()).then_some(*id)
+        })
+        .collect();
+    app.storage
+        .save_search_bookmarks(&additions, &removals, &credits)?;
+    state.next_bookmark = next_id;
+    for id in removals {
+        state.bookmarks.remove(&id);
+    }
+    for bookmark in additions {
+        let id = bookmark.dto.id;
+        state.bookmarks.insert(id, bookmark);
+        app.resolve_bookmark(state, id);
+    }
+    state.bookmarks_changed();
+    Ok(())
+}
+
+fn build_queue_request(
+    row: &Row,
+    release_id: Option<String>,
+    link: CanonicalResource,
+) -> crate::queue::QueueEntryRequest {
+    let album_row = match row.key.kind {
+        Kind::Album => Some(row),
+        Kind::Track => row.parent.as_deref(),
+        Kind::Artist => None,
+    };
+    let album_title = album_row.map(|album| album.title.clone());
+    let album_artist = album_row.and_then(|album| {
+        album.byline.clone().or_else(|| {
+            (!album.credits.is_empty()).then(|| {
+                album
+                    .credits
+                    .iter()
+                    .map(|credit| credit.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+        })
+    });
+    let total_tracks = album_row
+        .and_then(|album| album.track_count)
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|count| *count > 0);
+    crate::queue::QueueEntryRequest {
+        link,
+        release_id,
+        album_title,
+        album_artist,
+        total_tracks,
+        search_origin: true,
+    }
+}
+
+fn commit_downloads(
+    state: &mut AppState,
+    prepared: Prepared,
+    reason: &str,
+    result: &mut SubmissionReport,
+) -> Result<()> {
+    let settings = state.settings.clone();
+    let mut seen_keys = HashSet::new();
+    let mut seen_albums = HashSet::new();
+    let mut requests = Vec::new();
+    let mut releases = HashSet::new();
+    for row in &prepared.rows {
+        let link = canonical(row)?;
+        let release_id = match row.key.kind {
+            Kind::Album => Some(row.key.id.clone()),
+            Kind::Track => row
+                .release
+                .clone()
+                .or_else(|| prepared.track_parents.get(&row.key.id).cloned()),
+            Kind::Artist => None,
+        };
+        if !seen_keys.insert(link.key.clone())
+            || (row.key.kind == Kind::Track
+                && release_id
+                    .as_deref()
+                    .is_some_and(|album| seen_albums.contains(album)))
+            || state
+                .queue
+                .is_duplicate_request(&link.key, release_id.as_deref(), &settings)
+        {
+            result.skipped.push(row.key.clone());
+            if row.key.kind == Kind::Album {
+                releases.insert(row.key.id.clone());
+            }
+            continue;
+        }
+        if row.key.kind == Kind::Album {
+            seen_albums.insert(row.key.id.clone());
+            releases.insert(row.key.id.clone());
+        }
+        requests.push(build_queue_request(row, release_id, link));
+        result.accepted.push(row.key.clone());
+    }
+    state.queue.enqueue_search_grouped(
+        requests,
+        &settings,
+        reason,
+        releases,
+        prepared.track_parents,
+    );
+    Ok(())
+}
+
 pub fn commit(app: &Arc<App>, token: String) -> Result<SubmissionReport> {
     let mut state = app.state();
     state.ensure_open()?;
-    super::account(&state)?;
+    account(&state)?;
     let prepared = state
         .search
         .review
@@ -155,146 +317,21 @@ pub fn commit(app: &Arc<App>, token: String) -> Result<SubmissionReport> {
         .filter(|review| review.token == token && review.revision == state.settings.revision)
         .ok_or_else(stale)?;
     let mut result = SubmissionReport {
-        skipped: prepared.skipped,
+        skipped: prepared.skipped.clone(),
         ..SubmissionReport::default()
     };
     let reason = state.waiting_reason();
-    match prepared.destination {
+    let prepared_query = match prepared.destination {
         Destination::Bookmarks => {
-            let mut next_id = state.next_bookmark;
-            let existing = state
-                .bookmarks
-                .values()
-                .map(|bookmark| &bookmark.key)
-                .collect::<HashSet<_>>();
-            let mut additions = Vec::new();
-            let mut covered = HashSet::new();
-            let mut credits = Vec::new();
-            for row in &prepared.rows {
-                let link = canonical(row)?;
-                if row.key.kind == Kind::Album {
-                    covered.insert(row.key.id.as_str());
-                }
-                if existing.contains(&link.key) {
-                    result.skipped.push(row.key.clone());
-                    continue;
-                }
-                let mut bookmark = Bookmark::new(next_id, link, reason.to_owned());
-                next_id += 1;
-                bookmark.release_id.clone_from(&row.release);
-                credits.extend(super::activity::Credit::from_row(row));
-                additions.push(bookmark);
-                result.accepted.push(row.key.clone());
-            }
-            let removals = state
-                .bookmarks
-                .iter()
-                .filter_map(|(id, bookmark)| {
-                    if bookmark.key.kind != crate::qobuz::ResourceKind::Track {
-                        return None;
-                    }
-                    let release = bookmark
-                        .release_id
-                        .as_ref()
-                        .or_else(|| prepared.track_parents.get(&bookmark.key.id))?;
-                    covered.contains(release.as_str()).then_some(*id)
-                })
-                .collect::<Vec<_>>();
-            app.storage.save_search_bookmarks(
-                &additions,
-                &removals,
-                &credits,
-            )?;
-            state.next_bookmark = next_id;
-            for id in removals {
-                state.bookmarks.remove(&id);
-            }
-            for bookmark in additions {
-                let id = bookmark.dto.id;
-                state.bookmarks.insert(id, bookmark);
-                app.resolve_bookmark(&mut state, id);
-            }
-            state.bookmarks_changed();
+            commit_bookmarks(app, &mut state, &prepared, reason, &mut result)?;
+            prepared.query
         }
         Destination::Downloads => {
-            let settings = state.settings.clone();
-            let mut seen_keys = HashSet::new();
-            let mut seen_albums = HashSet::new();
-            let mut requests = Vec::new();
-            let mut releases = HashSet::new();
-            for row in &prepared.rows {
-                let link = canonical(row)?;
-                let release_id = match row.key.kind {
-                    Kind::Album => Some(row.key.id.clone()),
-                    Kind::Track => row
-                        .release
-                        .clone()
-                        .or_else(|| prepared.track_parents.get(&row.key.id).cloned()),
-                    Kind::Artist => None,
-                };
-                if !seen_keys.insert(link.key.clone())
-                    || (row.key.kind == Kind::Track
-                        && release_id
-                            .as_deref()
-                            .is_some_and(|album| seen_albums.contains(album)))
-                    || state.queue.is_duplicate_request(
-                        &link.key,
-                        release_id.as_deref(),
-                        &settings,
-                    )
-                {
-                    result.skipped.push(row.key.clone());
-                    if row.key.kind == Kind::Album {
-                        releases.insert(row.key.id.clone());
-                    }
-                    continue;
-                }
-                if row.key.kind == Kind::Album {
-                    seen_albums.insert(row.key.id.clone());
-                    releases.insert(row.key.id.clone());
-                }
-                let album_row = match row.key.kind {
-                    Kind::Album => Some(row),
-                    Kind::Track => row.parent.as_deref(),
-                    Kind::Artist => None,
-                };
-                let album_title = album_row.map(|album| album.title.clone());
-                let album_artist = album_row.and_then(|album| {
-                    album.byline.clone().or_else(|| {
-                        (!album.credits.is_empty()).then(|| {
-                            album
-                                .credits
-                                .iter()
-                                .map(|credit| credit.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                    })
-                });
-                let total_tracks = album_row
-                    .and_then(|album| album.track_count)
-                    .and_then(|count| usize::try_from(count).ok())
-                    .filter(|count| *count > 0);
-                requests.push(crate::queue::QueueEntryRequest {
-                    link,
-                    release_id,
-                    album_title,
-                    album_artist,
-                    total_tracks,
-                    search_origin: true,
-                });
-                result.accepted.push(row.key.clone());
-            }
-            state.queue.enqueue_search_grouped(
-                requests,
-                &settings,
-                reason,
-                releases,
-                prepared.track_parents,
-            );
+            let query = prepared.query.clone();
+            commit_downloads(&mut state, prepared, reason, &mut result)?;
+            query
         }
-    }
-    let prepared_query = prepared.query;
+    };
     drop(state);
     let _ = app.storage.record_recent_search(&prepared_query);
     Ok(result)

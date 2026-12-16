@@ -14,6 +14,7 @@ use std::time::Duration;
 use worker::owner_loop;
 
 type Reply<T> = mpsc::SyncSender<Result<T, String>>;
+
 enum Operation {
     Open {
         request: OutputRequest,
@@ -65,6 +66,7 @@ pub(in crate::player) struct OutputOwner {
     control: Arc<ControlSignal>,
     sequence: Arc<AtomicU64>,
 }
+
 struct Session {
     opened: OpenedOutput,
     id: u64,
@@ -75,6 +77,7 @@ struct Session {
     activated: bool,
     measurements: Arc<Measurements>,
 }
+
 impl OutputOwner {
     pub fn new(
         opener: SinkOpener,
@@ -95,9 +98,11 @@ impl OutputOwner {
             sequence,
         }
     }
+
     pub fn thread(&self) -> Thread {
         self.thread.as_ref().expect("output owner").thread().clone()
     }
+
     /// Barrier behind any superseded native open: ACK means all native resources
     /// are closed, including a result that was never installed in the transport.
     pub fn release_all(&self) -> Result<(), String> {
@@ -108,6 +113,7 @@ impl OutputOwner {
         self.thread().unpark();
         rx.recv().map_err(|_| "Output owner stopped.")?
     }
+
     pub fn open(&self, request: &OutputRequest, epoch: u64) -> Result<AcceptedOutput, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx
@@ -135,6 +141,7 @@ impl OutputOwner {
         }
     }
 }
+
 impl Drop for OutputOwner {
     fn drop(&mut self) {
         self.control.interrupt();
@@ -152,6 +159,7 @@ pub(in crate::player) struct OutputHandle {
     session: u64,
     measurements: Arc<Measurements>,
 }
+
 impl OutputHandle {
     fn command(&self, build: impl FnOnce(u64, Reply<()>) -> Operation) -> Result<(), String> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -161,6 +169,7 @@ impl OutputHandle {
         self.thread.unpark();
         rx.recv().map_err(|_| "Output owner stopped.")?
     }
+
     pub fn bind(&self, pipe: OutputPipe) -> Result<(), String> {
         self.command(|session, reply| Operation::Bind {
             session,
@@ -168,25 +177,32 @@ impl OutputHandle {
             reply,
         })
     }
+
     pub fn measurement(&self) -> SinkMeasurement {
         self.measurements.read()
     }
+
+    #[allow(dead_code)]
     pub fn error(&self) -> Option<String> {
         self.measurements
             .error
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("output measurement error mutex poisoned")
             .take()
     }
+
     pub fn wake(&self) {
         self.thread.unpark();
     }
+
     pub fn pause(&self) -> Result<(), String> {
         self.command(|session, reply| Operation::Pause { session, reply })
     }
+
     pub fn resume(&self) -> Result<(), String> {
         self.command(|session, reply| Operation::Resume { session, reply })
     }
+
     pub fn flush(&self, token: TransportToken) -> Result<(), String> {
         self.command(|session, reply| Operation::Flush {
             session,
@@ -194,13 +210,16 @@ impl OutputHandle {
             reply,
         })
     }
+
     pub fn drain(&self) -> Result<(), String> {
         self.command(|session, reply| Operation::Drain { session, reply })
     }
+
     pub fn close(&self) -> Result<(), String> {
         self.command(|session, reply| Operation::Close { session, reply })
     }
 }
+
 impl Drop for OutputHandle {
     fn drop(&mut self) {
         if thread::current().id() != self.thread.id() {

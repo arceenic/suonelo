@@ -119,7 +119,10 @@ async fn cancelling_attempt_clears_sign_in_window_and_drops_child_token() {
         attempt.sign_in_window = Some("qobuz-sign-in-nonce".into());
         cancel
     };
-    assert_eq!(active_sign_in_window_label(&app).unwrap(), "qobuz-sign-in-nonce");
+    assert_eq!(
+        active_sign_in_window_label(&app).unwrap(),
+        "qobuz-sign-in-nonce"
+    );
     assert!(!cancel.is_cancelled());
     assert!(!app.state().account_cancel.is_cancelled());
 

@@ -191,13 +191,25 @@ fn feed(
 }
 
 fn drain(sink: &mut dyn AudioSink, cancel: &AtomicBool) {
-    for _ in 0..10_000 {
-        sink.drain(cancel).unwrap();
-        if sink.measurement().downstream_queue_frames == Some(0) {
-            return;
-        }
-    }
-    panic!("converter did not finish bounded tail");
+    sink.drain(cancel).unwrap();
+    assert_eq!(sink.measurement().downstream_queue_frames, Some(0));
+}
+
+#[test]
+fn single_drain_call_completes_all_buffered_and_tail_samples_under_partial_writes() {
+    let cancel = AtomicBool::new(false);
+    let (mut sink, state, gain) = setup(44_100, 48_000, 2, 7);
+    let length = 777;
+    let samples: Vec<_> = (0..length)
+        .flat_map(|n| [n as f32 / 2048.0, -(n as f32) / 4096.0])
+        .collect();
+    feed(sink.as_mut(), &samples, 2, &gain, &cancel);
+    // Single drain call (matching OutputOwner::drain) must flush all buffered + delayed frames.
+    sink.drain(&cancel).unwrap();
+    assert_eq!(sink.measurement().downstream_queue_frames, Some(0));
+    let captured = state.lock().unwrap();
+    assert_eq!(captured.samples.len() / 2, length * 48_000 / 44_100);
+    assert_eq!(captured.drains, 1);
 }
 
 #[test]
@@ -293,8 +305,6 @@ fn bandlimited_tones_and_near_nyquist_alias_rejection() {
             .collect();
         let output = convert(&input, 48_000, 44_100);
         let region = &output[512..output.len() - 512];
-        // Independent analytic reference with a full least-squares Gram matrix;
-        // this remains unbiased for a noninteger number of sinusoid cycles.
         let (amplitude, _) = sine_fit(region, 512, 44_100, frequency);
         if frequency <= 18_000.0 {
             assert!(
@@ -334,7 +344,6 @@ fn nearby_full_precision_retains_low_level_signal_better_than_native_s16() {
     {
         let reference =
             amplitude * (std::f64::consts::TAU * 997.0 * (i + 512) as f64 / 48_000.0 + phase).sin();
-        // Decode actual production final TPDF quantization independently.
         let integer = i32::from_le_bytes([
             word[0],
             word[1],

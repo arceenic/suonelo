@@ -7,6 +7,25 @@ use crate::{
     qobuz::{QobuzClient, QobuzError, TokenTransport, zeroize_replace},
     recovery::RetryBudget,
 };
+fn resolve_hosted_candidates(
+    effective: &mut Credentials,
+    discovered: Option<Candidates>,
+) -> Result<Candidates, QobuzError> {
+    if effective.transport != TokenTransport::HeaderOnly {
+        return Err(app_pair_rejected());
+    }
+    if let Some(candidates) = discovered {
+        return Ok(candidates);
+    }
+    if valid_app_id(&effective.app_id) && !effective.app_secret.is_empty() {
+        return Ok(Candidates {
+            app_id: effective.app_id.clone(),
+            secrets: vec![std::mem::take(&mut effective.app_secret)],
+        });
+    }
+    Err(app_pair_rejected())
+}
+
 impl QobuzClient {
     pub(super) async fn validate_hosted(
         &self,
@@ -15,23 +34,22 @@ impl QobuzClient {
         mut on_phase: impl FnMut(AuthPhase) + Send,
     ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
         let mut effective = normalized_credentials(input.clone())?;
-        if effective.transport != TokenTransport::HeaderOnly {
-            return Err(app_pair_rejected());
-        }
-        let candidates = if let Some(candidates) = discovered {
-            candidates
-        } else if valid_app_id(&effective.app_id) && !effective.app_secret.is_empty() {
-            Candidates {
-                app_id: effective.app_id.clone(),
-                secrets: vec![std::mem::take(&mut effective.app_secret)],
-            }
-        } else {
-            return Err(app_pair_rejected());
-        };
+        let candidates = resolve_hosted_candidates(&mut effective, discovered)?;
         zeroize_replace(&mut effective.app_id, &candidates.app_id);
         on_phase(AuthPhase::VerifyingIdentity);
-        let (account_id, mut summary) = self.account_identity(&effective).await?;
+        let (account_id, summary) = self.account_identity(&effective).await?;
         on_phase(AuthPhase::ProbingStream);
+        self.probe_hosted_secrets(effective, candidates, account_id, summary)
+            .await
+    }
+
+    async fn probe_hosted_secrets(
+        &self,
+        mut effective: Credentials,
+        candidates: Candidates,
+        account_id: String,
+        mut summary: SessionSummary,
+    ) -> Result<(Credentials, String, SessionSummary), QobuzError> {
         let budget = RetryBudget::validation();
         let mut probes = SigningProbes::new();
         let mut inconclusive = false;

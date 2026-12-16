@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 mod macos_signer;
 #[cfg(test)]
 mod tests;
@@ -134,7 +135,14 @@ impl QobuzClient {
                 .await;
             return match response {
                 Ok(body) => read_mp3_preview(&body).ok_or_else(unavailable),
-                Err(failure) if matches!(failure.error.code, "resource_unavailable" | "quality_unavailable") => Err(unavailable()),
+                Err(failure)
+                    if matches!(
+                        failure.error.code,
+                        "resource_unavailable" | "quality_unavailable"
+                    ) =>
+                {
+                    Err(unavailable())
+                }
                 Err(failure) => Err(failure.error),
             };
         }
@@ -160,7 +168,12 @@ impl QobuzClient {
                 Err(error) => return Err(error),
             }
         }
-        Err(no_stream_offer_error(allow_fallback, requested_tier, floor, last_quality_error))
+        Err(no_stream_offer_error(
+            allow_fallback,
+            requested_tier,
+            floor,
+            last_quality_error,
+        ))
     }
 }
 

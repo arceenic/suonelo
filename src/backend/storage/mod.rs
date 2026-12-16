@@ -1,13 +1,21 @@
+mod bookmarks;
+mod patch;
+mod repair;
 mod settings;
+
+pub use bookmarks::{Bookmark, BookmarkDto};
+pub use patch::SettingsPatch;
+#[cfg(test)]
+pub use settings::{Appearance, DefaultHome};
+pub use settings::{DownloadMode, MaxConnections, Settings, SettingsDto};
+
 use crate::{
     error::{AppError, Result},
     media,
     platform::fs_kind::FsKind,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::Serialize;
-pub use settings::*;
-use settings::{default_player_volume, validate_theme};
 use std::{
     collections::BTreeMap,
     fs,
@@ -51,6 +59,14 @@ pub struct Storage {
 
 pub const SCHEMA_VERSION: u32 = 8;
 
+pub(crate) struct StartupStorage {
+    pub(crate) storage: Storage,
+    pub(crate) settings: Settings,
+    pub(crate) bookmarks: BTreeMap<u64, Bookmark>,
+    pub(crate) next_id: u64,
+    pub(crate) has_pending_stages: bool,
+}
+
 impl Storage {
     pub fn pending() -> Self {
         Self {
@@ -62,12 +78,12 @@ impl Storage {
         let next = mounted
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expect("storage connection mutex poisoned")
             .take();
         let mut slot = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .expect("storage connection mutex poisoned");
         *slot = next;
     }
 
@@ -76,7 +92,7 @@ impl Storage {
         let slot = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .expect("storage connection mutex poisoned");
         slot.as_ref().map(|conn| conn.path.clone())
     }
 
@@ -85,7 +101,7 @@ impl Storage {
         let slot = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .expect("storage connection mutex poisoned");
         slot.as_ref().map(|conn| conn.journal_policy)
     }
 
@@ -99,17 +115,35 @@ impl Storage {
         path: PathBuf,
         journal_policy: JournalPolicy,
     ) -> Result<(Self, Settings, BTreeMap<u64, Bookmark>, u64)> {
+        let startup = Self::initialize_with_startup_state(path, journal_policy)?;
+        Ok((
+            startup.storage,
+            startup.settings,
+            startup.bookmarks,
+            startup.next_id,
+        ))
+    }
+
+    pub(crate) fn initialize_with_startup_state(
+        path: PathBuf,
+        journal_policy: JournalPolicy,
+    ) -> Result<StartupStorage> {
         let mut db = Connection::open(&path).map_err(AppError::database)?;
         #[cfg(not(test))]
         let _ = path;
         db.busy_timeout(Duration::from_secs(5))
             .map_err(AppError::database)?;
         let effective_policy = apply_journal_policy(&db, journal_policy)?;
-        ensure_schema(&mut db)?;
+        let fresh_db = ensure_schema(&mut db)?;
         crate::search::activity::load_clock(&db).map_err(AppError::database)?;
-        let settings = load_and_repair_settings(&db)?;
+        let settings = repair::load_and_repair_settings(&db)?;
         let bookmarks = load_bookmarks(&db)?;
         let next_id = bookmarks.keys().next_back().map_or(1, |id| id + 1);
+        let has_pending_stages = if fresh_db {
+            false
+        } else {
+            query_pending_media_stages(&db)?
+        };
         let storage = Self {
             inner: Arc::new(Mutex::new(Some(StorageConnection {
                 #[cfg(test)]
@@ -118,7 +152,17 @@ impl Storage {
                 db,
             }))),
         };
-        Ok((storage, settings, bookmarks, next_id))
+        Ok(StartupStorage {
+            storage,
+            settings,
+            bookmarks,
+            next_id,
+            has_pending_stages,
+        })
+    }
+
+    pub(crate) fn has_pending_media_stages(&self) -> Result<bool> {
+        self.with_db(|db| query_pending_media_stages(db))
     }
 
     pub fn checkpoint_and_copy_to(&self, dest: &Path) -> Result<()> {
@@ -160,7 +204,7 @@ impl Storage {
         let mut slot = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .expect("storage connection mutex poisoned");
         let conn = slot.as_mut().ok_or_else(|| {
             AppError::new(
                 "storage_not_ready",
@@ -218,19 +262,16 @@ impl Storage {
         tx: &Connection,
         bookmarks: impl IntoIterator<Item = &'a Bookmark>,
     ) -> Result<()> {
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    "INSERT INTO bookmarks (id,resource,value) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
-                )
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO bookmarks (id,resource,value) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+            )
+            .map_err(AppError::database)?;
+        for bookmark in bookmarks {
+            let id = i64::try_from(bookmark.dto.id)
+                .map_err(|_| AppError::invalid("bookmarks", "The bookmark ID is out of range."))?;
+            stmt.execute(params![id, encode(&bookmark.key)?, encode(bookmark)?])
                 .map_err(AppError::database)?;
-            for bookmark in bookmarks {
-                let id = i64::try_from(bookmark.dto.id).map_err(|_| {
-                    AppError::invalid("bookmarks", "The bookmark ID is out of range.")
-                })?;
-                stmt.execute(params![id, encode(&bookmark.key)?, encode(bookmark)?])
-                    .map_err(AppError::database)?;
-            }
         }
         Ok(())
     }
@@ -313,8 +354,13 @@ fn configure_journal_mode(
     }
     match try_wal(db) {
         Ok(mode) if mode.eq_ignore_ascii_case("wal") => {
-            db.execute_batch("PRAGMA synchronous = NORMAL;")
-                .map_err(AppError::database)?;
+            db.execute_batch(
+                "PRAGMA synchronous = NORMAL;
+                 PRAGMA mmap_size = 67108864;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -16000;",
+            )
+            .map_err(AppError::database)?;
             Ok(JournalPolicy::Wal)
         }
         Ok(_) | Err(_) => {
@@ -325,7 +371,7 @@ fn configure_journal_mode(
     }
 }
 
-fn ensure_schema(db: &mut Connection) -> Result<()> {
+fn ensure_schema(db: &mut Connection) -> Result<bool> {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(AppError::database)?;
@@ -349,149 +395,21 @@ fn ensure_schema(db: &mut Connection) -> Result<()> {
         crate::search::activity::migrate(&tx, version).map_err(AppError::database)?;
         crate::search::recent::migrate(&tx).map_err(AppError::database)?;
         crate::explore::migrate_cache(&tx).map_err(AppError::database)?;
+        crate::explore::ensure_artwork_indexes(&tx).map_err(AppError::database)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(AppError::database)?;
         tx.commit().map_err(AppError::database)?;
     }
-    crate::explore::ensure_artwork_indexes(db).map_err(AppError::database)?;
-    Ok(())
+    Ok(version == 0)
 }
 
-fn load_and_repair_settings(db: &Connection) -> Result<Settings> {
-    let settings: Option<String> = db
-        .query_row("SELECT value FROM settings WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .optional()
-        .map_err(AppError::database)?;
-    let mut repaired = false;
-    let normalized = settings
-        .as_deref()
-        .map(|text| normalize_settings_json(text, &mut repaired))
-        .transpose()?;
-    let mut settings: Settings = normalized
-        .as_deref()
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
-    if repaired && let Some(normalized) = normalized.as_deref() {
-        settings.revision = settings
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| AppError::invalid("settings", "Settings revision overflow."))?;
-        // Keep unrelated fields from the saved profile when repairing one value.
-        let mut persisted: serde_json::Value = decode(normalized)?;
-        persisted["revision"] = serde_json::Value::from(settings.revision);
-        db.execute(
-            "UPDATE settings SET value=?1 WHERE id=1",
-            [encode(&persisted)?],
-        )
-        .map_err(AppError::database)?;
-    }
-    Ok(settings)
-}
-
-fn normalize_settings_json(text: &str, repaired: &mut bool) -> Result<String> {
-    let mut value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|_| AppError::invalid("storage", "Saved settings are unreadable."))?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| AppError::invalid("storage", "Saved settings must be an object."))?;
-    if let Some(saved) = object.get_mut("maxConnections").filter(|v| v.is_number()) {
-        let normalized = serde_json::Value::from(MaxConnections::normalize_count(saved));
-        if *saved != normalized {
-            *saved = normalized;
-            *repaired = true;
-        }
-    }
-    if let Some(saved) = object.get("theme") {
-        if saved
-            .as_str()
-            .is_none_or(|theme| validate_theme(theme.to_owned()).is_err())
-        {
-            object.insert("theme".into(), serde_json::Value::String("Suonelo".into()));
-            *repaired = true;
-        }
-        object.remove("lightTheme");
-        object.remove("darkTheme");
-    } else {
-        for field in ["lightTheme", "darkTheme"] {
-            if object.get(field).is_some_and(|saved| {
-                saved
-                    .as_str()
-                    .is_none_or(|theme| validate_theme(theme.to_owned()).is_err())
-            }) {
-                object.remove(field);
-            }
-        }
-    }
-    normalize_general_and_player_fields(object, repaired);
-    serde_json::to_string(&value)
-        .map_err(|_| AppError::invalid("storage", "Saved settings could not be normalized."))
-}
-
-fn normalize_general_and_player_fields(
-    object: &mut serde_json::Map<String, serde_json::Value>,
-    repaired: &mut bool,
-) {
-    if let Some(saved) = object.get("defaultHome")
-        && !matches!(saved.as_str(), Some("downloads" | "explore"))
-    {
-        object.insert(
-            "defaultHome".into(),
-            serde_json::Value::String("downloads".into()),
-        );
-        *repaired = true;
-    }
-    if let Some(saved) = object.get("confirmExitOnPending")
-        && !saved.is_boolean()
-    {
-        object.insert("confirmExitOnPending".into(), serde_json::Value::Bool(true));
-        *repaired = true;
-    }
-    if let Some(saved) = object.get("prefetchExplore")
-        && !saved.is_boolean()
-    {
-        object.insert("prefetchExplore".into(), serde_json::Value::Bool(false));
-        *repaired = true;
-    }
-    if let Some(saved) = object.get("bitPerfectMode")
-        && !saved.is_boolean()
-    {
-        object.insert("bitPerfectMode".into(), serde_json::Value::Bool(false));
-        *repaired = true;
-    }
-    if let Some(saved) = object.get("audioOutputDevice") {
-        let invalid = match saved {
-            serde_json::Value::Null => false,
-            serde_json::Value::String(s) => s.trim().is_empty(),
-            _ => true,
-        };
-        if invalid {
-            object.remove("audioOutputDevice");
-            *repaired = true;
-        }
-    }
-    if let Some(saved) = object.get("playerVolume") {
-        let clamped = saved
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .map(|v| (v as f32).clamp(0.0, 1.0));
-        match clamped {
-            Some(v) if (v as f64 - saved.as_f64().unwrap_or(0.0)).abs() <= 1e-6 => {}
-            Some(v) => {
-                object.insert("playerVolume".into(), serde_json::json!(v));
-                *repaired = true;
-            }
-            None => {
-                object.insert(
-                    "playerVolume".into(),
-                    serde_json::json!(default_player_volume()),
-                );
-                *repaired = true;
-            }
-        }
-    }
+fn query_pending_media_stages(db: &Connection) -> Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM media_stages) OR EXISTS(SELECT 1 FROM media_pending_updates)",
+    )
+    .map_err(AppError::database)?
+    .query_row([], |row| row.get(0))
+    .map_err(AppError::database)
 }
 
 fn load_bookmarks(db: &Connection) -> Result<BTreeMap<u64, Bookmark>> {
@@ -509,18 +427,20 @@ fn load_bookmarks(db: &Connection) -> Result<BTreeMap<u64, Bookmark>> {
     Ok(bookmarks)
 }
 
-fn encode(value: &impl Serialize) -> Result<String> {
+pub(super) fn encode(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value)
         .map_err(|_| AppError::invalid("storage", "The stored record could not be encoded."))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
-    serde_json::from_str(value).map_err(|_| {
-        AppError::invalid(
-            "storage",
-            "The portable data folder contains an unreadable record.",
-        )
-    })
+    serde_json::from_str(value).map_err(|_| unreadable_record())
+}
+
+pub(super) fn unreadable_record() -> AppError {
+    AppError::invalid(
+        "storage",
+        "The portable data folder contains an unreadable record.",
+    )
 }
 
 #[cfg(test)]

@@ -47,12 +47,17 @@ pub(super) async fn run(app: Arc<App>, mut events: mpsc::UnboundedReceiver<(Powe
 }
 
 pub(super) async fn suspend(app: &Arc<App>, cycle: u64) {
+    let snapshot = app.lifecycle.snapshot();
+    if snapshot.cycle != cycle || snapshot.phase != Phase::Suspending {
+        return;
+    }
     app.qobuz.recovery().set_suspended(true);
-    {
+    let dispatch = {
         let mut state = app.state();
         state.explore.cancel_pending();
-        state.queue.suspend();
-    }
+        state.queue.with_dispatch(|queue| queue.suspend()).1
+    };
+    dispatch.flush(app);
     emit(app);
     app.wake_scheduler();
     let player = app.player.clone();

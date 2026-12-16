@@ -1,4 +1,8 @@
 use super::*;
+use crate::{media::AudioFormat, qobuz::ResolvedTrack};
+use image::ImageEncoder;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs;
 
 impl ArtworkCache {
@@ -23,11 +27,7 @@ impl ArtworkCache {
         path
     }
 
-    pub(in crate::media) async fn seed_test_png(
-        &self,
-        media: &Media,
-        directory: &Path,
-    ) -> PathBuf {
+    pub(in crate::media) async fn seed_test_png(&self, media: &Media, directory: &Path) -> PathBuf {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5u0AAAAASUVORK5CYII="
@@ -67,9 +67,20 @@ async fn staged_cover_publishes_once_at_the_final_target_and_preserves_conflicts
     let provisional = root.join("Provisional/Album [001release]");
     let target = root.join("Delivered/Album [001release]");
     let missing = ArtworkCache::default();
-    let error = media.prestage_artwork(
-        &track, &provisional, &root, ArtworkResolution::Original, "Front", &transfer, &cancel, &missing, |_| {},
-    ).await.unwrap_err();
+    let error = media
+        .prestage_artwork(
+            &track,
+            &provisional,
+            &root,
+            ArtworkResolution::Original,
+            "Front",
+            &transfer,
+            &cancel,
+            &missing,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.code, "artwork_unavailable");
     assert!(!provisional.exists());
     let embed = media
@@ -125,9 +136,20 @@ async fn staged_cover_publishes_once_at_the_final_target_and_preserves_conflicts
     assert!(!saved.reused);
     assert_eq!(fs::read(&saved.path).unwrap(), fs::read(&staged).unwrap());
     let verified = ArtworkCache::default();
-    media.prestage_artwork(
-        &track, &target, &root, ArtworkResolution::Original, "Front", &transfer, &cancel, &verified, |_| {},
-    ).await.unwrap();
+    media
+        .prestage_artwork(
+            &track,
+            &target,
+            &root,
+            ArtworkResolution::Original,
+            "Front",
+            &transfer,
+            &cancel,
+            &verified,
+            |_| {},
+        )
+        .await
+        .unwrap();
     assert!(matches!(verified.staged.get(), Some(Ok(_))));
     media.discard_artwork(verified).await;
     assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
@@ -235,7 +257,6 @@ async fn staged_cover_publishes_once_at_the_final_target_and_preserves_conflicts
     media.discard_artwork(artwork).await;
     assert!(!staged.exists());
 }
-use serde_json::json;
 
 #[test]
 fn cover_name_and_planned_booklet_names_follow_windows_rules() {
@@ -326,8 +347,8 @@ fn make_noisy_png(width: u32, height: u32, block: u32) -> Vec<u8> {
         for x in 0..width {
             let bx = (x / block) as u64;
             let by = (y / block) as u64;
-            let mut z = (bx.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                ^ (by.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+            let mut z =
+                (bx.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (by.wrapping_mul(0xbf58_476d_1ce4_e5b9));
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^= z >> 31;
@@ -375,10 +396,8 @@ fn encode_png_rgb(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
 
 fn make_padded_jpeg(width: u32, height: u32, target_bytes: usize) -> Vec<u8> {
     let rgb = vec![120_u8; (width as usize) * (height as usize) * 3];
-    let config = jpegli::encoder::EncoderConfig::new(
-        90.0,
-        jpegli::encoder::ChromaSubsampling::Quarter,
-    );
+    let config =
+        jpegli::encoder::EncoderConfig::new(90.0, jpegli::encoder::ChromaSubsampling::Quarter);
     let mut enc = config
         .encode_from_bytes(width, height, jpegli::encoder::PixelLayout::Rgb8Srgb)
         .unwrap();
@@ -577,7 +596,9 @@ async fn oversized_png_compresses_for_vorbis_and_preserves_sidecar() {
         .await
         .unwrap();
     assert_ne!(embed_path, sidecar.path);
-    assert!(fs::metadata(&embed_path).unwrap().len() <= vorbis_cover::MAX_VORBIS_PICTURE_BLOCK as u64);
+    assert!(
+        fs::metadata(&embed_path).unwrap().len() <= vorbis_cover::MAX_VORBIS_PICTURE_BLOCK as u64
+    );
 
     let flac_path = album_dir.join("01 - Song.flac");
     let flac_bytes = include_bytes!("../../../tests/fixtures/pipeline-pcm16-mono.flac");
@@ -708,4 +729,110 @@ async fn decompression_bomb_is_rejected_and_cancelled_token_aborts() {
         .err()
         .unwrap();
     assert_eq!(err.code, "cancelled");
+}
+
+#[test]
+fn validate_rejects_truncated_and_corrupted_headers_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples: &[&[u8]] = &[
+        b"",
+        b"\xff\xd8\xff\xd9",
+        b"\xff\xd8\xff\xff\xff\xd9",
+        b"\xff\xd8\xff\xc0\x00\x05\x08\x00\x01\xff\xd9",
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR",
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x01\x08\x02\x00\x00\x00IEND\x00\x00\x00\x00",
+        b"GIF89a\x00\x00\x01\x00\x00\x00\x00;",
+        b"GIF89a\x01\x00\x01\x00\x00",
+        b"GIF89a\x00\x00",
+        b"RIFF\x10\x00\x00\x00WEBPVP8L",
+        b"RIFF\x11\x00\x00\x00WEBPVP8L\x00\x00\x00\x00\x2f",
+        b"RIFF\x12\x00\x00\x00WEBPVP8X\x00\x00\x00\x00\x00\x00",
+    ];
+    for (idx, &sample) in samples.iter().enumerate() {
+        assert!(image_data_info(sample).is_err(), "sample {idx}");
+        let path = dir.path().join(format!("bad_{idx}.bin"));
+        fs::write(&path, sample).unwrap();
+        assert!(validate::image_info(&path).is_err(), "file {idx}");
+    }
+}
+
+#[tokio::test]
+async fn vorbis_cover_applies_exif_orientation_and_display_p3_icc_conversion() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(fixture.path()).unwrap();
+    let (media, _, cancel) = setup_media(&root);
+
+    // Build an oversized (>16.7 MiB) non-square 3600x3200 PNG with Display-P3 ICC + EXIF 6 (Rotate90).
+    let (w, h) = (3600_u32, 3200_u32);
+    let mut rgb = vec![0_u8; (w as usize) * (h as usize) * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let mut z = (u64::from(x).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ (u64::from(y).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 3;
+            let (base_r, base_g, base_b) = if x < w / 2 {
+                (230_u8, 25_u8, 25_u8)
+            } else {
+                (25_u8, 200_u8, 40_u8)
+            };
+            rgb[idx] = base_r.wrapping_add((z & 0x0f) as u8);
+            rgb[idx + 1] = base_g.wrapping_add(((z >> 4) & 0x0f) as u8);
+            rgb[idx + 2] = base_b.wrapping_add(((z >> 8) & 0x0f) as u8);
+        }
+    }
+    let p3 = moxcms::ColorProfile::new_display_p3();
+    let mut png_bytes = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png_bytes,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    );
+    encoder.set_icc_profile(p3.encode().unwrap()).unwrap();
+    encoder
+        .set_exif_metadata(vec![
+            73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+    image::ImageEncoder::write_image(encoder, &rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+    assert!(
+        png_bytes.len() > vorbis_cover::MAX_VORBIS_PICTURE_BLOCK,
+        "expected oversized PNG > 16 MiB, got {}",
+        png_bytes.len()
+    );
+
+    let src_path = root.join("oriented_p3.png");
+    fs::write(&src_path, &png_bytes).unwrap();
+    let stage = vorbis_cover::compress_for_vorbis_embed(&media, &src_path, &root, &cancel)
+        .await
+        .unwrap();
+    let out_bytes = fs::read(stage.path()).unwrap();
+    assert!(
+        vorbis_cover::vorbis_picture_block_len("image/jpeg", "", out_bytes.len())
+            <= vorbis_cover::MAX_VORBIS_PICTURE_BLOCK
+    );
+
+    let decoded = image::load_from_memory(&out_bytes).unwrap().into_rgb8();
+    // EXIF 6 rotates 3600x3200 -> 3200x3600 (or proportionally scaled keeping height > width).
+    assert!(
+        decoded.height() > decoded.width(),
+        "expected rotated aspect ratio"
+    );
+    assert_eq!(decoded.dimensions(), (h, w));
+
+    // Top-left quadrant originally had x < w/2 (red); after Rotate90 CW it sits in top rows.
+    let top_px = decoded.get_pixel(decoded.width() / 2, 100).0;
+    let bot_px = decoded
+        .get_pixel(decoded.width() / 2, decoded.height() - 100)
+        .0;
+    assert!(
+        top_px[0] > 180 && top_px[1] < 90,
+        "top should be red-dominant: {top_px:?}"
+    );
+    assert!(
+        bot_px[1] > 160 && bot_px[0] < 90,
+        "bottom should be green-dominant: {bot_px:?}"
+    );
+    media.store.discard(stage).await;
 }

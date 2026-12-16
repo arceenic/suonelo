@@ -2,23 +2,26 @@ use super::{
     EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput, OutputRequest, PcmTarget,
     signal_path,
 };
-use crate::player::dto::{AudioDeviceDto, SignalPathMode};
+use crate::player::dto::{AudioDeviceDto, FormatEvidence, SignalPathMode};
 use objc2::rc::Retained;
 use objc2_core_audio as ca;
 use objc2_core_audio_types as cat;
 use objc2_foundation::NSString;
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::ptr::{NonNull, null};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
 mod callback;
 mod formats;
 mod layout;
 mod lease;
 mod render;
 mod session;
+mod sink;
 mod unit;
+mod watch;
 
 const SYS: ca::AudioObjectID = ca::kAudioObjectSystemObject as ca::AudioObjectID;
 const GLOBAL: ca::AudioObjectPropertyScope = ca::kAudioObjectPropertyScopeGlobal;
@@ -40,7 +43,8 @@ fn get_prop<T: Copy>(
     a: ca::AudioObjectPropertyAddress,
 ) -> Result<T, String> {
     let mut size = size_of::<T>() as u32;
-    let mut val: T = unsafe { zeroed() };
+    let mut val = MaybeUninit::<T>::uninit();
+    // SAFETY: `a` and `size` point to stack storage and `val` has `size_of::<T>()` writable bytes.
     let s = unsafe {
         ca::AudioObjectGetPropertyData(
             obj,
@@ -51,14 +55,16 @@ fn get_prop<T: Copy>(
             NonNull::from(&mut val).cast(),
         )
     };
-    if s == 0 {
-        Ok(val)
+    if s == 0 && size as usize == size_of::<T>() {
+        // SAFETY: `AudioObjectGetPropertyData` succeeded and wrote exactly `size_of::<T>()` bytes.
+        Ok(unsafe { val.assume_init() })
     } else {
         Err(format!("CoreAudio property error {s}"))
     }
 }
 
 fn set_prop<T: Copy>(obj: ca::AudioObjectID, a: ca::AudioObjectPropertyAddress, val: &T) -> i32 {
+    // SAFETY: `a` and `val` are valid for `size_of::<T>()` readable bytes during the synchronous call.
     unsafe {
         ca::AudioObjectSetPropertyData(
             obj,
@@ -75,7 +81,11 @@ fn get_prop_vec<T: Copy>(
     obj: ca::AudioObjectID,
     a: ca::AudioObjectPropertyAddress,
 ) -> Result<Vec<T>, String> {
+    if size_of::<T>() == 0 {
+        return Ok(Vec::new());
+    }
     let mut size = 0_u32;
+    // SAFETY: `a` and `size` are valid stack pointers for querying CoreAudio property size.
     let s = unsafe {
         ca::AudioObjectGetPropertyDataSize(
             obj,
@@ -85,44 +95,77 @@ fn get_prop_vec<T: Copy>(
             NonNull::from(&mut size),
         )
     };
-    if s != 0 || size == 0 {
-        return if s == 0 {
-            Ok(Vec::new())
-        } else {
-            Err(format!("CoreAudio size error {s}"))
-        };
+    if s != 0 {
+        return Err(format!("CoreAudio size error {s}"));
     }
-    let mut buf = vec![unsafe { zeroed::<T>() }; (size as usize) / size_of::<T>()];
+    let count = (size as usize) / size_of::<T>();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf: Vec<MaybeUninit<T>> = vec![MaybeUninit::uninit(); count];
+    let mut actual_bytes = (count * size_of::<T>()) as u32;
     let Some(ptr) = NonNull::new(buf.as_mut_ptr().cast::<c_void>()) else {
         return Ok(Vec::new());
     };
-    if unsafe {
+    // SAFETY: `actual_bytes == count * size_of::<T>()` matches `buf`'s exact writable capacity.
+    let status = unsafe {
         ca::AudioObjectGetPropertyData(
             obj,
             NonNull::from(&a),
             0,
             null(),
-            NonNull::from(&mut size),
+            NonNull::from(&mut actual_bytes),
             ptr,
         )
-    } == 0
-    {
-        buf.truncate((size as usize) / size_of::<T>());
-        Ok(buf)
-    } else {
-        Err("CoreAudio vec error".into())
+    };
+    if status != 0 {
+        return Err(format!("CoreAudio vec error {status}"));
     }
+    let written = ((actual_bytes as usize) / size_of::<T>()).min(count);
+    // SAFETY: CoreAudio initialized the first `written * size_of::<T>()` bytes (`written <= count`).
+    Ok(buf
+        .into_iter()
+        .take(written)
+        .map(|slot| unsafe { slot.assume_init() })
+        .collect())
 }
 
 fn cf_str(obj: ca::AudioObjectID, sel: ca::AudioObjectPropertySelector) -> Option<String> {
     let ptr: *mut c_void = get_prop(obj, addr(sel, GLOBAL)).ok()?;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: CoreAudio CFString property read returns a +1 retained CFString/NSString pointer.
     Some(unsafe { Retained::<NSString>::from_raw(ptr.cast()) }?.to_string())
+}
+
+fn buffer_list_has_channels(raw: &[u8], header_size: usize) -> bool {
+    if raw.len() < header_size {
+        return false;
+    }
+    let num_buffers = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let buf_size = size_of::<cat::AudioBuffer>();
+    let max_buffers = (raw.len() - header_size) / buf_size;
+    for i in 0..(num_buffers as usize).min(max_buffers) {
+        // SAFETY: `header_size + (i + 1) * buf_size <= raw.len()` is verified above.
+        let buf = unsafe {
+            raw.as_ptr()
+                .add(header_size + i * buf_size)
+                .cast::<cat::AudioBuffer>()
+                .read_unaligned()
+        };
+        if buf.mNumberChannels > 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_output_channels(dev: ca::AudioObjectID) -> bool {
     let a = addr(ca::kAudioDevicePropertyStreamConfiguration, OUTPUT);
     let mut size = 0_u32;
-    if unsafe {
+    // SAFETY: `a` and `size` are valid stack pointers for CoreAudio property size query.
+    let s = unsafe {
         ca::AudioObjectGetPropertyDataSize(
             dev,
             NonNull::from(&a),
@@ -130,39 +173,46 @@ fn has_output_channels(dev: ca::AudioObjectID) -> bool {
             null(),
             NonNull::from(&mut size),
         )
-    } != 0
-        || size < size_of::<cat::AudioBufferList>() as u32
-    {
+    };
+    let header_size = offset_of!(cat::AudioBufferList, mBuffers);
+    if s != 0 || (size as usize) < header_size {
         return false;
     }
-    let mut raw = vec![0_u8; size as usize];
-    let Some(ptr) = NonNull::new(raw.as_mut_ptr().cast::<c_void>()) else {
+    let elem_size = size_of::<cat::AudioBufferList>();
+    let elems = (size as usize).div_ceil(elem_size).max(1);
+    let mut storage = vec![MaybeUninit::<cat::AudioBufferList>::uninit(); elems];
+    let cap_bytes = elems * elem_size;
+    let mut actual_bytes = (size as usize).min(cap_bytes) as u32;
+    let Some(ptr) = NonNull::new(storage.as_mut_ptr().cast::<c_void>()) else {
         return false;
     };
-    if unsafe {
+    // SAFETY: `storage` is aligned for `AudioBufferList` and `actual_bytes <= cap_bytes`.
+    let status = unsafe {
         ca::AudioObjectGetPropertyData(
             dev,
             NonNull::from(&a),
             0,
             null(),
-            NonNull::from(&mut size),
+            NonNull::from(&mut actual_bytes),
             ptr,
         )
-    } != 0
-    {
+    };
+    if status != 0 {
         return false;
     }
-    let list = unsafe { &*(raw.as_ptr().cast::<cat::AudioBufferList>()) };
-    unsafe { std::slice::from_raw_parts(list.mBuffers.as_ptr(), list.mNumberBuffers as usize) }
-        .iter()
-        .any(|b| b.mNumberChannels > 0)
+    let len = (actual_bytes as usize).min(cap_bytes);
+    // SAFETY: `storage` has at least `len` initialized bytes returned by CoreAudio.
+    let raw = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), len) };
+    buffer_list_has_channels(raw, header_size)
 }
 
 fn hog_scope(dev: ca::AudioObjectID) -> Option<ca::AudioObjectPropertyScope> {
     [OUTPUT, GLOBAL].into_iter().find(|&scope| {
         let (a, mut settable) = (addr(ca::kAudioDevicePropertyHogMode, scope), 0_u8);
+        // SAFETY: `a` is a valid stack address descriptor.
         let has_prop = unsafe { ca::AudioObjectHasProperty(dev, NonNull::from(&a)) };
         has_prop
+            // SAFETY: `a` and `settable` are valid stack pointers.
             && unsafe {
                 ca::AudioObjectIsPropertySettable(
                     dev,
@@ -270,12 +320,13 @@ fn open_shared(
         mBitsPerChannel: 32,
         mReserved: 0,
     };
-    let sink = unit::build(dev, asbd, PcmTarget::F32Le, &native, false, None)?;
+    let mut sink = unit::build(dev, asbd, PcmTarget::F32Le, &native, false, None)?;
+    sink.install_listeners(None, None);
     let mut path = signal_path(req, mode, reason);
     let mut format = unit::describe_client(dev, &sink.client_format)?;
     if !sink.client_layout_verified {
         format.channel_layout = None;
-        format.layout_evidence = crate::player::dto::FormatEvidence::Unknown;
+        format.layout_evidence = FormatEvidence::Unknown;
     }
     super::negotiation::accepted(
         &mut path,

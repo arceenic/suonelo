@@ -3,33 +3,54 @@ use tokio_util::sync::CancellationToken;
 
 impl Queue {
     pub(crate) fn wake_connection_failed(&mut self) {
+        let mut modified = false;
+        let reason = "Wake recovery is waiting for the network. Choose Retry connection.";
         for job in self
             .jobs
             .values_mut()
             .filter(|job| job.suspended && job.phase != Phase::Finished)
         {
-            job.dto.reason =
-                Some("Wake recovery is waiting for the network. Choose Retry connection.".into());
+            if job.dto.reason.as_deref() != Some(reason) {
+                job.dto.reason = Some(reason.into());
+                modified = true;
+            }
         }
-        self.changed();
+        if modified {
+            self.changed();
+        }
     }
+
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
+        let mut modified = false;
         for batch in self.batches.values_mut() {
-            batch.planning = false;
+            if batch.planning {
+                batch.planning = false;
+                modified = true;
+            }
         }
         for job in self
             .jobs
             .values_mut()
             .filter(|job| job.phase != Phase::Finished)
         {
-            job.suspended = true;
+            if !job.suspended {
+                job.suspended = true;
+                modified = true;
+            }
             if job.running {
                 job.cancel.cancel();
+                modified = true;
             }
-            job.dto.reason = Some("Suspended while the computer sleeps.".into());
+            let reason = "Suspended while the computer sleeps.";
+            if job.dto.reason.as_deref() != Some(reason) {
+                job.dto.reason = Some(reason.into());
+                modified = true;
+            }
         }
-        self.changed();
+        if modified {
+            self.changed();
+        }
     }
 
     pub(crate) fn resume(&mut self) {
@@ -37,14 +58,18 @@ impl Queue {
             return;
         }
         self.suspended = false;
+        let mut modified = false;
         for job in self
             .jobs
             .values_mut()
             .filter(|job| job.suspended && !job.running && job.phase != Phase::Finished)
         {
             resume_job(job);
+            modified = true;
         }
-        self.changed();
+        if modified {
+            self.changed();
+        }
     }
 
     pub(super) fn finish_suspended(&mut self, id: u64) {

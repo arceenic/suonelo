@@ -1,6 +1,6 @@
 [package]
 name = "suonelo"
-version = "1.0.13"
+version = "1.0.14"
 edition = "2024"
 rust-version = "1.99.1"
 build = "src/build.rs"
@@ -65,11 +65,11 @@ dirs = "7"
 tokio = { version = "1", features = ["process"] }
 zeroize = { version = "1", features = ["derive"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder", "NSWorkspace"] }
 objc2-core-audio = "0.3"
 objc2-core-audio-types = "0.3"
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnit", "AudioUnitProperties", "DefaultAudioOutput", "objc2-core-audio", "objc2-core-audio-types"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL", "NSURLRequest", "NSNotification", "NSOperation", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString", "NSURL", "NSURLRequest", "NSNotification", "NSOperation", "block2"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["WKFrameInfo", "WKNavigationAction", "WKNavigationDelegate", "WKWebView", "block2", "objc2-app-kit"] }
 security-framework = "3.7"
 
@@ -99,6 +99,15 @@ name = "guard-harness"
 path = "src/backend/bin/guard-harness.rs"
 required-features = ["guard-harness"]
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 strip = true

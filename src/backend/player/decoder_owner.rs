@@ -183,7 +183,7 @@ impl DecoderOwner {
         self.progress
             .error
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("decoder error mutex poisoned")
             .take()
     }
     fn request<T>(&self, epoch: u64, build: impl FnOnce(Reply<T>) -> Command) -> Result<T, String> {

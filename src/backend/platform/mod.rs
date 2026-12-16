@@ -1,4 +1,5 @@
 pub mod fs_kind;
+pub(crate) mod icon;
 pub mod paths;
 pub(crate) mod power;
 pub mod shell;

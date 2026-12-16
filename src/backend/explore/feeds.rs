@@ -5,9 +5,9 @@ use super::{
 use crate::{app::App, error::Result, qobuz::Credentials};
 use std::{sync::Arc, time::Instant};
 
-pub async fn feed(app: &Arc<App>, request: ExploreFeedRequest) -> Result<ExploreFeed> {
+pub async fn feed(app: &Arc<App>, mut request: ExploreFeedRequest) -> Result<ExploreFeed> {
     let admission = app.lifecycle.speculative_admission().ok_or_else(stale)?;
-    let genres = canonical_genres(request.genres.clone())?;
+    let genres = canonical_genres(std::mem::take(&mut request.genres))?;
     let (stop, account, account_fp, epoch, acct_cancel) = {
         let mut state = app.state();
         state.ensure_open()?;
@@ -112,6 +112,28 @@ struct FeedWork {
     admission: crate::lifecycle::Admission,
 }
 
+async fn persist_network_feed(
+    app: &Arc<App>,
+    account_fp: Option<String>,
+    record: Option<cache::CachedFeedRecord>,
+    items: &[crate::qobuz::explore::ExploreItem],
+    offset: usize,
+) {
+    let Some((fp, record)) = account_fp.zip(record) else {
+        return;
+    };
+    let storage = app.storage.clone();
+    if offset == 0 {
+        let _ = tokio::task::spawn_blocking(move || cache::save_feed(&storage, &fp, &record)).await;
+    } else {
+        let page_items = items.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            cache::save_feed_page(&storage, &fp, &record, &page_items, false)
+        })
+        .await;
+    }
+}
+
 async fn fetch_network_feed(
     app: &Arc<App>,
     request: ExploreFeedRequest,
@@ -152,6 +174,14 @@ async fn fetch_network_feed(
                 has_more,
                 Instant::now(),
             );
+            account_fp.is_some().then(|| cache::CachedFeedRecord {
+                category: request.category,
+                genres: genres.clone(),
+                items: items.clone(),
+                total,
+                next_offset,
+                has_more,
+            })
         } else {
             state.explore.append_feed(
                 request.category,
@@ -162,18 +192,12 @@ async fn fetch_network_feed(
                 has_more,
                 Instant::now(),
             );
+            account_fp
+                .as_ref()
+                .and_then(|_| state.explore.feed_record(request.category, &genres))
         }
-        state.explore.feed_record(request.category, &genres)
     };
-    if let (Some(fp), Some(record)) = (account_fp, db_record) {
-        let storage = app.storage.clone();
-        let page_items = items.clone();
-        let replace_pins = request.offset == 0;
-        let _ = tokio::task::spawn_blocking(move || {
-            cache::save_feed_page(&storage, &fp, &record, &page_items, replace_pins)
-        })
-        .await;
-    }
+    persist_network_feed(app, account_fp, db_record, &items, request.offset).await;
     if !targets.is_empty() {
         prefetch::spawn_artwork_prefetch(app.clone(), targets, epoch, acct_cancel);
     }

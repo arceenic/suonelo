@@ -3,6 +3,7 @@ mod inspect;
 mod lyrics;
 mod pipeline;
 mod receipt;
+mod tag_stage;
 
 use std::path::{Path, PathBuf};
 

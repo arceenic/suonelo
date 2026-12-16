@@ -1,16 +1,19 @@
+mod input;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(all(test, not(target_os = "linux")))]
-mod tests;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod windows;
+
+pub use input::CredentialInput;
+#[cfg(target_os = "macos")]
+pub use input::PreparedToken;
 
 use crate::error::{AppError, Result};
 #[cfg(target_os = "macos")]
 use crate::qobuz::AppPair;
-use crate::qobuz::{AccessMode, Credentials, TokenTransport, valid_app_id};
+use crate::qobuz::{AccessMode, Credentials, TokenTransport};
 use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -99,140 +102,6 @@ pub struct AccountDto {
     pub auth_method: Option<&'static str>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CredentialInput {
-    pub token: String,
-    pub app_id: Option<String>,
-    #[serde(alias = "appSecret")]
-    pub secret: Option<String>,
-    #[serde(default)]
-    pub force_discovery: bool,
-    #[cfg(target_os = "macos")]
-    #[serde(default)]
-    pub remember_saved_app_pair: bool,
-}
-
-#[cfg(target_os = "macos")]
-#[derive(Default)]
-pub struct PreparedToken {
-    pub credentials: Credentials,
-    pub retry_reused_pair: bool,
-    pub remembered_fallback: Option<AppPair>,
-    pub remember_pair: bool,
-}
-
-impl CredentialInput {
-    fn prepare(
-        &self,
-        saved: Option<&Credentials>,
-        committed_at_ms: Option<u64>,
-        now_ms: Option<u64>,
-    ) -> Result<(Credentials, bool)> {
-        let app_id = self.app_id.as_deref().unwrap_or_default().trim();
-        let secret = self.secret.as_deref().unwrap_or_default().trim();
-        let automatic = app_id.is_empty() && secret.is_empty();
-        #[cfg(target_os = "macos")]
-        let automatic = self.force_discovery || automatic;
-        if !self.force_discovery && app_id.is_empty() != secret.is_empty() {
-            return Err(AppError::new(
-                "incomplete_app_pair",
-                "account",
-                "Enter both app fields, or clear both for automatic setup.",
-                false,
-            ));
-        }
-        let extracted = if self.token.trim().is_empty() {
-            None
-        } else {
-            Some(
-                crate::qobuz::auth::extract_token_input(&self.token)
-                    .map_err(|error| AppError::qobuz(error, "account"))?,
-            )
-        };
-        let entered = extracted.as_ref().map(|item| item.token.as_str()).unwrap_or("");
-        if let Some(saved) = saved.filter(|saved| saved.transport == TokenTransport::HeaderOnly)
-            && (entered.is_empty() || entered == stored_token(saved))
-        {
-            if automatic && !self.force_discovery {
-                return Ok((saved.clone(), false));
-            }
-            return Err(AppError::invalid(
-                "account",
-                "Sign in with email again or enter a different token.",
-            ));
-        }
-        let token = if entered.is_empty() && automatic {
-            saved.map(stored_token).unwrap_or_default()
-        } else {
-            entered
-        };
-        if token.is_empty() {
-            return Err(AppError::invalid("account", "Enter your Qobuz token."));
-        }
-        if !crate::qobuz::valid_token(token) {
-            return Err(AppError::new(
-                "invalid_token",
-                "account",
-                "Enter a valid Qobuz account token.",
-                false,
-            ));
-        }
-        let mut input = Credentials::default();
-        input.token = token.to_owned();
-        if self.force_discovery {
-            return Ok((input, false));
-        }
-        if !automatic {
-            #[cfg(target_os = "macos")]
-            if !valid_app_id(app_id) {
-                return Err(AppError::new(
-                    "invalid_app_id",
-                    "account",
-                    "Enter a nine-digit Qobuz App ID.",
-                    false,
-                ));
-            }
-            input.app_id = app_id.to_owned();
-            input.app_secret = secret.to_owned();
-            return Ok((input, false));
-        }
-        let complete_pair = |saved: &&Credentials| {
-            #[cfg(target_os = "macos")]
-            {
-                saved.has_token_app_pair()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                saved.transport == TokenTransport::Query
-                    && valid_app_id(&saved.app_id)
-                    && !saved.app_secret.trim().is_empty()
-            }
-        };
-        if let Some(saved) = saved.filter(complete_pair) {
-            let replacement = stored_token(saved) != token;
-            let age = now_ms
-                .zip(committed_at_ms.filter(|committed| *committed > 0))
-                .and_then(|(now, committed)| now.checked_sub(committed));
-            if !replacement || age.is_some_and(|age| age <= REUSE_WINDOW_MS) {
-                #[cfg(target_os = "macos")]
-                {
-                    input.app_id = saved.app_id.trim().to_owned();
-                    input.app_secret = saved.app_secret.trim().to_owned();
-                    input.app_pair_discovered = saved.app_pair_discovered;
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    input.app_id.clone_from(&saved.app_id);
-                    input.app_secret.clone_from(&saved.app_secret);
-                }
-                return Ok((input, replacement));
-            }
-        }
-        Ok((input, false))
-    }
-}
-
 fn stored_token(credentials: &Credentials) -> &str {
     #[cfg(target_os = "macos")]
     {
@@ -251,14 +120,6 @@ fn unix_time_ms() -> Option<u64> {
         .as_millis()
         .try_into()
         .ok()
-}
-
-impl Drop for CredentialInput {
-    fn drop(&mut self) {
-        self.token.zeroize();
-        self.app_id.zeroize();
-        self.secret.zeroize();
-    }
 }
 
 impl Vault {
@@ -434,7 +295,8 @@ impl Vault {
 }
 
 fn fingerprint(record: &SecretRecord) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(&record.fingerprint_key).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(&record.fingerprint_key)
+        .expect("32-byte HMAC-SHA256 key is always valid");
     for value in [
         &record.credentials.token,
         &record.credentials.app_id,
@@ -461,3 +323,6 @@ fn vault_io() -> AppError {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     return windows::vault_io();
 }
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod tests;

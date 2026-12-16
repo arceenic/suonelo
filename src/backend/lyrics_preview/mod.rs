@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
@@ -43,7 +40,7 @@ impl LyricsPreviewCache {
     pub fn get(&self, job_id: u64, file_id: u64) -> Option<LyricsPreviewDto> {
         self.inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expect("lyrics preview cache lock poisoned")
             .entries
             .get(&(job_id, file_id))
             .cloned()
@@ -53,16 +50,23 @@ impl LyricsPreviewCache {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .expect("lyrics preview cache lock poisoned");
         let key = (job_id, file_id);
         if guard.entries.contains_key(&key) {
-            guard.order.retain(|existing| *existing != key);
-        } else if guard.entries.len() >= MAX_CACHE_ENTRIES
-            && let Some(evicted) = guard.order.pop_front()
-        {
-            guard.entries.remove(&evicted);
+            if guard.order.back() != Some(&key) {
+                if let Some(pos) = guard.order.iter().position(|existing| *existing == key) {
+                    guard.order.remove(pos);
+                }
+                guard.order.push_back(key);
+            }
+        } else {
+            if guard.entries.len() >= MAX_CACHE_ENTRIES
+                && let Some(evicted) = guard.order.pop_front()
+            {
+                guard.entries.remove(&evicted);
+            }
+            guard.order.push_back(key);
         }
-        guard.order.push_back(key);
         guard.entries.insert(key, preview);
     }
 
@@ -70,10 +74,12 @@ impl LyricsPreviewCache {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .expect("lyrics preview cache lock poisoned");
         let key = (job_id, file_id);
-        if guard.entries.remove(&key).is_some() {
-            guard.order.retain(|existing| *existing != key);
+        if guard.entries.remove(&key).is_some()
+            && let Some(pos) = guard.order.iter().position(|existing| *existing == key)
+        {
+            guard.order.remove(pos);
         }
     }
 
@@ -81,7 +87,7 @@ impl LyricsPreviewCache {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .expect("lyrics preview cache lock poisoned");
         guard.entries.clear();
         guard.order.clear();
     }
@@ -119,3 +125,6 @@ pub async fn load_track_lyrics(
     cache.insert(job_id, file_id, preview.clone());
     Ok(preview)
 }
+
+#[cfg(test)]
+mod tests;

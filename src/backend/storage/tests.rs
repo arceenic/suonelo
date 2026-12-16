@@ -271,5 +271,86 @@ fn restores_settings_and_cached_bookmarks_from_sqlite() {
     assert_eq!(restored_next_id, 3);
 }
 
+#[test]
+fn wal_applies_performance_pragmas_and_user_version_gates_ddl_and_artwork_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("wal-fast.sqlite3");
+    let wal_startup =
+        Storage::initialize_with_startup_state(wal_path.clone(), JournalPolicy::Wal).unwrap();
+    assert!(!wal_startup.has_pending_stages);
+    wal_startup
+        .storage
+        .with_db(|db| {
+            let temp_store: i64 = db
+                .pragma_query_value(None, "temp_store", |r| r.get(0))
+                .unwrap();
+            let cache_size: i64 = db
+                .pragma_query_value(None, "cache_size", |r| r.get(0))
+                .unwrap();
+            let mmap_size: i64 = db
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(temp_store, 2);
+            assert_eq!(cache_size, -16000);
+            assert_eq!(mmap_size, 67_108_864);
+            // Dropping an artwork index without lowering user_version demonstrates that
+            // reopening at SCHEMA_VERSION skips DDL & ensure_artwork_indexes.
+            db.execute("DROP INDEX idx_explore_artwork_pins_source", [])
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    drop(wal_startup);
+
+    let reopened =
+        Storage::initialize_with_startup_state(wal_path.clone(), JournalPolicy::Wal).unwrap();
+    assert!(!reopened.has_pending_stages);
+    reopened
+        .storage
+        .with_db(|db| {
+            let still_missing: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_explore_artwork_pins_source'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(still_missing, 0);
+            db.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    drop(reopened);
+
+    let (migrated, ..) = Storage::initialize_with_policy(wal_path, JournalPolicy::Wal).unwrap();
+    migrated
+        .with_db(|db| {
+            let restored: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_explore_artwork_pins_source'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(restored, 1);
+            Ok(())
+        })
+        .unwrap();
+
+    let trunc_path = dir.path().join("trunc-fast.sqlite3");
+    let (trunc_store, ..) =
+        Storage::initialize_with_policy(trunc_path, JournalPolicy::RollbackTruncate).unwrap();
+    trunc_store
+        .with_db(|db| {
+            let cache_size: i64 = db
+                .pragma_query_value(None, "cache_size", |r| r.get(0))
+                .unwrap();
+            assert_ne!(cache_size, -16000);
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[path = "theme_tests.rs"]
 mod suonelo_theme_tests;

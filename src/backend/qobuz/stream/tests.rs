@@ -351,8 +351,7 @@ async fn automatic_signing_rotation_stops_at_the_request_limit() {
     let mut bundle = String::from(r#"production:{api:{appId:"123456789"}},"#);
     for i in 0..20 {
         let zone = format!("Zone{}", char::from(b'a' + i));
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(format!("secret-{i:02}"));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("secret-{i:02}"));
         bundle.push_str(&format!(r#"a.initialSeed("{}",window.utimezone.{}),{{name:"Europe/{}",info:"{}",extras:"{}{}"}},"#, &encoded[..4],zone.to_lowercase(),zone,&encoded[4..8],&encoded[8..],"z".repeat(44)));
     }
     let mut client = QobuzClient::new().unwrap();

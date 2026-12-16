@@ -17,7 +17,7 @@ pub(super) fn suspend(shared: &Shared, owner: &Owners, active: &mut Option<Activ
         let mut snapshot = shared
             .snapshot
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .expect("player snapshot mutex poisoned");
         if snapshot.track.is_some() {
             snapshot.state = PlayerPlaybackState::Paused;
         }

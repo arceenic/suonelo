@@ -1,21 +1,28 @@
-#[cfg(target_os = "macos")]
-use super::super::{AccessMode, ApiError, Credentials, QobuzClient, QobuzError, TokenTransport, zeroize_replace};
-#[cfg(target_os = "macos")]
-use super::{FORMATS, MP3_FORMAT, StreamOffer, no_stream_offer_error, read_mp3_preview, read_offer, validated_stream_floor};
-#[cfg(target_os = "macos")]
+use super::super::{
+    AccessMode, ApiError, Credentials, QobuzClient, QobuzError, TokenTransport, zeroize_replace,
+};
+use super::{
+    FORMATS, MP3_FORMAT, StreamOffer, no_stream_offer_error, read_mp3_preview, read_offer,
+    validated_stream_floor,
+};
 use crate::recovery::RetryBudget;
-#[cfg(target_os = "macos")]
 use serde_json::Value;
 
 // Session-local signer cache holds no token and is never persisted as an
 // identity validation result. Key changes isolate token, App ID and source pair.
-#[cfg(target_os = "macos")]
 pub(in crate::qobuz) struct MediaSigner {
     key: [u8; 32],
     secret: zeroize::Zeroizing<String>,
 }
 
-#[cfg(target_os = "macos")]
+struct NegotiateArgs<'a> {
+    track_id: &'a str,
+    requested_tier: u8,
+    allow_fallback: bool,
+    budget: &'a RetryBudget,
+    remaining: &'a mut usize,
+}
+
 fn signer_key(credentials: &Credentials) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -30,9 +37,7 @@ fn signer_key(credentials: &Credentials) -> [u8; 32] {
     hash.finalize().into()
 }
 
-#[cfg(target_os = "macos")]
 impl QobuzClient {
-    #[cfg(target_os = "macos")]
     pub async fn negotiate_stream(
         &self,
         track_id: &str,
@@ -41,82 +46,13 @@ impl QobuzClient {
         credentials: &Credentials,
         budget: &RetryBudget,
     ) -> Result<StreamOffer, QobuzError> {
-        let operation = async {
-            let mut remaining = 16;
-            if credentials.transport != TokenTransport::Query
-                || !credentials.app_pair_discovered
-            {
-                return self
-                    .negotiate_track(
-                        track_id,
-                        requested_tier,
-                        allow_fallback,
-                        credentials,
-                        budget,
-                        &mut remaining,
-                    )
-                    .await;
-            }
-            // Serialize discovery for an automatic pair. Transfers proceed after
-            // negotiation releases this lock, and later tracks reuse its result.
-            let mut cache = self.media_signer.lock().await;
-            let key = signer_key(credentials);
-            let mut effective = credentials.clone();
-            if let Some(signer) = cache.as_ref().filter(|signer| signer.key == key) {
-                zeroize_replace(&mut effective.app_secret, &signer.secret);
-            }
-            let first = self
-                .negotiate_track(
-                    track_id,
-                    requested_tier,
-                    allow_fallback,
-                    &effective,
-                    budget,
-                    &mut remaining,
-                )
-                .await;
-            if !first
-                .as_ref()
-                .is_err_and(|error| error.code == "invalid_app_pair")
-            {
-                return first;
-            }
-            let candidates = self.discover_app_credentials().await?;
-            // The identity validator accepted this App ID. A signing failure
-            // cannot authorize changing it during a media request.
-            if candidates.app_id != credentials.app_id {
-                return first;
-            }
-            let previous_secret = zeroize::Zeroizing::new(effective.app_secret.clone());
-            for secret in &candidates.secrets {
-                if secret == &credentials.app_secret || secret == &*previous_secret {
-                    continue;
-                }
-                zeroize_replace(&mut effective.app_secret, secret);
-                match self
-                    .negotiate_track(
-                        track_id,
-                        requested_tier,
-                        allow_fallback,
-                        &effective,
-                        budget,
-                        &mut remaining,
-                    )
-                    .await
-                {
-                    Ok(offer) => {
-                        *cache = Some(MediaSigner {
-                            key,
-                            secret: zeroize::Zeroizing::new(effective.app_secret.clone()),
-                        });
-                        return Ok(offer);
-                    }
-                    Err(error) if error.code == "invalid_app_pair" => (),
-                    Err(error) => return Err(error),
-                }
-            }
-            first
-        };
+        let operation = self.negotiate_stream_inner(
+            track_id,
+            requested_tier,
+            allow_fallback,
+            credentials,
+            budget,
+        );
         if credentials.transport == TokenTransport::Query {
             tokio::time::timeout(std::time::Duration::from_secs(45), operation)
                 .await
@@ -132,7 +68,114 @@ impl QobuzClient {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    async fn negotiate_stream_inner(
+        &self,
+        track_id: &str,
+        requested_tier: u8,
+        allow_fallback: bool,
+        credentials: &Credentials,
+        budget: &RetryBudget,
+    ) -> Result<StreamOffer, QobuzError> {
+        let mut remaining = 16;
+        if credentials.transport != TokenTransport::Query || !credentials.app_pair_discovered {
+            return self
+                .negotiate_track(
+                    track_id,
+                    requested_tier,
+                    allow_fallback,
+                    credentials,
+                    budget,
+                    &mut remaining,
+                )
+                .await;
+        }
+        // Serialize discovery for an automatic pair. Transfers proceed after
+        // negotiation releases this lock, and later tracks reuse its result.
+        let mut cache = self.media_signer.lock().await;
+        let key = signer_key(credentials);
+        let mut effective = credentials.clone();
+        if let Some(signer) = cache.as_ref().filter(|signer| signer.key == key) {
+            zeroize_replace(&mut effective.app_secret, &signer.secret);
+        }
+        let first = self
+            .negotiate_track(
+                track_id,
+                requested_tier,
+                allow_fallback,
+                &effective,
+                budget,
+                &mut remaining,
+            )
+            .await;
+        if !first
+            .as_ref()
+            .is_err_and(|error| error.code == "invalid_app_pair")
+        {
+            return first;
+        }
+        self.rediscover_and_retry_signer(
+            &mut cache,
+            key,
+            credentials,
+            &mut effective,
+            NegotiateArgs {
+                track_id,
+                requested_tier,
+                allow_fallback,
+                budget,
+                remaining: &mut remaining,
+            },
+            first,
+        )
+        .await
+    }
+
+    async fn rediscover_and_retry_signer(
+        &self,
+        cache: &mut Option<MediaSigner>,
+        key: [u8; 32],
+        credentials: &Credentials,
+        effective: &mut Credentials,
+        args: NegotiateArgs<'_>,
+        first: Result<StreamOffer, QobuzError>,
+    ) -> Result<StreamOffer, QobuzError> {
+        let candidates = self.discover_app_credentials().await?;
+        // The identity validator accepted this App ID. A signing failure
+        // cannot authorize changing it during a media request.
+        if candidates.app_id != credentials.app_id {
+            return first;
+        }
+        let previous_secret = zeroize::Zeroizing::new(effective.app_secret.clone());
+        for secret in &candidates.secrets {
+            if secret == &credentials.app_secret || secret == &*previous_secret {
+                continue;
+            }
+            zeroize_replace(&mut effective.app_secret, secret);
+            match self
+                .negotiate_track(
+                    args.track_id,
+                    args.requested_tier,
+                    args.allow_fallback,
+                    effective,
+                    args.budget,
+                    args.remaining,
+                )
+                .await
+            {
+                Ok(offer) => {
+                    *cache = Some(MediaSigner {
+                        key,
+                        secret: zeroize::Zeroizing::new(effective.app_secret.clone()),
+                    });
+                    return Ok(offer);
+                }
+                Err(error) if error.code == "invalid_app_pair" => (),
+                Err(error) => return Err(error),
+            }
+        }
+        first
+    }
+
     async fn bounded_stream_request(
         &self,
         track_id: &str,
@@ -152,7 +195,6 @@ impl QobuzClient {
             .await
     }
 
-    #[cfg(target_os = "macos")]
     async fn negotiate_track(
         &self,
         track_id: &str,
@@ -210,10 +252,14 @@ impl QobuzClient {
                 .preview_offer(track_id, credentials, budget, remaining)
                 .await;
         }
-        Err(no_stream_offer_error(allow_fallback, requested_tier, floor, last_quality_error))
+        Err(no_stream_offer_error(
+            allow_fallback,
+            requested_tier,
+            floor,
+            last_quality_error,
+        ))
     }
 
-    #[cfg(target_os = "macos")]
     async fn preview_offer(
         &self,
         track_id: &str,

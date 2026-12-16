@@ -1,10 +1,10 @@
 use super::callback::CallbackState;
 use super::render::CoreAudioSink;
-use super::{GLOBAL, OUTPUT, addr, ca, cat, get_prop, get_prop_vec};
+use super::{GLOBAL, addr, ca, cat, get_prop, get_prop_vec};
 use crate::player::dto::{FormatEvidence, PcmAlignment, PcmFormatDto, PcmRepresentation};
 use crate::player::output::{OutputRequest, PcmTarget};
 use objc2_audio_toolbox as at;
-use std::mem::{size_of, zeroed};
+use std::mem::{MaybeUninit, size_of};
 use std::ptr::{NonNull, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,7 @@ pub(super) fn set<T>(
     scope: at::AudioUnitScope,
     value: &T,
 ) -> Result<(), String> {
+    // SAFETY: `value` points to `size_of::<T>()` readable bytes for the synchronous `AudioUnitSetProperty` call.
     let status = unsafe {
         at::AudioUnitSetProperty(
             unit,
@@ -39,8 +40,9 @@ pub(super) fn get<T: Copy>(
     property: at::AudioUnitPropertyID,
     scope: at::AudioUnitScope,
 ) -> Result<T, String> {
-    let mut value: T = unsafe { zeroed() };
+    let mut value = MaybeUninit::<T>::uninit();
     let mut size = size_of::<T>() as u32;
+    // SAFETY: `value` provides `size_of::<T>()` writable bytes and `size` points to valid stack storage.
     let status = unsafe {
         at::AudioUnitGetProperty(
             unit,
@@ -52,7 +54,8 @@ pub(super) fn get<T: Copy>(
         )
     };
     if status == 0 && size as usize == size_of::<T>() {
-        Ok(value)
+        // SAFETY: `AudioUnitGetProperty` succeeded and reported writing `size_of::<T>()` initialized bytes.
+        Ok(unsafe { value.assume_init() })
     } else {
         Err(format!(
             "CoreAudio AudioUnit read property {property:#x} scope {scope} element 0 OSStatus {status}"
@@ -60,63 +63,13 @@ pub(super) fn get<T: Copy>(
     }
 }
 
-fn layout(dev: ca::AudioObjectID, channels: u32) -> Option<Vec<String>> {
-    let bytes = get_prop_vec::<u8>(
-        dev,
-        addr(ca::kAudioDevicePropertyPreferredChannelLayout, OUTPUT),
-    )
-    .ok()?;
-    let word = |offset: usize| {
-        bytes
-            .get(offset..offset + 4)
-            .map(|v| u32::from_ne_bytes(v.try_into().expect("word")))
-    };
-    let tag = word(0)?;
-    let labels: Vec<u32> = if tag == cat::kAudioChannelLayoutTag_Mono {
-        vec![3]
-    } else if tag == cat::kAudioChannelLayoutTag_Stereo {
-        vec![1, 2]
-    } else if tag == cat::kAudioChannelLayoutTag_UseChannelBitmap {
-        let mask = word(4)?;
-        (0..18)
-            .filter(|bit| mask & (1 << bit) != 0)
-            .map(|bit| bit + 1)
-            .collect()
-    } else if tag == cat::kAudioChannelLayoutTag_UseChannelDescriptions {
-        (0..word(8)? as usize)
-            .map(|i| word(12 + i * size_of::<cat::AudioChannelDescription>()))
-            .collect::<Option<Vec<_>>>()?
-    } else {
-        return None;
-    };
-    if labels.len() != channels as usize {
-        return None;
-    }
-    labels
-        .into_iter()
-        .map(|label| match label {
-            1 => Some("front_left".into()),
-            2 => Some("front_right".into()),
-            3 => Some("front_center".into()),
-            4 => Some("lfe".into()),
-            5 => Some("back_left".into()),
-            6 => Some("back_right".into()),
-            9 => Some("back_center".into()),
-            10 => Some("side_left".into()),
-            11 => Some("side_right".into()),
-            _ => None,
-        })
-        .collect()
-}
-
-pub(super) fn describe_client(
-    dev: ca::AudioObjectID,
+pub(super) fn describe_with_layout(
     format: &cat::AudioStreamBasicDescription,
+    channel_layout: Option<Vec<String>>,
 ) -> Result<PcmFormatDto, String> {
     if format.mChannelsPerFrame == 0 || format.mBytesPerFrame == 0 {
         return Err("CoreAudio returned an empty client format".into());
     }
-    let channel_layout = layout(dev, format.mChannelsPerFrame);
     Ok(PcmFormatDto {
         sample_rate: format.mSampleRate.round() as u32,
         channels: format.mChannelsPerFrame as u16,
@@ -141,6 +94,14 @@ pub(super) fn describe_client(
             PcmAlignment::Lsb
         },
     })
+}
+
+pub(super) fn describe_client(
+    dev: ca::AudioObjectID,
+    format: &cat::AudioStreamBasicDescription,
+) -> Result<PcmFormatDto, String> {
+    let channel_layout = super::layout::preferred_layout(dev, format.mChannelsPerFrame);
+    describe_with_layout(format, channel_layout)
 }
 
 fn configure_client(
@@ -188,6 +149,28 @@ fn configure_client(
     Ok(())
 }
 
+fn create_hal_unit() -> Result<at::AudioUnit, String> {
+    let desc = at::AudioComponentDescription {
+        componentType: at::kAudioUnitType_Output,
+        componentSubType: at::kAudioUnitSubType_HALOutput,
+        componentManufacturer: at::kAudioUnitManufacturer_Apple,
+        componentFlags: 0,
+        componentFlagsMask: 0,
+    };
+    // SAFETY: `desc` points to a valid `AudioComponentDescription` for HAL lookup.
+    let comp = unsafe { at::AudioComponentFindNext(null_mut(), NonNull::from(&desc)) };
+    if comp.is_null() {
+        return Err("CoreAudio HAL output component is unavailable".into());
+    }
+    let mut unit: at::AudioUnit = null_mut();
+    // SAFETY: `comp` is non-null from `AudioComponentFindNext` and `unit` points to stack storage.
+    let status = unsafe { at::AudioComponentInstanceNew(comp, NonNull::from(&mut unit)) };
+    if status != 0 || unit.is_null() {
+        return Err(format!("CoreAudio instance create OSStatus {status}"));
+    }
+    Ok(unit)
+}
+
 pub(super) fn build(
     dev: ca::AudioObjectID,
     format: cat::AudioStreamBasicDescription,
@@ -196,22 +179,7 @@ pub(super) fn build(
     preserve: bool,
     stop_evidence: Option<Arc<AtomicBool>>,
 ) -> Result<CoreAudioSink, String> {
-    let desc = at::AudioComponentDescription {
-        componentType: at::kAudioUnitType_Output,
-        componentSubType: at::kAudioUnitSubType_HALOutput,
-        componentManufacturer: at::kAudioUnitManufacturer_Apple,
-        componentFlags: 0,
-        componentFlagsMask: 0,
-    };
-    let comp = unsafe { at::AudioComponentFindNext(null_mut(), NonNull::from(&desc)) };
-    let mut unit: at::AudioUnit = null_mut();
-    if comp.is_null() {
-        return Err("CoreAudio HAL output component is unavailable".into());
-    }
-    let status = unsafe { at::AudioComponentInstanceNew(comp, NonNull::from(&mut unit)) };
-    if status != 0 || unit.is_null() {
-        return Err(format!("CoreAudio instance create OSStatus {status}"));
-    }
+    let unit = create_hal_unit()?;
     let mut sink = CoreAudioSink::empty(unit, dev, format, target, preserve);
     if let Some(evidence) = stop_evidence {
         sink.callbacks_stopped = evidence;
@@ -229,7 +197,7 @@ pub(super) fn build(
         return Err("CoreAudio invalid callback period/maximum frames".into());
     }
     let latency = downstream_latency(dev)?;
-    sink.install_state(CallbackState::new(
+    let (cb_state, producer) = CallbackState::new(
         req.sample_rate,
         req.channels,
         target,
@@ -237,7 +205,8 @@ pub(super) fn build(
         period,
         max_frames,
         latency,
-    ));
+    );
+    sink.install_state(cb_state, producer);
     let callback = at::AURenderCallbackStruct {
         inputProc: Some(super::callback::render_cb),
         inputProcRefCon: sink.context.cast(),
@@ -248,30 +217,44 @@ pub(super) fn build(
         at::kAudioUnitScope_Input,
         &callback,
     )?;
+    start_and_verify(&mut sink, unit, dev, &format)?;
+    Ok(sink)
+}
+
+fn start_and_verify(
+    sink: &mut CoreAudioSink,
+    unit: at::AudioUnit,
+    dev: ca::AudioObjectID,
+    format: &cat::AudioStreamBasicDescription,
+) -> Result<(), String> {
+    // SAFETY: `unit` is a configured `AudioUnit` owned by `sink`.
     let status = unsafe { at::AudioUnitInitialize(unit) };
     if status != 0 {
         return Err(format!("CoreAudio initialize OSStatus {status}"));
     }
     sink.initialized = true;
     sink.callbacks_stopped.store(false, Ordering::Release);
+    // SAFETY: `unit` was just initialized and has a valid `CallbackState` context pointer.
     let status = unsafe { at::AudioOutputUnitStart(unit) };
     if status != 0 {
         return Err(format!("CoreAudio start OSStatus {status}"));
     }
     sink.running = true;
-    verify_started_endpoint(unit, dev, &format)?;
+    verify_started_endpoint(unit, dev, format)?;
     // The canonical gain/control bindings are installed before the first real
     // playback callback. Stop the validation-only silent callback first.
+    // SAFETY: `unit` was successfully started and must be stopped before returning to caller.
     let status = unsafe { at::AudioOutputUnitStop(unit) };
     if status != 0 {
         return Err(format!("CoreAudio validation stop OSStatus {status}"));
     }
     sink.running = false;
     sink.callbacks_stopped.store(true, Ordering::Release);
+    // SAFETY: Audio callbacks have stopped, so `sink.context` is valid and quiescent.
     if let Some(context) = unsafe { sink.context.as_mut() } {
         context.device_position.store(0, Ordering::Release);
     }
-    Ok(sink)
+    Ok(())
 }
 
 fn verify_started_endpoint(

@@ -9,11 +9,10 @@ use crate::{
     storage::{Settings, Storage},
     vault::Vault,
 };
-use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
 use tokio::sync::{Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -27,16 +26,26 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn initialize_root(root: PathBuf) -> Result<Arc<Self>> {
+        let qobuz = QobuzClient::new().map_err(|error| AppError::qobuz(error, "network"))?;
+        Self::initialize_root_with_qobuz(root, qobuz)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_root_with_qobuz(
+        root: PathBuf,
+        qobuz: QobuzClient,
+    ) -> Result<Arc<Self>> {
         let data = root.join("data");
         let mounted = open_storage_blocking(DataFolderMode::AppData, &data)?;
         let vault = Vault::new(data.join("credentials.vault"));
-        Self::build_instance(
+        Self::build_instance_with_qobuz(
             root.clone(),
             root,
             Some(mounted),
             StorageReadiness::NeedsInitialChoice,
             vault,
             None,
+            qobuz,
         )
     }
 
@@ -109,48 +118,37 @@ impl App {
         vault: Vault,
         pending_startup_custom: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
-        let client = media_client()?;
         let qobuz = QobuzClient::new().map_err(|error| AppError::qobuz(error, "network"))?;
+        Self::build_instance_with_qobuz(
+            root,
+            local_root,
+            mounted,
+            fallback_readiness,
+            vault,
+            pending_startup_custom,
+            qobuz,
+        )
+    }
+
+    fn build_instance_with_qobuz(
+        root: PathBuf,
+        local_root: PathBuf,
+        mounted: Option<MountedStorage>,
+        fallback_readiness: StorageReadiness,
+        vault: Vault,
+        pending_startup_custom: Option<PathBuf>,
+        qobuz: QobuzClient,
+    ) -> Result<Arc<Self>> {
         let meter = Arc::new(crate::queue::TransferMeter::default());
         let schedule_wake = Arc::new(tokio::sync::Notify::new());
-        let initial_ready = pending_startup_custom.is_none();
-        let (initial_storage, _) = watch::channel(initial_ready);
-        let (storage, media, settings, bookmarks, next_bookmark, lock, readiness) = match mounted {
-            Some(m) => {
-                let media = Media::new(client, m.db_path, root.clone());
-                (
-                    m.storage,
-                    media,
-                    m.settings,
-                    m.bookmarks,
-                    m.next_bookmark,
-                    Some(m.lock),
-                    m.readiness,
-                )
-            }
-            None => {
-                let media = Media::new(
-                    client,
-                    local_root.join("data/suonelo.sqlite3"),
-                    root.clone(),
-                );
-                (
-                    Storage::pending(),
-                    media,
-                    Settings::default(),
-                    BTreeMap::new(),
-                    1,
-                    None,
-                    fallback_readiness,
-                )
-            }
-        };
+        let (initial_storage, _) = watch::channel(pending_startup_custom.is_none());
+        let resolved = resolve_mount_or_pending(&root, &local_root, mounted, fallback_readiness);
         meter.set_wake(schedule_wake.clone());
         Ok(Arc::new(Self {
             root,
             local_root,
-            storage,
-            media,
+            storage: resolved.storage,
+            media: resolved.media,
             qobuz,
             lyrics_preview: crate::lyrics_preview::LyricsPreviewCache::default(),
             explore_artwork: crate::explore::artwork::ArtworkService::default(),
@@ -168,11 +166,60 @@ impl App {
             queue_journal_operations: tokio::sync::Mutex::new(()),
             initial_storage,
             pending_startup_custom: Mutex::new(pending_startup_custom),
+            startup_pending_stages: AtomicBool::new(resolved.has_pending_stages),
             bookmark_workers: Semaphore::new(4),
             handle: OnceLock::new(),
-            state: Mutex::new(initial_state(settings, bookmarks, next_bookmark, vault, lock, readiness, schedule_wake)),
-
+            state: Mutex::new(initial_state(
+                resolved.settings,
+                resolved.bookmarks,
+                resolved.next_bookmark,
+                vault,
+                resolved.lock,
+                resolved.readiness,
+                schedule_wake,
+            )),
         }))
+    }
+}
+
+struct ResolvedMount {
+    storage: Storage,
+    media: Media,
+    settings: Settings,
+    bookmarks: BTreeMap<u64, crate::storage::Bookmark>,
+    next_bookmark: u64,
+    has_pending_stages: bool,
+    lock: Option<crate::platform::fs_kind::SessionLock>,
+    readiness: StorageReadiness,
+}
+
+fn resolve_mount_or_pending(
+    root: &Path,
+    local_root: &Path,
+    mounted: Option<MountedStorage>,
+    fallback_readiness: StorageReadiness,
+) -> ResolvedMount {
+    match mounted {
+        Some(m) => ResolvedMount {
+            storage: m.storage,
+            media: Media::new_lazy(m.db_path, root.to_owned()),
+            settings: m.settings,
+            bookmarks: m.bookmarks,
+            next_bookmark: m.next_bookmark,
+            has_pending_stages: m.has_pending_stages,
+            lock: Some(m.lock),
+            readiness: m.readiness,
+        },
+        None => ResolvedMount {
+            storage: Storage::pending(),
+            media: Media::new_lazy(local_root.join("data/suonelo.sqlite3"), root.to_owned()),
+            settings: Settings::default(),
+            bookmarks: BTreeMap::new(),
+            next_bookmark: 1,
+            has_pending_stages: false,
+            lock: None,
+            readiness: fallback_readiness,
+        },
     }
 }
 
@@ -239,23 +286,4 @@ fn local_vault(local_root: &Path, legacy_data_dir: Option<&Path>, qa_name: Optio
         }
         Vault::new(local_root.join("data").join("credentials.vault"))
     }
-}
-
-fn media_client() -> Result<reqwest::Client> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("suonelo/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .https_only(true)
-        .build()
-        .map_err(|_| {
-            AppError::new(
-                "http_client",
-                "network",
-                "Could not initialize media networking.",
-                true,
-            )
-        })?;
-    Ok(client)
 }

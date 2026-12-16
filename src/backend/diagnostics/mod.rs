@@ -28,9 +28,10 @@ pub mod preload {
         config: &tauri::utils::config::WindowConfig,
         root: &Path,
     ) -> tauri::Result<()> {
-        WebviewWindowBuilder::from_config(app, config)?
+        let window = WebviewWindowBuilder::from_config(app, config)?
             .data_directory(root.join("data").join("webview"))
             .build()?;
+        crate::platform::icon::apply_initial(&window);
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 use crate::{
     error::{AppError, Result},
+    platform::paths::is_reparse_or_symlink,
     qobuz::{CanonicalResource, ResourceKey, normalize_link},
 };
 use serde::Serialize;
@@ -33,20 +34,13 @@ impl LinkPreflight {
     }
 }
 
-/// Pure syntax/identity inspection. Catalog access and list mutation happen at submission.
-pub fn preflight_links(text: &str) -> LinkPreflight {
-    let mut result = LinkPreflight {
-        links: Vec::new(),
-        invalid: Vec::new(),
-        invalid_count: 0,
-        duplicates: 0,
-    };
-    let mut identities = HashSet::<ResourceKey>::new();
-    let mut line = 1;
-    let mut last_was_cr = false;
-    let mut token_start = None;
-    let mut token_line = 1;
-    let mut inspect = |token: &str, line| match normalize_link(token) {
+fn inspect_token(
+    token: &str,
+    line: usize,
+    identities: &mut HashSet<ResourceKey>,
+    result: &mut LinkPreflight,
+) {
+    match normalize_link(token) {
         Ok(resource) => {
             if !identities.insert(resource.key.clone()) {
                 result.duplicates += 1;
@@ -63,28 +57,94 @@ pub fn preflight_links(text: &str) -> LinkPreflight {
                 });
             }
         }
+    }
+}
+
+fn flush_token(
+    text: &str,
+    start: &mut Option<usize>,
+    end: usize,
+    token_line: usize,
+    identities: &mut HashSet<ResourceKey>,
+    result: &mut LinkPreflight,
+) {
+    if let Some(begin) = start.take() {
+        inspect_token(&text[begin..end], token_line, identities, result);
+    }
+}
+
+/// Pure syntax/identity inspection. Catalog access and list mutation happen at submission.
+pub fn preflight_links(text: &str) -> LinkPreflight {
+    let mut result = LinkPreflight {
+        links: Vec::new(),
+        invalid: Vec::new(),
+        invalid_count: 0,
+        duplicates: 0,
     };
-    for (offset, character) in text.char_indices() {
-        if character.is_whitespace() {
-            if let Some(start) = token_start.take() {
-                inspect(&text[start..offset], token_line);
+    let mut identities = HashSet::<ResourceKey>::new();
+    let mut line = 1;
+    let mut last_was_cr = false;
+    let mut token_start = None;
+    let mut token_line = 1;
+
+    if text.is_ascii() {
+        for (offset, &byte) in text.as_bytes().iter().enumerate() {
+            if byte.is_ascii_whitespace() {
+                flush_token(
+                    text,
+                    &mut token_start,
+                    offset,
+                    token_line,
+                    &mut identities,
+                    &mut result,
+                );
+            } else if token_start.is_none() {
+                token_start = Some(offset);
+                token_line = line;
             }
-        } else if token_start.is_none() {
-            token_start = Some(offset);
-            token_line = line;
+            if byte == b'\r' || (byte == b'\n' && !last_was_cr) {
+                line += 1;
+            }
+            last_was_cr = byte == b'\r';
         }
-        if character == '\r' || character == '\n' && !last_was_cr {
-            line += 1;
+    } else {
+        for (offset, character) in text.char_indices() {
+            if character.is_whitespace() {
+                flush_token(
+                    text,
+                    &mut token_start,
+                    offset,
+                    token_line,
+                    &mut identities,
+                    &mut result,
+                );
+            } else if token_start.is_none() {
+                token_start = Some(offset);
+                token_line = line;
+            }
+            if character == '\r' || (character == '\n' && !last_was_cr) {
+                line += 1;
+            }
+            last_was_cr = character == '\r';
         }
-        last_was_cr = character == '\r';
     }
-    if let Some(start) = token_start {
-        inspect(&text[start..], token_line);
-    }
+    flush_token(
+        text,
+        &mut token_start,
+        text.len(),
+        token_line,
+        &mut identities,
+        &mut result,
+    );
     result
 }
 
 pub fn has_disallowed_control(text: &str) -> bool {
+    if text.is_ascii() {
+        return text
+            .bytes()
+            .any(|b| b.is_ascii_control() && !b.is_ascii_whitespace());
+    }
     text.chars().any(|c| c.is_control() && !c.is_whitespace())
 }
 
@@ -137,26 +197,17 @@ impl ImportReport {
     }
 }
 
-pub fn inspect_link_file(path: &Path) -> ImportReport {
-    let filename = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let rejected = |size, reason| ImportReport::rejected(filename.clone(), size, reason);
-    if !path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+fn open_regular_txt_file(path: &Path) -> std::result::Result<(fs::File, u64), (u64, &'static str)> {
+    // Inspect before opening and inspect the opened handle too. O_NOFOLLOW on Unix and
+    // FILE_FLAG_OPEN_REPARSE_POINT on Windows ensure links/special files cannot turn a
+    // drag/drop path into an unbounded device or pipe read.
+    if !fs::symlink_metadata(path)
+        .is_ok_and(|info| info.file_type().is_file() && !is_reparse_or_symlink(&info))
     {
-        return rejected(0, "Choose one .txt file.");
-    }
-    // Inspect before opening and inspect the opened handle too. Reparse points and special
-    // files cannot turn a drag/drop path into an unbounded device or pipe read.
-    if !fs::symlink_metadata(path).is_ok_and(|info| info.file_type().is_file()) {
-        return rejected(
+        return Err((
             0,
             "Choose a regular .txt file. Folders and links are unsupported.",
-        );
+        ));
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -165,46 +216,50 @@ pub fn inspect_link_file(path: &Path) -> ImportReport {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let Ok(file) = options.open(path) else {
-        return rejected(
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|_| {
+        (
             0,
             "The file could not be opened. Check access and choose it again.",
-        );
-    };
-    let Ok(info) = file.metadata() else {
-        return rejected(0, "The file could not be inspected.");
-    };
-    if !info.file_type().is_file() {
-        return rejected(info.len(), "Choose a regular .txt file.");
+        )
+    })?;
+    let info = file
+        .metadata()
+        .map_err(|_| (0, "The file could not be inspected."))?;
+    if !info.file_type().is_file() || is_reparse_or_symlink(&info) {
+        return Err((info.len(), "Choose a regular .txt file."));
     }
     if info.len() > MAX_LINK_BYTES as u64 {
-        return rejected(info.len(), "The file exceeds 2,000,000 bytes.");
+        return Err((info.len(), "The file exceeds 2,000,000 bytes."));
     }
-    let mut bytes = Vec::with_capacity((info.len() as usize).min(MAX_LINK_BYTES));
+    Ok((file, info.len()))
+}
+
+fn read_bounded_txt_bytes(path: &Path) -> std::result::Result<Vec<u8>, (u64, &'static str)> {
+    let (file, declared_len) = open_regular_txt_file(path)?;
+    let cap = usize::try_from(declared_len).unwrap_or(MAX_LINK_BYTES);
+    let mut bytes = Vec::with_capacity(cap.min(MAX_LINK_BYTES));
     if file
         .take(MAX_LINK_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .is_err()
     {
-        return rejected(
+        return Err((
             0,
             "The file could not be read. The text draft is still available.",
-        );
+        ));
     }
-    let raw_size = bytes.len() as u64;
     if bytes.len() > MAX_LINK_BYTES {
-        return rejected(raw_size, "The file exceeds 2,000,000 bytes.");
+        return Err((bytes.len() as u64, "The file exceeds 2,000,000 bytes."));
     }
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return rejected(
-            raw_size,
-            "Use UTF-8 text. UTF-16, binary data, and malformed UTF-8 are unsupported.",
-        );
-    };
-    if has_disallowed_control(text) {
-        return rejected(raw_size, "The file contains binary or control characters.");
-    }
+    Ok(bytes)
+}
+
+fn build_import_report(filename: String, raw_size: u64, text: &str) -> ImportReport {
     let parsed = preflight_links(text);
     let valid = parsed.valid();
     let total_urls = parsed.links.len();
@@ -229,6 +284,41 @@ pub fn inspect_link_file(path: &Path) -> ImportReport {
     }
 }
 
+pub fn inspect_link_file(path: &Path) -> ImportReport {
+    let filename = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+    {
+        return ImportReport::rejected(filename, 0, "Choose one .txt file.");
+    }
+    let bytes = match read_bounded_txt_bytes(path) {
+        Ok(bytes) => bytes,
+        Err((size, reason)) => return ImportReport::rejected(filename, size, reason),
+    };
+    let raw_size = bytes.len() as u64;
+    let text_bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let Ok(text) = std::str::from_utf8(text_bytes) else {
+        return ImportReport::rejected(
+            filename,
+            raw_size,
+            "Use UTF-8 text. UTF-16, binary data, and malformed UTF-8 are unsupported.",
+        );
+    };
+    if has_disallowed_control(text) {
+        return ImportReport::rejected(
+            filename,
+            raw_size,
+            "The file contains binary or control characters.",
+        );
+    }
+    build_import_report(filename, raw_size, text)
+}
+
 fn import_error(message: &str) -> AppError {
     AppError::new("link_import", "links", message, false)
 }
@@ -239,10 +329,8 @@ mod tests {
 
     #[test]
     fn supplied_round4_bytes_and_boundaries_are_read_through_regular_files() {
-        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/import-fixtures.json"
-        ))
-        .unwrap();
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/import-fixtures.json")).unwrap();
         let directory = tempfile::tempdir().unwrap();
         for fixture in fixtures["cases"].as_array().unwrap() {
             let path = directory.path().join(fixture["name"].as_str().unwrap());
@@ -328,5 +416,30 @@ mod tests {
             preflight_links("https://play.qobuz.com/album/a\u{0085}https://play.qobuz.com/album/b")
                 .valid()
         );
+    }
+
+    #[test]
+    fn rejects_non_txt_oversized_snapshot_and_control_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let non_txt = dir.path().join("links.csv");
+        fs::write(&non_txt, b"https://play.qobuz.com/album/abc").unwrap();
+        assert!(!inspect_link_file(&non_txt).valid);
+
+        assert!(has_disallowed_control("https://qobuz.com/album/1\x0b"));
+        assert!(!has_disallowed_control("https://qobuz.com/album/1\r\n\t "));
+        assert!(validate_import_snapshot("https://play.qobuz.com/album/abc").is_ok());
+        assert!(validate_import_snapshot("https://play.qobuz.com/album/abc\x00").is_err());
+        assert!(validate_import_snapshot(&"a".repeat(MAX_LINK_BYTES + 1)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_rejects_symlink_link_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, b"https://play.qobuz.com/album/abc").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!inspect_link_file(&link).valid);
     }
 }

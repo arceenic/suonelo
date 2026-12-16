@@ -117,67 +117,33 @@ impl Media {
         limit: u64,
         context: ReadContext<'_>,
     ) -> Result<(), MediaError> {
-        let ReadContext {
-            transfer,
-            cancel,
-            progress,
-            attempt,
-        } = context;
-        let network = media_network;
-        let invalid = media_response;
         let total = response.content_length();
         if total.is_some_and(|size| size == 0 || size > limit) {
-            return Err(invalid());
+            return Err(media_response());
         }
-        let mut file = tokio::fs::OpenOptions::new()
+        let raw_file = tokio::fs::OpenOptions::new()
             .truncate(true)
             .write(true)
             .open(stage.path())
             .await
             .map_err(MediaError::disk)?;
-        let mut received = 0;
-        progress(TransferProgress {
-            attempt,
+        let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, raw_file);
+        (context.progress)(TransferProgress {
+            attempt: context.attempt,
             phase: TransferPhase::Transferring,
-            received,
+            received: 0,
             total,
         });
-        loop {
-            let chunk = read_media(cancel, &permit.pause, async {
-                tokio::time::timeout(Duration::from_secs(30), response.chunk())
-                    .await
-                    .map_err(|_| network())?
-                    .map_err(|_| network())
-            })
-            .await?;
-            let Some(chunk) = chunk else {
-                break;
-            };
-            received += chunk.len() as u64;
-            if !chunk.is_empty() {
-                transfer.received(chunk.len() as u64);
-            }
-            if received > limit || total.is_some_and(|size| received > size) {
-                return Err(invalid());
-            }
-            file.write_all(&chunk).await.map_err(MediaError::disk)?;
-            progress(TransferProgress {
-                attempt,
-                phase: TransferPhase::Transferring,
-                received,
-                total,
-            });
-        }
-        if received == 0 || total.is_some_and(|size| received != size) {
-            return Err(invalid());
-        }
-        cancel.check()?;
+        let stream_result =
+            stream_response_chunks(&mut response, &permit, &mut file, total, limit, context).await;
+        let flush_result = file.flush().await.map_err(MediaError::disk);
+        let received = stream_result?;
+        flush_result?;
         permit.success_host(response_host);
         drop(response);
         drop(permit);
-        file.flush().await.map_err(MediaError::disk)?;
-        progress(TransferProgress {
-            attempt,
+        (context.progress)(TransferProgress {
+            attempt: context.attempt,
             phase: TransferPhase::Processing,
             received,
             total,
@@ -192,13 +158,12 @@ impl Media {
         transfer: &TransferContext,
         cancel: &CancellationToken,
     ) -> Result<(reqwest::Response, TransferPermit, String), MediaError> {
-        let network = media_network;
-        let invalid = media_response;
+        let client = self.client()?;
         let mut current_url = url.clone();
         let mut redirects = 0;
         let mut throttled = false;
         let (response, permit, response_host) = loop {
-            let host = current_url.host_str().ok_or_else(invalid)?;
+            let host = current_url.host_str().ok_or_else(media_response)?;
             self.wait_for_drive(stage.path(), transfer, cancel)?;
             let permit = transfer
                 .acquire(host, cancel)
@@ -207,34 +172,26 @@ impl Media {
             let response = read_media(cancel, &permit.pause, async {
                 tokio::time::timeout(
                     Duration::from_secs(30),
-                    self.client
+                    client
                         .get(current_url.clone())
                         .header(reqwest::header::ACCEPT_ENCODING, "identity")
                         .send(),
                 )
                 .await
-                .map_err(|_| network())?
-                .map_err(|_| network())
+                .map_err(|_| media_network())?
+                .map_err(|_| media_network())
             })
             .await?;
             if response.status().is_redirection() {
                 redirects += 1;
-                if redirects > 10 {
-                    return Err(invalid());
-                }
-                let target = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .ok_or_else(invalid)?;
-                let target = response.url().join(target).map_err(|_| invalid())?;
-                if !crate::net_url::is_https_url(&target) {
-                    return Err(invalid());
-                }
-                current_url = target;
+                current_url = next_redirect_url(&response, redirects)?;
                 continue;
             }
-            let response_host = response.url().host_str().ok_or_else(invalid)?.to_owned();
+            let response_host = response
+                .url()
+                .host_str()
+                .ok_or_else(media_response)?
+                .to_owned();
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 permit.rate_limited_from_headers(&response_host, response.headers());
                 current_url = response.url().clone();
@@ -243,30 +200,88 @@ impl Media {
             }
             break (response, permit, response_host);
         };
-        match response.status() {
-            reqwest::StatusCode::OK => {}
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => {
-                return Err(MediaError::new(
-                    "media_unavailable",
-                    "The requested media was unavailable at the server.",
-                    true,
-                ));
-            }
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                return Err(MediaError::new(
-                    if throttled {
-                        "media_expired"
-                    } else {
-                        "media_access"
-                    },
-                    "The media server rejected access to this asset.",
-                    true,
-                ));
-            }
-            status if status.is_server_error() => return Err(network()),
-            _ => return Err(invalid()),
-        }
+        check_response_status(response.status(), throttled)?;
         Ok((response, permit, response_host))
+    }
+}
+
+async fn stream_response_chunks(
+    response: &mut reqwest::Response,
+    permit: &TransferPermit,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
+    total: Option<u64>,
+    limit: u64,
+    context: ReadContext<'_>,
+) -> Result<u64, MediaError> {
+    let mut received = 0;
+    loop {
+        let chunk = read_media(context.cancel, &permit.pause, async {
+            tokio::time::timeout(Duration::from_secs(30), response.chunk())
+                .await
+                .map_err(|_| media_network())?
+                .map_err(|_| media_network())
+        })
+        .await?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        received += chunk.len() as u64;
+        if !chunk.is_empty() {
+            context.transfer.received(chunk.len() as u64);
+        }
+        if received > limit || total.is_some_and(|size| received > size) {
+            return Err(media_response());
+        }
+        file.write_all(&chunk).await.map_err(MediaError::disk)?;
+        (context.progress)(TransferProgress {
+            attempt: context.attempt,
+            phase: TransferPhase::Transferring,
+            received,
+            total,
+        });
+    }
+    if received == 0 || total.is_some_and(|size| received != size) {
+        return Err(media_response());
+    }
+    context.cancel.check()?;
+    Ok(received)
+}
+
+fn next_redirect_url(response: &reqwest::Response, redirects: usize) -> Result<Url, MediaError> {
+    if redirects > 10 {
+        return Err(media_response());
+    }
+    let target = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(media_response)?;
+    let target = response.url().join(target).map_err(|_| media_response())?;
+    if !crate::net_url::is_https_url(&target) {
+        return Err(media_response());
+    }
+    Ok(target)
+}
+
+fn check_response_status(status: reqwest::StatusCode, throttled: bool) -> Result<(), MediaError> {
+    match status {
+        reqwest::StatusCode::OK => Ok(()),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => Err(MediaError::new(
+            "media_unavailable",
+            "The requested media was unavailable at the server.",
+            true,
+        )),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => Err(MediaError::new(
+            if throttled {
+                "media_expired"
+            } else {
+                "media_access"
+            },
+            "The media server rejected access to this asset.",
+            true,
+        )),
+        status if status.is_server_error() => Err(media_network()),
+        _ => Err(media_response()),
     }
 }
 

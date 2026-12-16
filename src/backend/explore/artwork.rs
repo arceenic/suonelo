@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
 };
 
@@ -31,6 +31,7 @@ pub(crate) use serving::register;
 #[derive(Clone, Debug)]
 pub(super) struct Target {
     pub url: String,
+    pub source: Arc<str>,
     pub hires: bool,
     pub ladder: Ladder,
     pub first_viewport: bool,
@@ -38,21 +39,27 @@ pub(super) struct Target {
 
 impl Target {
     pub fn new(url: &str, kind: ExploreItemKind, hires: bool) -> Option<Self> {
+        let url = validate_qobuz_artwork_url(url)?;
+        let ladder = if kind == ExploreItemKind::Playlist {
+            Ladder::Playlist
+        } else {
+            Ladder::Album
+        };
+        let source: Arc<str> = Arc::from(artwork_store::source_hash(&url, ladder));
         Some(Self {
-            url: validate_qobuz_artwork_url(url)?,
+            url,
+            source,
             hires: hires || kind == ExploreItemKind::Playlist,
-            ladder: if kind == ExploreItemKind::Playlist {
-                Ladder::Playlist
-            } else {
-                Ladder::Album
-            },
+            ladder,
             first_viewport: false,
         })
     }
-    pub(super) fn source(&self) -> String {
-        artwork_store::source_hash(&self.url, self.ladder)
+
+    pub(super) fn source(&self) -> &str {
+        &self.source
     }
-    fn class(&self) -> SourceClass {
+
+    pub(super) fn class(&self) -> SourceClass {
         if self.hires {
             SourceClass::Hires
         } else {
@@ -62,16 +69,23 @@ impl Target {
 }
 
 pub(super) fn targets(items: &[ExploreItem]) -> Vec<Target> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(items.len());
     // Each feed's first two rows precede its tail; playlist card/detail compositions stay distinct.
     for (index, item) in items.iter().enumerate() {
-        if let Some(mut target) = item
+        let card = item
             .artwork
             .as_deref()
-            .and_then(|url| Target::new(url, item.kind, false))
-        {
+            .and_then(|url| Target::new(url, item.kind, false));
+        let same_detail = item.detail_artwork.is_some() && item.detail_artwork == item.artwork;
+        if let Some(mut target) = card {
             target.first_viewport = index < crate::qobuz::explore::EXPLORE_PAGE_SIZE;
+            if same_detail {
+                target.hires = true;
+            }
             result.push(target);
+            if same_detail {
+                continue;
+            }
         }
         if let Some(target) = item
             .detail_artwork
@@ -87,14 +101,14 @@ pub(super) fn targets(items: &[ExploreItem]) -> Vec<Target> {
 type SharedResult = Option<Option<StoredSet>>;
 struct Flight {
     identity: i64,
-    foreground: bool,
-    hires: bool,
+    foreground: Arc<AtomicBool>,
+    hires: Arc<AtomicBool>,
     admission_cancel: tokio_util::sync::CancellationToken,
     sender: watch::Sender<SharedResult>,
 }
 
 pub(crate) struct ArtworkService {
-    flights: Mutex<HashMap<(u64, String), Flight>>,
+    flights: Mutex<HashMap<(u64, Arc<str>), Flight>>,
     next: AtomicI64,
     network: Semaphore,
     owners: Semaphore,
@@ -164,15 +178,14 @@ pub(super) fn key(kind: ExploreItemKind, id: &str) -> String {
 }
 
 pub(super) fn plan_targets(raw: Vec<Target>) -> Vec<Target> {
-    let mut indices = HashMap::<String, usize>::new();
-    let mut result = Vec::<Target>::new();
+    let mut indices = HashMap::<Arc<str>, usize>::with_capacity(raw.len());
+    let mut result = Vec::<Target>::with_capacity(raw.len());
     for target in raw {
-        let source = target.source();
-        if let Some(index) = indices.get(&source) {
-            result[*index].hires |= target.hires;
-            result[*index].first_viewport |= target.first_viewport;
+        if let Some(&index) = indices.get(&target.source) {
+            result[index].hires |= target.hires;
+            result[index].first_viewport |= target.first_viewport;
         } else {
-            indices.insert(source, result.len());
+            indices.insert(target.source.clone(), result.len());
             result.push(target);
         }
     }
@@ -187,39 +200,44 @@ pub(super) fn register_items(
     category: Option<&str>,
 ) -> rusqlite::Result<()> {
     if let Some(category) = category {
-        db.execute(
-            "DELETE FROM explore_artwork_pins WHERE account_fp=?1 AND category=?2",
-            rusqlite::params![account, category],
-        )?;
+        db.prepare_cached("DELETE FROM explore_artwork_pins WHERE account_fp=?1 AND category=?2")?
+            .execute(rusqlite::params![account, category])?;
     }
+    let mut membership = db.prepare_cached(
+        "INSERT INTO explore_artwork_membership VALUES (?1,?2,?3,?4)
+        ON CONFLICT(account_fp,item_key,role) DO UPDATE SET source_hash=excluded.source_hash
+        WHERE explore_artwork_membership.source_hash<>excluded.source_hash",
+    )?;
+    let mut pin_stmt = category
+        .map(|_| db.prepare_cached("INSERT OR IGNORE INTO explore_artwork_pins VALUES (?1,?2,?3)"))
+        .transpose()?;
+    let pin_count = if category == Some("playlists") { 6 } else { 12 };
     for (index, item) in items.iter().enumerate() {
-        for detail in [false, true] {
-            let url = if detail {
-                item.detail_artwork.as_ref().or(item.artwork.as_ref())
-            } else {
-                item.artwork.as_ref()
-            };
-            let Some(target) = url.and_then(|url| Target::new(url, item.kind, detail)) else {
-                continue;
-            };
+        let item_key = key(item.kind, &item.id);
+        let card_target = item
+            .artwork
+            .as_deref()
+            .and_then(|url| Target::new(url, item.kind, false));
+        if let Some(target) = &card_target {
             let source = target.source();
-            artwork_store::record_membership(
-                db,
-                account,
-                &key(item.kind, &item.id),
-                if detail { "detail" } else { "card" },
-                &source,
-            )?;
-            let pin_count = if category == Some("playlists") { 6 } else { 12 };
-            if !detail
-                && index < pin_count
-                && let Some(category) = category
+            membership.execute(rusqlite::params![account, &item_key, "card", source])?;
+            if index < pin_count
+                && let (Some(category), Some(stmt)) = (category, pin_stmt.as_mut())
             {
-                db.execute(
-                    "INSERT OR IGNORE INTO explore_artwork_pins VALUES (?1,?2,?3)",
-                    rusqlite::params![account, category, source],
-                )?;
+                stmt.execute(rusqlite::params![account, category, source])?;
             }
+        }
+        let detail_url = item.detail_artwork.as_deref().or(item.artwork.as_deref());
+        let same_url = detail_url.is_some() && detail_url == item.artwork.as_deref();
+        let detail_source = if same_url {
+            card_target.as_ref().map(|t| t.source.clone())
+        } else {
+            detail_url
+                .and_then(|url| Target::new(url, item.kind, true))
+                .map(|t| t.source)
+        };
+        if let Some(source) = detail_source.as_deref() {
+            membership.execute(rusqlite::params![account, &item_key, "detail", source])?;
         }
     }
     Ok(())

@@ -67,7 +67,7 @@ pub(super) fn decoder_loop(
             Ok(true) => {}
             Ok(false) => thread::park(),
             Err(error) => {
-                *progress.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                *progress.error.lock().expect("decoder error mutex poisoned") = Some(error);
                 cur.running = false;
             }
         }
@@ -174,6 +174,39 @@ fn load(
     Ok(info)
 }
 
+fn handle_bind(
+    active: &mut Option<Active>,
+    pipe: DecoderPipe,
+    header: BlockHeader,
+    frames: usize,
+    progress: &DecoderProgress,
+) -> Result<(), String> {
+    let cur = active.as_mut().ok_or("No decoder selected.")?;
+    cur.pipe = Some(pipe);
+    cur.spare = None;
+    cur.header = Some(header);
+    cur.period = frames;
+    progress.produced.store(0, Ordering::Release);
+    progress.eof.store(false, Ordering::Release);
+    Ok(())
+}
+
+fn handle_install_prepared(
+    active: &mut Option<Active>,
+    prepared: &mut Option<PlayerDecoder>,
+    header: BlockHeader,
+    progress: &DecoderProgress,
+) -> Result<(), String> {
+    let cur = active.as_mut().ok_or("No decoder selected.")?;
+    cur.decoder = prepared
+        .take()
+        .ok_or("Prepared track no longer available.")?;
+    cur.header = Some(header);
+    cur.running = true;
+    progress.eof.store(false, Ordering::Release);
+    Ok(())
+}
+
 fn handle(
     command: Command,
     active: &mut Option<Active>,
@@ -195,18 +228,7 @@ fn handle(
             frames,
             reply,
         } => {
-            let result = active
-                .as_mut()
-                .ok_or_else(|| "No decoder selected.".to_string())
-                .map(|cur| {
-                    cur.pipe = Some(pipe);
-                    cur.spare = None;
-                    cur.header = Some(header);
-                    cur.period = frames;
-                    progress.produced.store(0, Ordering::Release);
-                    progress.eof.store(false, Ordering::Release);
-                });
-            let _ = reply.send(result);
+            let _ = reply.send(handle_bind(active, pipe, header, frames, progress));
         }
         Command::Seek {
             frame,
@@ -233,19 +255,7 @@ fn handle(
         }
         Command::Prepare { path, epoch, reply } => preparation.start(path, epoch, reply),
         Command::InstallPrepared { header, reply } => {
-            let result = active
-                .as_mut()
-                .ok_or_else(|| "No decoder selected.".to_string())
-                .and_then(|cur| {
-                    cur.decoder = prepared
-                        .take()
-                        .ok_or("Prepared track no longer available.")?;
-                    cur.header = Some(header);
-                    cur.running = true;
-                    progress.eof.store(false, Ordering::Release);
-                    Ok(())
-                });
-            let _ = reply.send(result);
+            let _ = reply.send(handle_install_prepared(active, prepared, header, progress));
         }
     }
     true

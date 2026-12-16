@@ -15,7 +15,26 @@ use crate::queue::{
     planning::{configure_lyrics, plan_assets},
 };
 
-use super::RunTask;
+use super::{
+    RunTask,
+    collect::{active_releases, available_root},
+};
+
+fn eligible_candidate_ids(queue: &Queue, sequential: bool) -> Vec<u64> {
+    let head = queue.admission_head();
+    queue
+        .ordered_jobs()
+        .into_iter()
+        .filter(|job| {
+            job.phase == Phase::Eligible
+                && !job.running
+                && !job.suspended
+                && (!sequential || head == Some(job.dto.id))
+        })
+        .map(|job| job.dto.id)
+        .collect()
+}
+
 pub(in crate::queue) fn select_run_tasks(
     app: &Arc<App>,
     queue: &mut Queue,
@@ -23,7 +42,11 @@ pub(in crate::queue) fn select_run_tasks(
     epoch: u64,
     interval: Duration,
     valid_dirs: &HashSet<PathBuf>,
+    now: Instant,
 ) -> Option<RunTask> {
+    if queue.admitted.is_empty() && queue.effective_mode != queue.requested_mode {
+        queue.effective_mode = queue.requested_mode;
+    }
     let mode = queue.effective_mode;
     let sequential = mode == DownloadMode::Sequential;
     if queue.suspended
@@ -36,32 +59,29 @@ pub(in crate::queue) fn select_run_tasks(
     queue.queue_playlist_exports();
     if queue
         .last_start
-        .is_some_and(|last| last.elapsed() < interval)
+        .is_some_and(|last| last.checked_add(interval).is_some_and(|at| at > now))
     {
         return None;
     }
-    let head = queue.admission_head();
-    let candidates: Vec<_> = queue
-        .ordered_jobs()
-        .into_iter()
-        .filter(|job| {
-            job.phase == Phase::Eligible
-                && !job.running
-                && !job.suspended
-                && (!sequential || head == Some(job.dto.id))
-        })
-        .map(|job| job.dto.id)
-        .collect();
+    let candidates = eligible_candidate_ids(queue, sequential);
     let overlaps = active_releases(queue, &candidates);
     let mut changed = false;
     let mut task = None;
     for id in candidates {
-        let job = queue.jobs.get_mut(&id).expect("candidate job");
+        let Some(job) = queue.jobs.get_mut(&id) else {
+            continue;
+        };
         let (candidate, updated) = prepare_candidate(app, job, valid_dirs, overlaps.as_ref());
         changed |= updated;
         let Some(candidate) = candidate else {
             continue;
         };
+        if job.plan.is_none() {
+            job.phase = Phase::Waiting;
+            job.dto.status = Status::Queued;
+            changed = true;
+            continue;
+        }
         let Some(start) = start_candidate(app, job, account, epoch, mode, candidate) else {
             continue;
         };
@@ -72,7 +92,7 @@ pub(in crate::queue) fn select_run_tasks(
             start.settings.max_connections.limit(),
         );
         task = Some(start);
-        queue.last_start = Some(Instant::now());
+        queue.last_start = Some(now);
         changed = true;
         break;
     }
@@ -86,28 +106,6 @@ struct Candidate {
     root: PathBuf,
     audio: Vec<usize>,
     audio_file_ids: HashMap<usize, u64>,
-}
-
-fn active_releases(queue: &Queue, candidates: &[u64]) -> Option<HashSet<String>> {
-    candidates
-        .iter()
-        .any(|id| {
-            queue
-                .jobs
-                .get(id)
-                .is_some_and(|job| job.search_coverage.is_some())
-        })
-        .then(|| {
-            queue
-                .jobs
-                .values()
-                .filter(|job| {
-                    job.phase == Phase::Active || (job.running && job.phase == Phase::Finished)
-                })
-                .filter_map(|job| job.plan.as_ref())
-                .flat_map(|plan| plan.tracks.iter().map(|track| track.album_id.clone()))
-                .collect()
-        })
 }
 
 fn prepare_candidate(
@@ -180,36 +178,14 @@ fn set_waiting(job: &mut Job, reason: &str) -> bool {
     changed
 }
 
-fn available_root(app: &App, job: &Job, valid_dirs: &HashSet<PathBuf>) -> Option<PathBuf> {
-    job.settings
-        .destination(&app.root)
-        .filter(|root| valid_dirs.contains(root))
-        .or_else(|| {
-            let plan = job.plan.as_ref()?;
-            let pinned = plan
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| {
-                    let id = job.audio_file_id(*index);
-                    job.dto
-                        .files
-                        .iter()
-                        .any(|file| is_pending_audio(job, file) && file.id == id)
-                })
-                .map(|(_, track)| job.pinned.get(&track.album_id))
-                .collect::<Option<Vec<_>>>()?;
-            pinned
-                .iter()
-                .all(|layout| valid_dirs.contains(&layout.album_root))
-                .then(|| {
-                    pinned
-                        .first()
-                        .copied()
-                        .or_else(|| job.pinned.values().next())
-                        .map(|layout| layout.album_root.clone())
-                })
-                .flatten()
+fn should_plan_assets(start: &RunTask, job: &Job) -> bool {
+    start.only_file.is_none()
+        || !start.audio.is_empty()
+        || start.only_file.is_some_and(|id| {
+            matches!(
+                job.extras.get(&id),
+                Some(Extra::Artwork { .. } | Extra::Booklet { .. })
+            )
         })
 }
 
@@ -268,15 +244,7 @@ fn start_candidate(
         replacement: job.approved_replacement.take(),
         mode,
     };
-    if start.only_file.is_none()
-        || !start.audio.is_empty()
-        || start.only_file.is_some_and(|id| {
-            matches!(
-                job.extras.get(&id),
-                Some(Extra::Artwork { .. } | Extra::Booklet { .. })
-            )
-        })
-    {
+    if should_plan_assets(&start, job) {
         plan_assets(job, &start);
     }
     Some(start)
@@ -289,28 +257,29 @@ pub(in crate::queue) fn write_destinations(
 ) -> Vec<PathBuf> {
     let mut destinations = BTreeSet::new();
     if let Some(plan) = &job.plan {
-        for index in audio {
-            destinations.insert(
-                job.pinned
-                    .get(&plan.tracks[*index].album_id)
-                    .map_or(root, |layout| layout.album_root.as_path())
-                    .to_owned(),
-            );
+        for &index in audio {
+            if let Some(track) = plan.tracks.get(index) {
+                destinations.insert(
+                    job.pinned
+                        .get(&track.album_id)
+                        .map_or(root, |layout| layout.album_root.as_path())
+                        .to_owned(),
+                );
+            }
         }
         for (id, extra) in &job.extras {
             if job.only_file.is_some_and(|selected| selected != *id)
                 || !job
-                    .dto
-                    .files
-                    .iter()
-                    .any(|file| file.id == *id && file.status != Status::Completed)
+                    .file(*id)
+                    .is_some_and(|file| file.status != Status::Completed)
             {
                 continue;
             }
             let path = match extra {
-                Extra::Artwork { track, .. } | Extra::Booklet { track, .. } => job
-                    .pinned
-                    .get(&plan.tracks[*track].album_id)
+                Extra::Artwork { track, .. } | Extra::Booklet { track, .. } => plan
+                    .tracks
+                    .get(*track)
+                    .and_then(|t| job.pinned.get(&t.album_id))
                     .map_or(root, |layout| layout.album_root.as_path()),
                 Extra::Lyrics { audio, .. } => audio.parent().unwrap_or(root),
                 Extra::Playlist => job

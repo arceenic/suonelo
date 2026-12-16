@@ -1,7 +1,8 @@
 use super::dto::{PlayerCheckpoint, PlayerEvent, PlayerGainAck, PlayerSnapshot};
+use super::error::PlayerError;
 use super::{Cmd, Player, emit_event};
 use crate::app::App;
-use crate::error::{AppError, Result};
+use crate::error::Result;
 use crate::storage::SettingsPatch;
 use std::sync::atomic::Ordering;
 
@@ -38,7 +39,7 @@ impl Player {
             .shared
             .worker
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("player worker mutex poisoned")
             .is_some();
         if active {
             let _ = self.stop();
@@ -51,7 +52,7 @@ impl Player {
             .shared
             .snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .expect("player snapshot mutex poisoned");
         g.checkpoint()
     }
 
@@ -61,18 +62,13 @@ impl Player {
             .shared
             .snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("player snapshot mutex poisoned")
             .index;
         if pos >= 3_000 || idx == 0 {
             self.seek(0)
         } else {
             self.dispatch(|reply| Cmd::Step { delta: -1, reply })
         }
-    }
-
-    #[cfg(test)]
-    pub fn set_volume(&self, app: Option<&App>, volume: f32) -> Result<PlayerSnapshot> {
-        self.set_volume_with_persist(app, volume, true)
     }
 
     pub fn set_volume_with_persist(
@@ -89,7 +85,7 @@ impl Player {
             .shared
             .snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("player snapshot mutex poisoned")
             .publish();
         if persist {
             emit_event(&self.shared, PlayerEvent::Snapshot(Box::new(snap.clone())));
@@ -99,7 +95,7 @@ impl Player {
 
     pub fn set_transient_volume(&self, volume: f32) -> Result<PlayerGainAck> {
         if !volume.is_finite() {
-            return Err(AppError::invalid("player", "Enter a finite volume level."));
+            return Err(PlayerError::Invalid("Enter a finite volume level.").into());
         }
         let clamped = volume.clamp(0.0, 1.0);
         self.shared
@@ -112,7 +108,7 @@ impl Player {
                 .shared
                 .live_volume
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .expect("player live volume mutex poisoned");
             let effective = if live.as_ref().is_some_and(|s| s.unity_gain) {
                 1.0
             } else {
@@ -128,7 +124,7 @@ impl Player {
                 .shared
                 .snapshot
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .expect("player snapshot mutex poisoned");
             g.volume = clamped;
             PlayerGainAck {
                 generation: g.generation,
@@ -183,4 +179,18 @@ fn persist_settings(
     app.storage.save_settings(&next)?;
     state.settings = next;
     Ok(())
+}
+
+#[cfg(test)]
+mod test_api {
+    use super::Player;
+    use crate::app::App;
+    use crate::error::Result;
+    use crate::player::dto::PlayerSnapshot;
+
+    impl Player {
+        pub fn set_volume(&self, app: Option<&App>, volume: f32) -> Result<PlayerSnapshot> {
+            self.set_volume_with_persist(app, volume, true)
+        }
+    }
 }

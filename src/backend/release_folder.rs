@@ -1,61 +1,130 @@
 use crate::error::{AppError, Result};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
     pub path: PathBuf,
     pub root: PathBuf,
 }
 
+#[derive(Debug)]
 pub struct VerifiedFolder {
     pub path: PathBuf,
     pub evidence: Evidence,
+}
+
+#[cfg(target_os = "linux")]
+type RootKey = PathBuf;
+#[cfg(not(target_os = "linux"))]
+type RootKey = String;
+
+fn root_key(root: &Path) -> RootKey {
+    #[cfg(target_os = "linux")]
+    {
+        root.to_path_buf()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::platform::paths::case_folded_key(root)
+    }
 }
 
 fn unavailable(message: &str) -> AppError {
     AppError::invalid("queue", message)
 }
 
-/// Each folder needs its own verified saved file and recorded layout.
-fn resolve(evidence: Vec<Evidence>) -> Vec<VerifiedFolder> {
-    let mut roots = BTreeMap::new();
-    for evidence in evidence {
-        let Some(root) = verify(&evidence) else {
+fn canonical_root(
+    cache: &mut HashMap<PathBuf, Option<(PathBuf, RootKey)>>,
+    raw_root: &Path,
+) -> Option<(PathBuf, RootKey)> {
+    if let Some(cached) = cache.get(raw_root) {
+        return cached.clone();
+    }
+    let resolved = dunce::canonicalize(raw_root)
+        .ok()
+        .filter(|root| fs::metadata(root).is_ok_and(|meta| meta.is_dir()))
+        .map(|root| {
+            let key = root_key(&root);
+            (root, key)
+        });
+    cache.insert(raw_root.to_path_buf(), resolved.clone());
+    resolved
+}
+
+fn verify_file_in_root(raw_path: &Path, canonical_root: &Path) -> bool {
+    let Ok(file) = dunce::canonicalize(raw_path) else {
+        return false;
+    };
+    fs::metadata(&file).is_ok_and(|meta| meta.is_file()) && file.starts_with(canonical_root)
+}
+
+/// Selects the unique verified release folder for a queue item, short-circuiting
+/// redundant file stats once a root is verified or a second distinct root is found.
+pub fn select(evidence: Vec<Evidence>) -> Result<VerifiedFolder> {
+    let mut cache = HashMap::new();
+    let mut selected: Option<(RootKey, VerifiedFolder)> = None;
+    for entry in evidence {
+        let Some((root, key)) = canonical_root(&mut cache, &entry.root) else {
             continue;
         };
-        #[cfg(target_os = "linux")]
-        let key = root.clone();
-        #[cfg(not(target_os = "linux"))]
-        let key = crate::platform::paths::case_folded_key(&root);
-        roots.entry(key).or_insert(VerifiedFolder {
-            path: root,
-            evidence,
-        });
-    }
-    roots.into_values().collect()
-}
-
-fn verify(evidence: &Evidence) -> Option<PathBuf> {
-    let root = dunce::canonicalize(&evidence.root).ok()?;
-    let file = dunce::canonicalize(&evidence.path).ok()?;
-    (root.is_dir() && file.is_file() && file.starts_with(&root)).then_some(root)
-}
-
-pub fn select(evidence: Vec<Evidence>) -> Result<VerifiedFolder> {
-    let folders = resolve(evidence);
-    let [folder] = folders.try_into().map_err(|folders: Vec<VerifiedFolder>| {
-        if folders.is_empty() {
-            unavailable("No verified output folder is available for this release.")
-        } else {
-            unavailable("This row contains multiple saved release folders.")
+        if selected
+            .as_ref()
+            .is_some_and(|(existing_key, _)| existing_key == &key)
+        {
+            continue;
         }
-    })?;
-    Ok(folder)
+        if !verify_file_in_root(&entry.path, &root) {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(unavailable(
+                "This row contains multiple saved release folders.",
+            ));
+        }
+        selected = Some((
+            key,
+            VerifiedFolder {
+                path: root,
+                evidence: entry,
+            },
+        ));
+    }
+    selected
+        .map(|(_, folder)| folder)
+        .ok_or_else(|| unavailable("No verified output folder is available for this release."))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn resolve(evidence: Vec<Evidence>) -> Vec<VerifiedFolder> {
+        let mut cache = HashMap::new();
+        let mut roots = BTreeMap::new();
+        for entry in evidence {
+            let Some((root, key)) = canonical_root(&mut cache, &entry.root) else {
+                continue;
+            };
+            if roots.contains_key(&key) {
+                continue;
+            }
+            if verify_file_in_root(&entry.path, &root) {
+                roots.insert(
+                    key,
+                    VerifiedFolder {
+                        path: root,
+                        evidence: entry,
+                    },
+                );
+            }
+        }
+        roots.into_values().collect()
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -138,6 +207,33 @@ mod tests {
             assert!(resolve(vec![Evidence { path, root }]).is_empty());
         }
     }
+
+    #[test]
+    fn select_skips_missing_first_entry_and_picks_subsequent_valid_witness() {
+        let temp = tempfile::tempdir().unwrap();
+        let album = temp.path().join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        let present = album.join("02.flac");
+        std::fs::write(&present, b"audio").unwrap();
+        let chosen = select(vec![
+            Evidence {
+                path: album.join("01-missing.flac"),
+                root: album.clone(),
+            },
+            Evidence {
+                path: present.clone(),
+                root: album.clone(),
+            },
+            Evidence {
+                path: album.join("03-also-missing.flac"),
+                root: album.clone(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(chosen.evidence.path, present);
+        assert_eq!(chosen.path, dunce::canonicalize(&album).unwrap());
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "opens Explorer; run explicitly in an isolated native smoke session"]

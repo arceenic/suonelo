@@ -12,6 +12,7 @@ pub(super) fn wait(
         return Ok(false);
     }
     let handles = [control.event(), device];
+    // SAFETY: Both `control.event()` and `device` are valid Win32 event handles for the call duration.
     let result = unsafe { WaitForMultipleObjects(&handles, false, 1000) };
     if cancel.load(Ordering::Acquire) || result == WAIT_OBJECT_0 {
         return Ok(false);
@@ -32,9 +33,11 @@ mod tests {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
     #[test]
     fn control_interrupts_native_wait_without_device_signal_and_wins_ties() {
-        let device = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        // SAFETY: Test-local unnamed auto-reset Win32 event closed at the end of the test.
+        let device = unsafe { CreateEventW(None, false, false, None) }.expect("create test event");
         let control = Arc::new(ControlSignal::new());
         let other = control.clone();
         let worker = std::thread::spawn(move || {
@@ -42,13 +45,15 @@ mod tests {
             other.interrupt();
         });
         let start = Instant::now();
-        assert!(!wait(&control, device, &control.cancelled).unwrap());
+        assert!(!wait(&control, device, &control.cancelled).expect("wait interrupted"));
         assert!(start.elapsed() < Duration::from_millis(250));
-        worker.join().unwrap();
-        unsafe { SetEvent(device) }.unwrap();
-        assert!(!wait(&control, device, &control.cancelled).unwrap());
+        worker.join().expect("interrupt worker");
+        // SAFETY: `device` is a valid event handle owned by this test.
+        unsafe { SetEvent(device) }.expect("signal test event");
+        assert!(!wait(&control, device, &control.cancelled).expect("wait stale event"));
         control.arm();
-        assert!(wait(&control, device, &control.cancelled).unwrap());
-        unsafe { CloseHandle(device) }.unwrap();
+        assert!(wait(&control, device, &control.cancelled).expect("wait armed event"));
+        // SAFETY: `device` is closed once after all waits finish.
+        unsafe { CloseHandle(device) }.expect("close test event");
     }
 }

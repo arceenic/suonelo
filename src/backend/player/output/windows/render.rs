@@ -2,30 +2,15 @@ use super::{ComGuard, PcmTarget, wa};
 use crate::player::control::ControlSignal;
 use crate::player::output::measurement::ContentTimeline;
 use crate::player::output::processing::RenderProcessor;
-use crate::player::output::{
-    AudioFrames, AudioSink, GainPolicy, SinkMeasurement, load_volume, write_pcm_bytes,
-};
+use crate::player::output::{AudioFrames, AudioSink, SinkMeasurement, load_volume};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::WaitForSingleObject;
 
-pub(super) enum SinkMode {
-    Shared { event: HANDLE },
-    ExclusiveEvent { event: HANDLE },
-    ExclusivePull,
-}
-
-impl Drop for SinkMode {
-    fn drop(&mut self) {
-        if let Self::Shared { event } | Self::ExclusiveEvent { event } = self {
-            unsafe {
-                let _ = CloseHandle(*event);
-            }
-        }
-    }
-}
+pub(super) use buffer::SinkMode;
+use buffer::{RenderBuffer, pack_pcm_span};
 
 pub(super) struct WasapiSink {
     client: wa::IAudioClient,
@@ -47,6 +32,7 @@ pub(super) struct WasapiSink {
     control: Option<Arc<ControlSignal>>,
     processor: RenderProcessor,
     hw_volume: Option<wa::ISimpleAudioVolume>,
+    last_hw_gain_bits: Option<u32>,
     gain: Arc<AtomicU32>,
     timeline: ContentTimeline,
     timeline_valid: bool,
@@ -61,10 +47,15 @@ pub(super) struct WasapiSink {
 impl WasapiSink {
     fn clock_position(&self) -> Option<u64> {
         let clock = self.clock.as_ref()?;
+        // SAFETY: `clock` is a valid `IAudioClock` interface bound to this `IAudioClient`.
         let frequency = unsafe { clock.GetFrequency() }.ok()?;
-        let mut position = 0;
+        let mut position = 0_u64;
+        // SAFETY: `position` is a valid aligned stack `u64` out-parameter.
         unsafe { clock.GetPosition(&mut position, None) }.ok()?;
-        Some(position.saturating_mul(u64::from(self.sample_rate)) / frequency.max(1))
+        Some(
+            (u128::from(position) * u128::from(self.sample_rate) / u128::from(frequency.max(1)))
+                .min(u128::from(u64::MAX)) as u64,
+        )
     }
 
     fn record_submission(&mut self, frames: u64, padding: u64) -> Result<(), String> {
@@ -89,10 +80,10 @@ impl WasapiSink {
     }
 
     fn submit_staging(&mut self, content_frames: usize) -> Result<(), String> {
-        let pointer =
-            unsafe { self.render.GetBuffer(self.buffer_frames) }.map_err(|e| e.to_string())?;
-        let destination = unsafe { std::slice::from_raw_parts_mut(pointer, self.staging.len()) };
-        let bytes = content_frames * self.target.bytes_per_sample() * usize::from(self.channels);
+        let stride = self.target.bytes_per_sample() * usize::from(self.channels);
+        let mut buffer = RenderBuffer::acquire(&self.render, self.buffer_frames, stride)?;
+        let destination = buffer.slice_mut();
+        let bytes = content_frames * stride;
         if self.preserve {
             destination[..bytes].copy_from_slice(&self.staging[..bytes]);
         } else {
@@ -107,14 +98,14 @@ impl WasapiSink {
             );
         }
         destination[bytes..].fill(0);
-        unsafe { self.render.ReleaseBuffer(self.buffer_frames, 0) }.map_err(|e| e.to_string())?;
+        buffer.release()?;
         self.record_submission(content_frames as u64, 0)?;
         self.silence_tail = u64::from(self.buffer_frames).saturating_sub(content_frames as u64);
         self.staged_frames = 0;
         self.start()
     }
 
-    fn ready(&self, event: Option<HANDLE>, cancel: &AtomicBool) -> Result<bool, String> {
+    pub(super) fn ready(&self, event: Option<HANDLE>, cancel: &AtomicBool) -> Result<bool, String> {
         if cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -133,52 +124,69 @@ impl WasapiSink {
         Ok(!cancel.load(Ordering::Acquire))
     }
 
-    fn pack(&mut self, destination: &mut [u8], frames: AudioFrames<'_>, volume: &AtomicU32) {
-        if self.preserve {
-            write_pcm_bytes(
-                destination,
-                frames,
-                0,
-                destination.len() / (self.target.bytes_per_sample() * usize::from(self.channels)),
-                usize::from(self.channels),
-                self.target,
-                GainPolicy::Preserve.with_target(volume),
-            );
-        } else {
-            self.processor.pack(
-                destination,
-                frames,
-                usize::from(self.channels),
-                self.target,
-                if self.hw_volume.is_some() {
-                    1.0
-                } else {
-                    load_volume(volume)
-                },
-            );
-        }
+    pub(super) fn render_frames(
+        &mut self,
+        count: u32,
+        stride: usize,
+        frames: AudioFrames<'_>,
+        volume: &AtomicU32,
+    ) -> Result<(), String> {
+        let mut buffer = RenderBuffer::acquire(&self.render, count, stride)?;
+        pack_pcm_span(
+            self.preserve,
+            &mut self.processor,
+            self.hw_volume.is_some(),
+            self.channels,
+            self.target,
+            buffer.slice_mut(),
+            frames,
+            volume,
+        );
+        buffer.release()
     }
 
-    fn apply_session_gain(&self) -> Result<(), String> {
+    fn apply_session_gain(&mut self) -> Result<(), String> {
         if let Some(volume) = &self.hw_volume {
-            unsafe { volume.SetMasterVolume(load_volume(&self.gain), std::ptr::null()) }
-                .map_err(|e| e.to_string())?;
+            let level = load_volume(&self.gain);
+            let bits = level.to_bits();
+            if self.last_hw_gain_bits != Some(bits) {
+                // SAFETY: `volume` is a valid `ISimpleAudioVolume` and `level` is clamped in [0.0, 1.0].
+                unsafe { volume.SetMasterVolume(level, std::ptr::null()) }
+                    .map_err(|e| e.to_string())?;
+                self.last_hw_gain_bits = Some(bits);
+            }
         }
         Ok(())
     }
 
     fn start(&mut self) -> Result<(), String> {
         if !self.running {
+            // SAFETY: `self.client` is an initialized `IAudioClient`.
             unsafe { self.client.Start() }.map_err(|e| e.to_string())?;
             self.running = true;
             self.started = true;
         }
         Ok(())
     }
+
+    fn fade_wait(&self) {
+        match self.mode {
+            SinkMode::Shared { event } | SinkMode::ExclusiveEvent { event } => {
+                // SAFETY: `event` is a valid Win32 event handle owned by `self.mode`.
+                unsafe {
+                    let _ = WaitForSingleObject(event, 5);
+                }
+            }
+            SinkMode::ExclusivePull => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
 }
 
+// SAFETY: `WasapiSink` and its COM interfaces are created under MTA (`COINIT_MULTITHREADED`) and
+// accessed exclusively by the owning `OutputOwner` thread once constructed.
 unsafe impl Send for WasapiSink {}
 
+mod buffer;
 mod create;
 mod fade;
 mod ready;
@@ -193,6 +201,7 @@ impl AudioSink for WasapiSink {
     ) -> Result<usize, String> {
         self.write_frames(frames, volume, cancel)
     }
+
     fn fade_out(&mut self) -> Result<(), String> {
         self.fade_before_flush()
     }
@@ -200,8 +209,10 @@ impl AudioSink for WasapiSink {
     fn attach_control(&mut self, control: Arc<ControlSignal>) {
         self.control = Some(control);
     }
+
     fn attach_gain(&mut self, gain: Arc<AtomicU32>) {
         self.gain = gain;
+        self.last_hw_gain_bits = None;
     }
 
     fn measurement(&self) -> SinkMeasurement {
@@ -213,6 +224,7 @@ impl AudioSink for WasapiSink {
                     .saturating_sub(self.timeline.presented(position))
             })
             .or_else(|| {
+                // SAFETY: `self.client` is an initialized `IAudioClient`.
                 unsafe { self.client.GetCurrentPadding() }.ok().map(|n| {
                     u64::from(n).saturating_sub(self.silence_tail) + self.staged_frames as u64
                 })
@@ -233,11 +245,13 @@ impl AudioSink for WasapiSink {
 
     fn pause(&mut self) -> Result<(), String> {
         if self.running {
+            // SAFETY: `self.client` is an initialized `IAudioClient`.
             unsafe { self.client.Stop() }.map_err(|e| e.to_string())?;
             self.running = false;
         }
         Ok(())
     }
+
     fn resume(&mut self) -> Result<(), String> {
         self.apply_session_gain()?;
         if self.started {
@@ -245,8 +259,10 @@ impl AudioSink for WasapiSink {
         }
         Ok(())
     }
+
     fn flush(&mut self) -> Result<(), String> {
         self.pause()?;
+        // SAFETY: `self.client` is stopped and initialized before calling `Reset`.
         unsafe { self.client.Reset() }.map_err(|e| e.to_string())?;
         self.staged_frames = 0;
         self.submitted = 0;
@@ -256,6 +272,7 @@ impl AudioSink for WasapiSink {
         self.starvation_observed = false;
         self.silence_tail = 0;
         self.started = false;
+        self.last_hw_gain_bits = None;
         if !self.preserve {
             self.processor.discontinuity();
         }
@@ -276,7 +293,7 @@ impl AudioSink for WasapiSink {
             }
             let event = match self.mode {
                 SinkMode::Shared { event } | SinkMode::ExclusiveEvent { event } => Some(event),
-                _ => None,
+                SinkMode::ExclusivePull => None,
             };
             if !self.ready(event, cancel)? {
                 break;
@@ -290,19 +307,9 @@ impl AudioSink for WasapiSink {
     }
 }
 
-impl WasapiSink {
-    fn fade_wait(&self) {
-        match self.mode {
-            SinkMode::Shared { event } | SinkMode::ExclusiveEvent { event } => unsafe {
-                let _ = WaitForSingleObject(event, 5);
-            },
-            SinkMode::ExclusivePull => std::thread::sleep(Duration::from_millis(1)),
-        }
-    }
-}
-
 impl Drop for WasapiSink {
     fn drop(&mut self) {
+        // SAFETY: Best-effort stop before releasing COM interfaces.
         unsafe {
             let _ = self.client.Stop();
         }

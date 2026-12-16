@@ -1,24 +1,30 @@
+mod bitstream;
+mod crc;
+mod decoder;
 mod encoder;
+mod frame_enc;
+mod lpc_kernels;
 mod lpc_simd;
-mod rice;
 #[cfg(test)]
 mod resource_test;
+mod rice;
+mod subframe_dec;
 #[cfg(test)]
 mod tests;
 
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Read},
+    io,
     path::Path,
     time::{Duration, Instant},
 };
 
-use decibri_decode::{DecodeError, FlacStreamDecoder, FlacStreamInfo, StreamSource};
 use md5::{Digest, Md5};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::MediaError;
+use decoder::{FlacReader, StreamInfo, hash_interleaved_pcm};
 
 pub(super) const CODEC_DEADLINE: Duration = Duration::from_secs(1_800);
 pub(super) const STREAMINFO_PREFIX: [u8; 8] = *b"fLaC\0\0\0\x22";
@@ -27,9 +33,19 @@ pub(super) const MD5_OFFSET: usize = 26;
 pub(super) const COUNT_OFFSET: usize = 21;
 pub(super) const MAX_SAMPLES: u64 = (1 << 36) - 1;
 pub(super) const READ_BUFFER_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 pub(super) const PCM_BATCH_SAMPLES: usize = 128 * 1024;
-pub(super) const MAX_FRAMES_PER_BATCH: usize = 32;
 pub(super) static CODEC_WORKERS: Semaphore = Semaphore::const_new(2);
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::media) struct EncodedFlacInfo {
+    pub(in crate::media) sample_rate: u32,
+    pub(in crate::media) channels: u8,
+    pub(in crate::media) bit_depth: u8,
+    pub(in crate::media) samples: u64,
+    pub(in crate::media) checksum: [u8; 16],
+    pub(in crate::media) audio_offset: u64,
+}
 
 pub(super) struct Work<'a> {
     cancel: &'a CancellationToken,
@@ -56,6 +72,13 @@ pub(super) async fn run(
     cancel: &CancellationToken,
     work: impl FnOnce(Work<'_>) -> Result<(), MediaError> + Send + 'static,
 ) -> Result<(), MediaError> {
+    run_value(cancel, work).await
+}
+
+async fn run_value<T: Send + 'static>(
+    cancel: &CancellationToken,
+    work: impl FnOnce(Work<'_>) -> Result<T, MediaError> + Send + 'static,
+) -> Result<T, MediaError> {
     let permit = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(MediaError::cancelled()),
@@ -75,26 +98,18 @@ pub(super) async fn run(
     .await
 }
 
-pub(in crate::media) async fn encode(
+pub(in crate::media) async fn encode_with_padding(
     input: &Path,
     output: &Path,
+    padding_bytes: usize,
     cancel: &CancellationToken,
-) -> Result<(), MediaError> {
+) -> Result<EncodedFlacInfo, MediaError> {
     let input = input.to_owned();
     let output = output.to_owned();
-    run(cancel, move |work| encoder::encode_file(&input, &output, &work)).await
-}
-
-// Retained for scripts/measure-flac.ps1 and codec::tests reference parity.
-#[cfg(test)]
-pub(super) async fn repair(
-    input: &Path,
-    output: &Path,
-    cancel: &CancellationToken,
-) -> Result<(), MediaError> {
-    let input = input.to_owned();
-    let output = output.to_owned();
-    run(cancel, move |work| repair_file(&input, &output, work)).await
+    run_value(cancel, move |work| {
+        encoder::encode_file_with_padding(&input, &output, padding_bytes, &work)
+    })
+    .await
 }
 
 pub(in crate::media) fn verify_sync(path: &Path) -> Result<(), MediaError> {
@@ -117,39 +132,6 @@ pub(in crate::media) async fn verify(
         scan(&mut file, &work, true).map(|_| ())
     })
     .await
-}
-
-#[cfg(test)]
-fn repair_file(input: &Path, output: &Path, work: Work<'_>) -> Result<(), MediaError> {
-    use std::{fs::OpenOptions, io::{Seek, SeekFrom, Write}};
-    let input_path = input.canonicalize().map_err(MediaError::disk)?;
-    let output_path = output.canonicalize().map_err(MediaError::disk)?;
-    if input_path == output_path {
-        return Err(invalid(false, "A separate repair stage is required."));
-    }
-    let mut source = File::open(input_path).map_err(MediaError::disk)?;
-    let mut stage = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(output_path)
-        .map_err(MediaError::disk)?;
-    let mut bytes = [0; 64 * 1024];
-    loop {
-        work.check()?;
-        let count = source.read(&mut bytes).map_err(MediaError::disk)?;
-        if count == 0 {
-            break;
-        }
-        stage.write_all(&bytes[..count]).map_err(MediaError::disk)?;
-    }
-    stage.rewind().map_err(MediaError::disk)?;
-    let prefix = scan(&mut stage, &work, false)?;
-    work.check()?;
-    stage.seek(SeekFrom::Start(COUNT_OFFSET as u64)).map_err(MediaError::disk)?;
-    stage.write_all(&prefix[COUNT_OFFSET..]).map_err(MediaError::disk)?;
-    stage.flush().map_err(MediaError::disk)?;
-    work.check()
 }
 
 pub(super) fn invalid(verification: bool, detail: impl std::fmt::Display) -> MediaError {
@@ -182,23 +164,10 @@ pub(super) fn set_sample_count(prefix: &mut [u8; STREAMINFO_SIZE], count: u64) {
     prefix[COUNT_OFFSET + 1..MD5_OFFSET].copy_from_slice(&bytes[4..]);
 }
 
-pub(super) fn decoder_batch(data: &[u8], frame_budget: usize) -> &[u8] {
-    let end = data
-        .windows(2)
-        .enumerate()
-        .filter_map(|(offset, bytes)| {
-            (bytes[0] == 0xff && bytes[1] & 0xfe == 0xf8).then_some(offset)
-        })
-        .nth(frame_budget)
-        .unwrap_or(data.len());
-    &data[..end]
-}
-
-pub(super) fn parse_streaminfo_prefix(
+fn parse_streaminfo_prefix(
     prefix: &[u8; STREAMINFO_SIZE],
     verification: bool,
-) -> Result<FlacStreamInfo, MediaError> {
-    let decode_error = |error: DecodeError| invalid(verification, error);
+) -> Result<StreamInfo, MediaError> {
     let mut marker = [0; 8];
     marker.copy_from_slice(&prefix[..8]);
     marker[4] &= 0x7f;
@@ -208,7 +177,7 @@ pub(super) fn parse_streaminfo_prefix(
             "The FLAC STREAMINFO block is missing or invalid.",
         ));
     }
-    let info = FlacStreamInfo::from_block(&prefix[8..]).map_err(decode_error)?;
+    let info = StreamInfo::from_block(&prefix[8..]).map_err(|msg| invalid(verification, msg))?;
     if info.bits_per_sample > 24 {
         return Err(invalid(
             verification,
@@ -221,58 +190,131 @@ pub(super) fn parse_streaminfo_prefix(
     Ok(info)
 }
 
-fn scan_hash_samples(samples: &mut Vec<f32>, scale: f32, width: usize, pcm: &mut Vec<u8>, hasher: &mut Md5) {
-    pcm.clear();
-    for sample in samples.drain(..) {
-        pcm.extend_from_slice(&((sample * scale) as i32).to_le_bytes()[..width]);
-    }
-    hasher.update(pcm);
-}
-
 fn scan(
     file: &mut File,
     work: &Work<'_>,
     verification: bool,
 ) -> Result<[u8; STREAMINFO_SIZE], MediaError> {
-    let decode_error = |error: DecodeError| invalid(verification, error);
-    let mut file = BufReader::with_capacity(READ_BUFFER_BYTES, file);
-    let mut prefix = [0; STREAMINFO_SIZE];
-    file.read_exact(&mut prefix).map_err(|e| io_error(e, verification))?;
-    let info = parse_streaminfo_prefix(&prefix, verification)?;
-    let mut decoder_header = prefix;
-    set_sample_count(&mut decoder_header, 0);
-    let mut decoder = FlacStreamDecoder::new();
-    decoder.push(&decoder_header).map_err(decode_error)?;
-    let (scale, width) = ((1u32 << (info.bits_per_sample - 1)) as f32, usize::from(info.bits_per_sample.div_ceil(8)));
-    let max_frame = usize::from(info.max_block_size) * usize::from(info.spec.channels);
-    let frame_budget = (PCM_BATCH_SAMPLES / max_frame).clamp(1, MAX_FRAMES_PER_BATCH);
-    let (mut samples, mut hasher, mut count, mut pcm) = (Vec::new(), Md5::new(), 0u64, Vec::new());
-    loop {
-        work.check()?;
-        let data = file.fill_buf().map_err(MediaError::disk)?;
-        if data.is_empty() { break; }
-        let consumed = decoder.push(decoder_batch(data, frame_budget)).map_err(decode_error)?;
-        let frames = decoder.pull(&mut samples, usize::MAX).map_err(decode_error)?;
-        if consumed == 0 && frames == 0 {
-            return Err(invalid(verification, "The FLAC decoder stopped before the end of the stream."));
-        }
-        file.consume(consumed);
-        count += frames as u64;
+    let (mut flac, mut prefix, info, _) = FlacReader::open(file, false, verification, work)?;
+    let channels = usize::from(info.channels);
+    let width = usize::from(info.bits_per_sample.div_ceil(8));
+    let mut dec_chans: Vec<Vec<i32>> = (0..channels)
+        .map(|_| Vec::with_capacity(usize::from(info.max_block_size)))
+        .collect();
+    let mut md5_stage = Vec::with_capacity(usize::from(info.max_block_size) * channels * width);
+    let mut hasher = Md5::new();
+    let mut count = 0u64;
+    while let Some(got) = flac.read_frame(&mut dec_chans, work)? {
+        count += got as u64;
         if count > MAX_SAMPLES || info.total_samples.is_some_and(|expected| count > expected) {
-            return Err(invalid(verification, "The FLAC sample count does not match its header."));
+            return Err(invalid(
+                verification,
+                "The FLAC sample count does not match its header.",
+            ));
         }
-        scan_hash_samples(&mut samples, scale, width, &mut pcm, &mut hasher);
+        hash_interleaved_pcm(
+            &dec_chans,
+            channels,
+            got,
+            width,
+            &mut md5_stage,
+            &mut hasher,
+        );
     }
     work.check()?;
-    let remaining = decoder.finish(&mut samples).map_err(decode_error)?;
-    if remaining != 0 || count == 0 || info.total_samples.is_some_and(|expected| count != expected) {
-        return Err(invalid(verification, "The FLAC sample count does not match its header."));
+    if count == 0 || info.total_samples.is_some_and(|expected| count != expected) {
+        return Err(invalid(
+            verification,
+            "The FLAC sample count does not match its header.",
+        ));
     }
     let digest: [u8; 16] = hasher.finalize().into();
     if digest == [0; 16] || info.md5.is_some_and(|expected| digest != expected) {
-        return Err(invalid(verification, "The FLAC PCM checksum does not match."));
+        return Err(invalid(
+            verification,
+            "The FLAC PCM checksum does not match.",
+        ));
     }
     set_sample_count(&mut prefix, count);
     prefix[MD5_OFFSET..].copy_from_slice(&digest);
     Ok(prefix)
+}
+
+#[cfg(test)]
+pub(in crate::media) async fn encode(
+    input: &Path,
+    output: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), MediaError> {
+    let input = input.to_owned();
+    let output = output.to_owned();
+    run(cancel, move |work| {
+        encoder::encode_file_with_padding(&input, &output, 0, &work).map(|_| ())
+    })
+    .await
+}
+
+#[cfg(test)]
+// Retained for scripts/tests/measure-flac.ps1 and codec::tests reference parity.
+pub(super) async fn repair(
+    input: &Path,
+    output: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), MediaError> {
+    let input = input.to_owned();
+    let output = output.to_owned();
+    run(cancel, move |work| repair_file(&input, &output, work)).await
+}
+
+#[cfg(test)]
+fn repair_file(input: &Path, output: &Path, work: Work<'_>) -> Result<(), MediaError> {
+    use std::{
+        fs::OpenOptions,
+        io::{Read, Seek, SeekFrom, Write},
+    };
+    let input_path = input.canonicalize().map_err(MediaError::disk)?;
+    let output_path = output.canonicalize().map_err(MediaError::disk)?;
+    if input_path == output_path {
+        return Err(invalid(false, "A separate repair stage is required."));
+    }
+    let mut source = File::open(input_path).map_err(MediaError::disk)?;
+    let mut stage = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(output_path)
+        .map_err(MediaError::disk)?;
+    let mut bytes = [0; 64 * 1024];
+    loop {
+        work.check()?;
+        let count = source.read(&mut bytes).map_err(MediaError::disk)?;
+        if count == 0 {
+            break;
+        }
+        stage.write_all(&bytes[..count]).map_err(MediaError::disk)?;
+    }
+    stage.rewind().map_err(MediaError::disk)?;
+    let prefix = scan(&mut stage, &work, false)?;
+    work.check()?;
+    stage
+        .seek(SeekFrom::Start(COUNT_OFFSET as u64))
+        .map_err(MediaError::disk)?;
+    stage
+        .write_all(&prefix[COUNT_OFFSET..])
+        .map_err(MediaError::disk)?;
+    stage.flush().map_err(MediaError::disk)?;
+    work.check()
+}
+
+#[cfg(test)]
+pub(super) fn decoder_batch(data: &[u8], frame_budget: usize) -> &[u8] {
+    let end = data
+        .windows(2)
+        .enumerate()
+        .filter_map(|(offset, bytes)| {
+            (bytes[0] == 0xff && bytes[1] & 0xfe == 0xf8).then_some(offset)
+        })
+        .nth(frame_budget)
+        .unwrap_or(data.len());
+    &data[..end]
 }

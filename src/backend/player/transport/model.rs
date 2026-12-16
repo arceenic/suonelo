@@ -51,7 +51,7 @@ pub(super) fn sample_to_ms(sample: u64, rate: u32) -> u64 {
     if rate == 0 {
         0
     } else {
-        (sample * 1_000) / u64::from(rate)
+        ((u128::from(sample) * 1_000) / u128::from(rate)).min(u128::from(u64::MAX)) as u64
     }
 }
 

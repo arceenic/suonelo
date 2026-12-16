@@ -1,0 +1,47 @@
+{
+  "fill": {
+    "solid": "srgb:0.96078,0.94510,0.90196,1.00000"
+  },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": {
+        "solid": "srgb:0.16863,0.18824,0.17255,1.00000"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "mark-light.svg",
+          "name": "suonelo-mark",
+          "image-name-specializations": [
+            {
+              "appearance": "dark",
+              "value": "mark-dark.svg"
+            },
+            {
+              "appearance": "tinted",
+              "value": "mark-mono.svg"
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.25
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.2
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

@@ -1,5 +1,5 @@
 use super::{Phase, Queue};
-use crate::app::App;
+use crate::{app::App, storage::DownloadMode};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -21,6 +21,7 @@ pub(super) enum WakeReason {
     Admission,
     Cooldown,
 }
+
 pub(super) struct Deadline {
     pub at: Instant,
     pub reason: WakeReason,
@@ -38,9 +39,18 @@ impl WakeCounters {
     }
 }
 
+#[cfg(test)]
 pub(super) fn next(app: &App, queue: &Queue, interval: Duration) -> Option<Deadline> {
+    next_at(app, queue, interval, Instant::now())
+}
+
+pub(super) fn next_at(
+    app: &App,
+    queue: &Queue,
+    interval: Duration,
+    now: Instant,
+) -> Option<Deadline> {
     app.lifecycle.admission()?;
-    let now = Instant::now();
     let mut deadlines = Vec::with_capacity(4);
     if !queue.user_paused
         && !queue.suspended
@@ -56,31 +66,19 @@ pub(super) fn next(app: &App, queue: &Queue, interval: Duration) -> Option<Deadl
             at: now + Duration::from_millis(200),
             reason: WakeReason::Active,
         });
-    } else if queue.bytes_per_second > 0 || app.meter.has_pending() || !queue.rate.is_empty() {
+    } else if queue.bytes_per_second > 0 || !queue.rate.is_empty() {
         deadlines.push(Deadline {
             at: now + Duration::from_millis(200),
             reason: WakeReason::MeterDecay,
         });
-    } else if app.meter.park() {
+    } else if app.meter.has_pending() || app.meter.park() {
         deadlines.push(Deadline {
             at: now,
             reason: WakeReason::MeterDecay,
         });
     }
-    if !queue.user_paused
-        && !queue.suspended
-        && queue
-            .jobs
-            .values()
-            .any(|job| job.phase == Phase::Eligible && !job.running)
-        && let Some(last) = queue.last_start
-        && let Some(at) = last.checked_add(interval)
-        && at > now
-    {
-        deadlines.push(Deadline {
-            at,
-            reason: WakeReason::Admission,
-        });
+    if let Some(deadline) = admission_deadline(queue, interval, now) {
+        deadlines.push(deadline);
     }
     if let Some(at) = app.qobuz.recovery().next_deadline() {
         deadlines.push(Deadline {
@@ -89,4 +87,27 @@ pub(super) fn next(app: &App, queue: &Queue, interval: Duration) -> Option<Deadl
         });
     }
     deadlines.into_iter().min_by_key(|deadline| deadline.at)
+}
+
+fn admission_deadline(queue: &Queue, interval: Duration, now: Instant) -> Option<Deadline> {
+    if queue.user_paused || queue.suspended {
+        return None;
+    }
+    let sequential = queue.effective_mode == DownloadMode::Sequential;
+    if sequential && !queue.admitted.is_empty() {
+        return None;
+    }
+    let has_eligible = queue
+        .jobs
+        .values()
+        .any(|job| job.phase == Phase::Eligible && !job.running && !job.suspended);
+    if !has_eligible {
+        return None;
+    }
+    let last = queue.last_start?;
+    let at = last.checked_add(interval)?;
+    (at > now).then_some(Deadline {
+        at,
+        reason: WakeReason::Admission,
+    })
 }

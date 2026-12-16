@@ -118,7 +118,8 @@ async fn legacy_low_res_cached_feeds_promote_to_detail_artwork_across_explore_ta
     let (_directory, app, _) = app();
     let mut album = crate::explore::tests::sample_album("a-legacy", "Legacy Album");
     album.artwork = Some("https://static.qobuz.com/images/covers/qy/ts/cover_230.jpg".into());
-    album.detail_artwork = Some("https://static.qobuz.com/images/covers/qy/ts/cover_600.jpg".into());
+    album.detail_artwork =
+        Some("https://static.qobuz.com/images/covers/qy/ts/cover_600.jpg".into());
     for category in [
         ExploreCategory::NewReleases,
         ExploreCategory::Essentials,

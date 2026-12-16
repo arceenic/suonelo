@@ -57,16 +57,25 @@ pub(crate) fn respond(app: &Arc<App>, request: Request<Vec<u8>>) -> Response<Vec
     if request.method() != tauri::http::Method::GET || request.uri().query().is_some() {
         return missing();
     }
-    let path: Vec<&str> = request
+    let mut parts = request
         .uri()
         .path()
         .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    if path.len() != 5 || !valid_hash(path[0]) || !valid_hash(path[2]) || !valid_hash(path[3]) {
+        .filter(|part| !part.is_empty());
+    let (Some(sess), Some(epoch_s), Some(src), Some(rev), Some(width_s), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return missing();
+    };
+    if !valid_hash(sess) || !valid_hash(src) || !valid_hash(rev) {
         return missing();
     }
-    let (Ok(epoch), Ok(width)) = (path[1].parse::<u64>(), path[4].parse::<u32>()) else {
+    let (Ok(epoch), Ok(width)) = (epoch_s.parse::<u64>(), width_s.parse::<u32>()) else {
         return missing();
     };
     let account = {
@@ -74,7 +83,7 @@ pub(crate) fn respond(app: &Arc<App>, request: Request<Vec<u8>>) -> Response<Vec
         if state.closing
             || state.account.is_none()
             || state.account_epoch != epoch
-            || state.explore.artwork_session() != path[0]
+            || state.explore.artwork_session() != sess
         {
             return missing();
         }
@@ -83,15 +92,14 @@ pub(crate) fn respond(app: &Arc<App>, request: Request<Vec<u8>>) -> Response<Vec
         };
         account
     };
-    let Some(bytes) = artwork_store::read_jpeg(&app.storage, &account, path[2], path[3], width)
-    else {
+    let Some(bytes) = artwork_store::read_jpeg(&app.storage, &account, src, rev, width) else {
         return missing();
     };
     // Recheck after waiting for SQLite; account changes invalidate even an already resolved URL.
     let state = app.state();
     if state.closing
         || state.account_epoch != epoch
-        || state.explore.artwork_session() != path[0]
+        || state.explore.artwork_session() != sess
         || state.fingerprint.as_deref() != Some(account.as_str())
     {
         return missing();

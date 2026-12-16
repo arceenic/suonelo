@@ -48,12 +48,11 @@ impl PresentationLedger {
             .and_then(|frame| self.segments.iter().rev().find(|s| frame >= s.marker))
             .unwrap_or_else(|| self.segments.front().expect("active content segment"));
         let source = presented.map(|frame| {
-            let position = segment.origin.saturating_add(
-                frame
-                    .saturating_sub(segment.marker)
-                    .saturating_mul(u64::from(segment.rate))
-                    / u64::from(device_rate.max(1)),
-            );
+            let delta = ((u128::from(frame.saturating_sub(segment.marker))
+                * u128::from(segment.rate))
+                / u128::from(device_rate.max(1)))
+            .min(u128::from(u64::MAX)) as u64;
+            let position = segment.origin.saturating_add(delta);
             segment.total.map_or(position, |total| position.min(total))
         });
         (

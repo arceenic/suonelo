@@ -1,21 +1,18 @@
-use super::{
-    complete, file_error, final_size, run_file_stage, update_file, update_job, update_result,
-};
+use super::audio_finish::{finish_audio, record_audio_activity};
+use super::{file_error, final_size, run_file_stage, update_file, update_job, update_result};
 use crate::queue::{
-    Extra, FileDto, FilePhase, Status, TrackLyricsDto, TrackLyricsState,
-    dto::quality_label,
-    mark_file_unavailable,
-    planning::{fallback_sequence, lyric_file, refresh_cover_warnings},
+    Extra, FileDto, FilePhase, Job, Status, TrackLyricsState, mark_file_unavailable,
+    planning::{fallback_sequence, lyric_file},
     scheduler::RunTask,
     telemetry::{progress, transfer_context},
 };
 use crate::{
     app::App,
-    media::{ArtworkCache, AudioRequest, LyricsMode},
+    media::{ArtworkCache, AudioOutput, AudioReplacement, AudioRequest, MediaError},
     qobuz::Credentials,
-    search::activity::Credit,
 };
 use std::sync::Arc;
+
 pub(in crate::queue) async fn download_audio(
     app: &Arc<App>,
     task: &RunTask,
@@ -24,11 +21,13 @@ pub(in crate::queue) async fn download_audio(
     artwork_cache: &ArtworkCache,
     first_pass: bool,
 ) -> bool {
-    let id = task.file_id(index);
-    let track = &task.plan.tracks[index];
+    let Some(track) = task.plan.tracks.get(index) else {
+        return false;
+    };
     if task.cancel.is_cancelled() {
         return false;
     }
+    let id = task.file_id(index);
     let transfer = transfer_context(app, task, id);
     if !transfer.wait_for_media(&task.cancel).await {
         return false;
@@ -63,7 +62,7 @@ pub(in crate::queue) async fn download_audio(
     settle_audio_result(app, task, account, index, first_pass, result).await
 }
 
-pub(in crate::queue) fn append_reason(file: &mut FileDto, extra: &str) {
+pub(super) fn append_reason(file: &mut FileDto, extra: &str) {
     let previous = file
         .reason
         .take()
@@ -72,125 +71,15 @@ pub(in crate::queue) fn append_reason(file: &mut FileDto, extra: &str) {
     file.reason = Some(format!("{previous}{extra}"));
 }
 
-fn finish_audio(
-    job: &mut crate::queue::Job,
-    task: &RunTask,
-    account: &Credentials,
-    index: usize,
-    output: crate::media::AudioOutput,
-    audio_size: Option<u64>,
-) {
-    let id = task.file_id(index);
-    let track = &task.plan.tracks[index];
-
-    #[cfg(not(target_os = "macos"))]
-    let is_preview = account.access_mode.is_preview();
-    #[cfg(target_os = "macos")]
-    let is_preview = output.is_preview;
-    let quality = if is_preview {
-        "MP3 preview".into()
-    } else {
-        quality_label(&output.quality)
-    };
-    let lyrics_id = lyric_file(job, index);
-    let warning = output.warning;
-    let embedded_lyrics = embedded_lyrics(
-        task.settings.output.lyrics_mode,
-        output.lyrics_source,
-        output.lyrics_timed,
-        warning.as_ref(),
-        lyrics_id,
-    );
-    update_file(job, id, |file| {
-        complete(file, output.path.clone(), Some(quality), audio_size);
-        file.reused = output.reused;
-        file.lyrics = embedded_lyrics;
-        if let Some(warning) = &output.cover_warning {
-            append_reason(file, &warning.message);
-        }
-    });
-    if task.settings.output.download_cover_art
-        && task.settings.output.embed_cover_art
-        && !output.cover_embedded
-    {
-        job.missing_embedded.insert(index);
-        update_file(job, id, |file| {
-            append_reason(file, "Embedded artwork is missing.");
-        });
-    } else if output.cover_embedded {
-        job.missing_embedded.remove(&index);
-    }
-    let cover_dir = output.layout.cover_dir.clone().unwrap_or_default();
-    let cover_key = (track.album_id.clone(), cover_dir);
-    if output.cover_path.is_none()
-        && let Some(warning) = output.cover_warning
-    {
-        job.artwork_failures.insert(cover_key, warning);
-    } else {
-        job.artwork_failures.remove(&cover_key);
-    }
-    job.paths.insert(index, output.path.clone());
-    job.pinned.insert(track.album_id.clone(), output.layout);
-    refresh_cover_warnings(job, &task.plan, &track.album_id);
-    if let Some(lyrics_id) = lyrics_id {
-        job.extras.insert(
-            lyrics_id,
-            Extra::Lyrics {
-                track: index,
-                audio: output.path,
-            },
-        );
-    }
-}
-
-fn embedded_lyrics(
-    mode: LyricsMode,
-    source: Option<crate::qobuz::LyricsSource>,
-    timed: Option<bool>,
-    warning: Option<&crate::media::MediaError>,
-    lyrics_id: Option<u64>,
-) -> Option<TrackLyricsDto> {
-    match mode {
-        LyricsMode::Off => None,
-        LyricsMode::External => Some(TrackLyricsDto::pending(lyrics_id)),
-        LyricsMode::Embed => Some(match source {
-            Some(source) => TrackLyricsDto {
-                state: TrackLyricsState::Ready,
-                file_id: None,
-                path: None,
-                source: Some(source),
-                timed,
-                reason: None,
-            },
-            None => match warning {
-                Some(warn) if warn.code != "lyrics_unavailable" => TrackLyricsDto {
-                    state: TrackLyricsState::Failed,
-                    file_id: None,
-                    path: None,
-                    source: None,
-                    timed: None,
-                    reason: Some(warn.message.clone()),
-                },
-                _ => TrackLyricsDto {
-                    state: TrackLyricsState::Unavailable,
-                    file_id: None,
-                    path: None,
-                    source: None,
-                    timed: None,
-                    reason: Some("Lyrics unavailable".into()),
-                },
-            },
-        }),
-    }
-}
-
 fn prepare_audio_row(
     app: &App,
     task: &RunTask,
     index: usize,
 ) -> (Option<crate::media::ReleaseLayout>, Option<String>) {
     let id = task.file_id(index);
-    let track = &task.plan.tracks[index];
+    let Some(track) = task.plan.tracks.get(index) else {
+        return (None, None);
+    };
     update_job(app, task, |job| {
         update_file(job, id, |file| {
             file.status = Status::Downloading;
@@ -205,7 +94,11 @@ fn prepare_audio_row(
                     directory,
                     basename,
                     final_target: true,
-                } if task.plan.tracks[*cover_track].album_id == track.album_id
+                } if task
+                    .plan
+                    .tracks
+                    .get(*cover_track)
+                    .is_some_and(|t| t.album_id == track.album_id)
                     && layout.cover_dir.as_ref() == Some(directory) =>
                 {
                     Some(basename.clone())
@@ -224,10 +117,12 @@ async fn settle_audio_result(
     account: &Credentials,
     index: usize,
     first_pass: bool,
-    result: Result<crate::media::AudioOutput, crate::media::MediaError>,
+    result: Result<AudioOutput, MediaError>,
 ) -> bool {
     let id = task.file_id(index);
-    let track = &task.plan.tracks[index];
+    let Some(track) = task.plan.tracks.get(index) else {
+        return false;
+    };
     if first_pass
         && result
             .as_ref()
@@ -240,24 +135,12 @@ async fn settle_audio_result(
                 file.phase = FilePhase::Retrying;
                 file.reason =
                     Some("No response from Qobuz. Retrying after the other tracks.".into());
-            })
+            });
         });
         return true;
     }
     record_audio_activity(app, task, track, &result);
-    let replacement = if let Err(error) = &result
-        && error.code == "output_conflict"
-        && task.search_origin
-        && !account.access_mode.is_preview()
-        && let Some(path) = &error.path
-    {
-        app.media
-            .offer_audio_replacement(path, &track.id, &task.cancel)
-            .await
-            .ok()
-    } else {
-        None
-    };
+    let replacement = offer_replacement_if_needed(app, task, account, &track.id, &result).await;
     let audio_size = match &result {
         Ok(output) => final_size(&output.path).await,
         Err(_) => None,
@@ -277,55 +160,51 @@ async fn settle_audio_result(
         update_file(job, id, |file| file.replacement_token = token);
         match result {
             Ok(output) => finish_audio(job, task, account, index, output, audio_size),
-            Err(error) if !task.cancel.is_cancelled() => {
-                update_file(job, id, |file| {
-                    if error.code == "preview_unavailable" {
-                        mark_file_unavailable(file, error.message);
-                    } else {
-                        file_error(file, error);
-                    }
-                    if file
-                        .lyrics
-                        .as_ref()
-                        .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
-                    {
-                        file.lyrics = None;
-                    }
-                });
-                if let Some(lyrics_id) = lyric_file(job, index) {
-                    job.dto.files.retain(|file| file.id != lyrics_id);
-                    job.extras.remove(&lyrics_id);
-                }
-            }
+            Err(error) if !task.cancel.is_cancelled() => apply_audio_failure(job, index, id, error),
             Err(_) => (),
         }
     });
     false
 }
 
-fn record_audio_activity(
+async fn offer_replacement_if_needed(
     app: &App,
     task: &RunTask,
-    track: &crate::qobuz::ResolvedTrack,
-    result: &Result<crate::media::AudioOutput, crate::media::MediaError>,
-) {
-    let current = {
-        let state = app.state();
-        state.account_epoch == task.account_epoch
-            && state.queue.jobs.get(&task.id).is_some_and(|job| {
-                job.generation == task.generation
-                    && (job.suspended || app.lifecycle.current(task.lifecycle_cycle))
-            })
+    account: &Credentials,
+    track_id: &str,
+    result: &Result<AudioOutput, MediaError>,
+) -> Option<AudioReplacement> {
+    let Err(error) = result else {
+        return None;
     };
-    if !current {
-        return;
+    if error.code != "output_conflict" || !task.search_origin || account.access_mode.is_preview() {
+        return None;
     }
-    if let Ok(output) = &result
-        && let Some(at) = output.finalized_at
-        && let Some(credit) = Credit::from_track(track, task.kind)
-    {
-        // Successful publication produced a verified file and receipt. The
-        // profile cutoff still rejects finalization events older than a reset.
-        let _ = app.storage.record_search_activity([&credit], 2, at);
+    let path = error.path.as_ref()?;
+    app.media
+        .offer_audio_replacement(path, track_id, &task.cancel)
+        .await
+        .ok()
+}
+
+fn apply_audio_failure(job: &mut Job, index: usize, id: u64, error: MediaError) {
+    update_file(job, id, |file| {
+        if error.code == "preview_unavailable" {
+            mark_file_unavailable(file, error.message);
+        } else {
+            file_error(file, error);
+        }
+        if file
+            .lyrics
+            .as_ref()
+            .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
+        {
+            file.lyrics = None;
+        }
+    });
+    if let Some(lyrics_id) = lyric_file(job, index) {
+        job.retain_files(|file| file.id != lyrics_id);
+        job.extras.remove(&lyrics_id);
+        job.lyrics_by_track.remove(&index);
     }
 }

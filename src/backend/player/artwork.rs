@@ -16,12 +16,18 @@ pub(super) fn read_embedded_artwork(path: &Path) -> Result<Option<String>, Strin
         return Err("Refusing symlink, reparse point, or non-regular audio file.".into());
     }
     let file = File::open(path).map_err(|e| format!("Cannot open audio file: {e}"))?;
-    let fmeta = file.metadata().map_err(|e| format!("Cannot inspect audio file: {e}"))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect audio file: {e}"))?;
     if crate::platform::paths::is_reparse_or_symlink(&fmeta) || !fmeta.is_file() {
         return Err("Audio path changed to non-regular file.".into());
     }
     let tagged = match Probe::new(BufReader::new(file))
-        .options(ParseOptions::new().read_properties(false).read_cover_art(true))
+        .options(
+            ParseOptions::new()
+                .read_properties(false)
+                .read_cover_art(true),
+        )
         .guess_file_type()
     {
         Ok(probe) => match probe.read() {
@@ -33,9 +39,12 @@ pub(super) fn read_embedded_artwork(path: &Path) -> Result<Option<String>, Strin
 
     let mut fallback: Option<&[u8]> = None;
     let primary = tagged.primary_tag();
-    let tags = primary
-        .into_iter()
-        .chain(tagged.tags().iter().filter(|t| primary.is_none_or(|p| !std::ptr::eq(*t, p))));
+    let tags = primary.into_iter().chain(
+        tagged
+            .tags()
+            .iter()
+            .filter(|t| primary.is_none_or(|p| !std::ptr::eq(*t, p))),
+    );
 
     for tag in tags {
         for pic in tag.pictures() {

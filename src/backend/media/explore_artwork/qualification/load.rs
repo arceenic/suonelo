@@ -7,7 +7,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn measure(fixtures: &[Fixture], _root: &Path) -> serde_json::Value {
-    let transfers = crate::media::DownloadLoad::start();
+    let transfers = crate::media::tests::DownloadLoad::start();
     let playback = crate::player::artwork_qualification::SoftwarePlayback::start();
     let mut worker = TransformWorker::default();
     let mut timings = Vec::new();

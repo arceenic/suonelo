@@ -500,10 +500,12 @@ async fn encodes_flac_always_and_preserves_pcm_and_disabled_tags() {
     let error = media
         .tag_and_publish(
             request,
-            &path,
-            &original,
-            DeliveredQuality::requested(2),
-            true,
+            finalize::PublishJob {
+                path: &path,
+                base: &original,
+                quality: DeliveredQuality::requested(2),
+                verify_flac: true,
+            },
             &mut Enrichment::default(),
             &cancel,
         )
@@ -914,10 +916,12 @@ async fn mid_download_tagging_writes_album_version_to_published_flac() {
     media
         .tag_and_publish(
             mp3_request,
-            &mp3_path,
-            mp3_stage.path(),
-            DeliveredQuality::requested(1),
-            false,
+            finalize::PublishJob {
+                path: &mp3_path,
+                base: mp3_stage.path(),
+                quality: DeliveredQuality::requested(1),
+                verify_flac: false,
+            },
             &mut Enrichment::default(),
             &cancel,
         )

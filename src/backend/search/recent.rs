@@ -31,6 +31,20 @@ pub fn migrate(db: &Connection) -> rusqlite::Result<()> {
 }
 
 pub(crate) fn normalize_recent_query(raw: &str) -> Option<(String, String)> {
+    if raw.is_ascii() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !trimmed.bytes().any(|b| b.is_ascii_control()) {
+            let clamped = &trimmed[..trimmed.len().min(MAX_QUERY_CHARS)];
+            let display = clamped.trim_end();
+            if display.is_empty() {
+                return None;
+            }
+            return Some((display.to_ascii_lowercase(), display.to_owned()));
+        }
+    }
     let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -177,8 +191,10 @@ mod tests {
                     [],
                 )
                 .unwrap();
-                db.execute_batch("DROP TABLE IF EXISTS profile_recent_searches; PRAGMA user_version = 4;")
-                    .unwrap();
+                db.execute_batch(
+                    "DROP TABLE IF EXISTS profile_recent_searches; PRAGMA user_version = 4;",
+                )
+                .unwrap();
                 let ver: u32 = db
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap();
@@ -213,7 +229,9 @@ mod tests {
         assert!(storage.record_recent_search("").is_err());
         assert!(storage.record_recent_search("   \n\t\x07 ").is_err());
 
-        storage.record_recent_search("  \x07caf\u{0065}\u{0301}  ").unwrap();
+        storage
+            .record_recent_search("  \x07caf\u{0065}\u{0301}  ")
+            .unwrap();
         storage.record_recent_search("Miles Davis").unwrap();
         storage.record_recent_search("Café").unwrap();
         let list = storage.list_recent_searches().unwrap();
@@ -222,7 +240,9 @@ mod tests {
         assert_eq!(list[1].query, "Miles Davis");
 
         for i in 0..25 {
-            storage.record_recent_search(&format!("Query {i:02}")).unwrap();
+            storage
+                .record_recent_search(&format!("Query {i:02}"))
+                .unwrap();
         }
         let capped = storage.list_recent_searches().unwrap();
         assert_eq!(capped.len(), 20);

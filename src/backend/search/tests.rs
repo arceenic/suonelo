@@ -1,6 +1,24 @@
-use super::*;
-use crate::{qobuz::search::row, vault::Vault};
+use super::{
+    candidates::{Candidates, Detail},
+    catalog::Catalog,
+    genres::genre_matches,
+    rank::{self, Scores, Sort},
+    session::Budget,
+    *,
+};
+use crate::{
+    app::App,
+    error::AppError,
+    qobuz::{
+        Credentials, QobuzError,
+        search::{Id, Kind, Page, row},
+    },
+    vault::Vault,
+};
 use serde_json::json;
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 fn settings(query: &str, sequence: u64, kind: Kind) -> Query {
     Query {
@@ -86,11 +104,13 @@ fn derivation_and_track_context_keep_their_scopes() {
     )
     .unwrap();
     let unrelated = row(Kind::Track, &json!({"id":3,"title":"Petal Ari","album":{"id":"other","title":"Another Album","artist":{"id":50,"name":"Other"}}}), None).unwrap();
-    catalog.groups.get_mut(&Kind::Track).unwrap().rows.extend(
-        [context, direct, unrelated]
-            .into_iter()
-            .map(|row| (row.key.id.clone(), row)),
-    );
+    for item in [context, direct, unrelated] {
+        catalog
+            .groups
+            .get_mut(&Kind::Track)
+            .unwrap()
+            .insert_row(item);
+    }
     assert_eq!(
         catalog
             .rows(Kind::Track, &Scores::new())
@@ -167,8 +187,7 @@ async fn failed_bookmark_parent_insertion_leaves_the_child_and_ledger_unchanged(
         .groups
         .get_mut(&Kind::Album)
         .unwrap()
-        .rows
-        .insert("001".into(), album);
+        .insert_row(album);
     let mut child = crate::storage::Bookmark::new(
         1,
         crate::qobuz::normalize_link("https://play.qobuz.com/track/123").unwrap(),
@@ -255,17 +274,14 @@ async fn search_commit_groups_same_release_tracks_and_upgrades_in_place() {
     .unwrap();
     let mut pages = Candidates::default();
     for track in [t1, t2, t3] {
-        pages.rows.insert(track.key.id.clone(), track);
+        pages.insert_row(track);
     }
     catalog.details.insert(
         Id {
             kind: Kind::Album,
             id: "001".into(),
         },
-        Detail {
-            row: (*album).clone(),
-            pages,
-        },
+        Detail::new((*album).clone(), pages),
     );
     {
         let mut state = app.state();
@@ -291,7 +307,10 @@ async fn search_commit_groups_same_release_tracks_and_upgrades_in_place() {
         let snap = app.state().queue.snapshot();
         assert_eq!(snap.jobs.len(), 1);
         assert_eq!(snap.jobs[0].title, "Petal");
-        assert_eq!(snap.jobs[0].subtitle, "Ariana Grande · Album · 2 of 12 tracks");
+        assert_eq!(
+            snap.jobs[0].subtitle,
+            "Ariana Grande · Album · 2 of 12 tracks"
+        );
     }
 
     // Re-selecting track 101 + new track 103 skips 101 and merges 103 into the same row.
@@ -313,7 +332,10 @@ async fn search_commit_groups_same_release_tracks_and_upgrades_in_place() {
     {
         let snap = app.state().queue.snapshot();
         assert_eq!(snap.jobs.len(), 1);
-        assert_eq!(snap.jobs[0].subtitle, "Ariana Grande · Album · 3 of 12 tracks");
+        assert_eq!(
+            snap.jobs[0].subtitle,
+            "Ariana Grande · Album · 3 of 12 tracks"
+        );
     }
 
     // Selecting whole release upgrades the partial row in place; repeating it skips as duplicate.
@@ -365,7 +387,11 @@ async fn typing_search_does_not_record_recent_whereas_commit_detail_and_record_d
         HashSet::new(),
         Sort::Relevance,
     );
-    catalog.groups.get_mut(&Kind::Album).unwrap().rows.insert("001".into(), album.clone());
+    catalog
+        .groups
+        .get_mut(&Kind::Album)
+        .unwrap()
+        .insert_row(album.clone());
     {
         let mut state = app.state();
         state.account = Some(Credentials::default());
@@ -383,36 +409,83 @@ async fn typing_search_does_not_record_recent_whereas_commit_detail_and_record_d
     // Explicit record_recent_search records.
     app.storage.record_recent_search("Manual Enter").unwrap();
     assert_eq!(
-        app.storage.list_recent_searches().unwrap().iter().map(|r| r.query.as_str()).collect::<Vec<_>>(),
+        app.storage
+            .list_recent_searches()
+            .unwrap()
+            .iter()
+            .map(|r| r.query.as_str())
+            .collect::<Vec<_>>(),
         ["Manual Enter"]
     );
 
     // detail() records catalog.query.
-    let mut detail_pages = Candidates::default();
-    detail_pages.total = Some(0);
-    let mut detail_cat = Catalog::new(3, "Detail Drilldown".into(), rank::words("Detail Drilldown"), HashSet::new(), Sort::Relevance);
+    let detail_pages = Candidates {
+        total: Some(0),
+        ..Default::default()
+    };
+    let mut detail_cat = Catalog::new(
+        3,
+        "Detail Drilldown".into(),
+        rank::words("Detail Drilldown"),
+        HashSet::new(),
+        Sort::Relevance,
+    );
     detail_cat.details.insert(
-        Id { kind: Kind::Album, id: "001".into() },
-        Detail { row: album.clone(), pages: detail_pages },
+        Id {
+            kind: Kind::Album,
+            id: "001".into(),
+        },
+        Detail::new(album.clone(), detail_pages),
     );
     app.state().search.catalog = Some(detail_cat);
-    let _ = detail(&app, DetailRequest {
-        sequence: 3, generation: 3,
-        key: Id { kind: Kind::Album, id: "001".into() },
-        cursor: None, retry: false,
-    }).await.unwrap();
-    assert_eq!(app.storage.list_recent_searches().unwrap()[0].query, "Detail Drilldown");
+    let _ = detail(
+        &app,
+        DetailRequest {
+            sequence: 3,
+            generation: 3,
+            key: Id {
+                kind: Kind::Album,
+                id: "001".into(),
+            },
+            cursor: None,
+            retry: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.storage.list_recent_searches().unwrap()[0].query,
+        "Detail Drilldown"
+    );
 
     // submit::commit() records catalog.query.
-    let mut commit_cat = Catalog::new(4, "Petal".into(), rank::words("Petal"), HashSet::new(), Sort::Relevance);
-    commit_cat.groups.get_mut(&Kind::Album).unwrap().rows.insert("001".into(), album);
+    let mut commit_cat = Catalog::new(
+        4,
+        "Petal".into(),
+        rank::words("Petal"),
+        HashSet::new(),
+        Sort::Relevance,
+    );
+    commit_cat
+        .groups
+        .get_mut(&Kind::Album)
+        .unwrap()
+        .insert_row(album);
     app.state().search.catalog = Some(commit_cat);
-    let review = prepare(&app, serde_json::from_value(json!({
-        "generation": 4, "category": "album", "wholeRelease": false,
-        "selected": [{"kind": "album", "id": "001"}], "destination": "downloads"
-    })).unwrap()).unwrap();
+    let review = prepare(
+        &app,
+        serde_json::from_value(json!({
+            "generation": 4, "category": "album", "wholeRelease": false,
+            "selected": [{"kind": "album", "id": "001"}], "destination": "downloads"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let _ = commit(&app, review.token.unwrap()).unwrap();
-    assert_eq!(app.storage.list_recent_searches().unwrap()[0].query, "Petal");
+    assert_eq!(
+        app.storage.list_recent_searches().unwrap()[0].query,
+        "Petal"
+    );
 
     app.state().queue.clear_downloads();
     app.shutdown().await;
@@ -557,21 +630,9 @@ async fn live_search_acceptance() {
     assert_eq!(prepared.count, 1);
     let report = commit(&app, prepared.token.unwrap()).unwrap();
     assert_eq!(report.accepted, [key]);
-    assert_eq!(
-        app.storage
-            .search_scores()
-            .unwrap()
-            .1,
-        1
-    );
+    assert_eq!(app.storage.search_scores().unwrap().1, 1);
     assert!(clear_history(&app).is_ok());
-    assert_eq!(
-        app.storage
-            .search_scores()
-            .unwrap()
-            .1,
-        0
-    );
+    assert_eq!(app.storage.search_scores().unwrap().1, 0);
     assert_eq!(app.state().bookmarks.len(), 1);
     let result = query(&app, settings("beyonce", 6, Kind::Artist))
         .await
@@ -601,4 +662,38 @@ async fn live_search_acceptance() {
         }
     }
     app.shutdown().await;
+}
+
+#[test]
+fn snapshot_groups_serialize_expected_kind_keys() {
+    let catalog = Catalog::new(
+        7,
+        "test".into(),
+        rank::words("test"),
+        HashSet::new(),
+        Sort::Relevance,
+    );
+    let json_val = serde_json::to_value(catalog.snapshot(&Scores::new(), 0, None)).unwrap();
+    let groups = json_val["groups"].as_object().unwrap();
+    assert_eq!(groups.len(), 3);
+    assert!(groups.contains_key("album"));
+    assert!(groups.contains_key("track"));
+    assert!(groups.contains_key("artist"));
+}
+
+#[test]
+fn recent_normalization_ascii_fast_path_preserves_control_and_unicode_rules() {
+    assert_eq!(
+        recent::normalize_recent_query("  Blue Train  "),
+        Some(("blue train".into(), "Blue Train".into()))
+    );
+    assert_eq!(recent::normalize_recent_query(" \x07\n "), None);
+    let long = format!("  {}  ", "aB".repeat(300));
+    let (key, display) = recent::normalize_recent_query(&long).unwrap();
+    assert_eq!(display.len(), 512);
+    assert_eq!(key, display.to_ascii_lowercase());
+    assert_eq!(
+        recent::normalize_recent_query("  Cafe\u{0301}  "),
+        Some(("caf\u{00e9}".into(), "Caf\u{00e9}".into()))
+    );
 }

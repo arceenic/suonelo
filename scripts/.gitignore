@@ -1,0 +1,9 @@
+/benchmarks/
+/project/
+/tests/*
+!/tests/check-linux-package.py
+!/tests/check-windows-ci-artifact.py
+!/tests/scan-macos-release-privacy.py
+!/tests/test-linux-keyring.sh
+/__pycache__/
+*.pyc

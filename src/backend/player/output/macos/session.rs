@@ -1,7 +1,7 @@
 use super::lease::{HogGuard, await_readback, equal};
 use super::{GLOBAL, addr, ca, cat, cf_str, get_prop, set_prop};
-use crate::player::dto::SignalPathMode;
-use crate::player::output::{OpenedOutput, OutputRequest, PcmTarget, signal_path};
+use crate::player::dto::{FormatEvidence, SignalPathMode};
+use crate::player::output::{OpenedOutput, OutputRequest, PcmTarget, signal_path, source_format};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -67,28 +67,18 @@ fn prepare(
     String,
 > {
     let dev = hog.dev;
-
     let (physical, target) = configure(hog, candidate)?;
     let mut client = physical;
     client.mFormatFlags &= !cat::kAudioFormatFlagIsNonMixable;
     let mut path = signal_path(req, SignalPathMode::BitPerfect, None);
-    let descriptor = super::unit::describe_client(dev, &client)?;
-    super::super::negotiation::accepted(
-        &mut path,
-        req,
-        cf_str(dev, ca::kAudioDevicePropertyDeviceUID)
-            .ok_or("CoreAudio device UID readback failed")?,
-        descriptor.clone(),
-    );
-    if let Some(session) = path.session.as_mut() {
-        session.physical_format = Some(super::unit::describe_client(dev, &physical)?);
-    }
-    let preserve = path.session.as_ref().is_some_and(|s| s.unity_gain);
+    let mut descriptor = super::unit::describe_client(dev, &client)?;
+    let source = source_format(req);
+    let preserve = super::super::negotiation::is_unchanged_pcm(req, &source, &descriptor);
     let native = OutputRequest {
         sample_rate: descriptor.sample_rate,
         ..req.clone()
     };
-    let sink = super::unit::build(
+    let mut sink = super::unit::build(
         dev,
         client,
         target,
@@ -96,24 +86,28 @@ fn prepare(
         preserve,
         Some(hog.callbacks_stopped.clone()),
     )?;
+    sink.install_listeners(hog.active.map(|(stream, _)| stream), Some(hog.scope()));
     if !sink.client_layout_verified {
-        let mut unverified = descriptor.clone();
-        unverified.channel_layout = None;
-        unverified.layout_evidence = crate::player::dto::FormatEvidence::Unknown;
-        super::super::negotiation::accepted(
-            &mut path,
-            req,
-            cf_str(dev, ca::kAudioDevicePropertyDeviceUID)
-                .ok_or("CoreAudio UID readback failed")?,
-            unverified,
-        );
+        descriptor.channel_layout = None;
+        descriptor.layout_evidence = FormatEvidence::Unknown;
+    }
+    let accepted_rate = descriptor.sample_rate;
+    super::super::negotiation::accepted(
+        &mut path,
+        req,
+        cf_str(dev, ca::kAudioDevicePropertyDeviceUID)
+            .ok_or("CoreAudio device UID readback failed")?,
+        descriptor,
+    );
+    if let Some(session) = path.session.as_mut() {
+        session.physical_format = Some(super::unit::describe_client(dev, &physical)?);
     }
     hog.verify_current()?;
     let rate: f64 = get_prop(dev, addr(ca::kAudioDevicePropertyNominalSampleRate, GLOBAL))?;
     if (rate - client.mSampleRate).abs() > 0.5 {
         return Err("CoreAudio post-start nominal rate changed".into());
     }
-    Ok((sink, path, descriptor.sample_rate))
+    Ok((sink, path, accepted_rate))
 }
 
 pub(super) fn open_exclusive(

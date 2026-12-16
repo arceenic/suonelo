@@ -12,7 +12,10 @@ use std::sync::atomic::Ordering;
 
 pub(super) fn clear_active(shared: &Shared, active: &mut Option<Active>) {
     if let Err(error) = release_active(shared, active) {
-        let mut snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         snapshot.error = Some(format!("Output release failed: {error}"));
     }
 }
@@ -34,11 +37,14 @@ pub(super) fn quiesce_active(
 /// Sleep admission can call this same operation and retain the resulting checkpoint.
 pub(super) fn release_active(shared: &Shared, active: &mut Option<Active>) -> Result<(), String> {
     update_checkpoint(shared, active.as_mut());
-    *shared.live_volume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *shared
+        .live_volume
+        .lock()
+        .expect("player live volume mutex poisoned") = None;
     shared
         .snapshot
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .expect("player snapshot mutex poisoned")
         .signal_path = SignalPathDto::default();
     if let Some(cur) = active.take() {
         cur.opened.sink.close()?;
@@ -53,7 +59,10 @@ pub(super) fn install_live_volume(shared: &Shared, opened: &AcceptedOutput) {
         unity_gain: session.is_some_and(|s| s.unity_gain),
         control: opened.volume_control.clone(),
     };
-    let mut live = shared.live_volume.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = shared
+        .live_volume
+        .lock()
+        .expect("player live volume mutex poisoned");
     if let Some(apply) = &binding.control {
         apply(if binding.unity_gain {
             1.0
@@ -78,7 +87,10 @@ pub(super) fn update_checkpoint(shared: &Shared, active: Option<&mut Active>) {
         .map_or(cur.dec.sample_rate(), |f| f.sample_rate);
     let (segment, clock) = cur.ledger.project(measurement, device_rate);
     let changed = {
-        let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         if g.generation > segment.generation {
             return;
         }
@@ -111,7 +123,10 @@ pub(super) fn segment_for(
     opened: &AcceptedOutput,
     origin: u64,
 ) -> Segment {
-    let g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    let g = shared
+        .snapshot
+        .lock()
+        .expect("player snapshot mutex poisoned");
     Segment {
         marker: 0,
         origin,
@@ -131,7 +146,10 @@ pub(super) fn block_header(
     opened: &AcceptedOutput,
     origin: u64,
 ) -> BlockHeader {
-    let g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    let g = shared
+        .snapshot
+        .lock()
+        .expect("player snapshot mutex poisoned");
     BlockHeader {
         token: TransportToken {
             command_id: g.command_id,
@@ -164,7 +182,10 @@ pub(super) fn block_header(
 pub(super) fn set_output_issue(shared: &Shared, err: String) {
     shared.desired_playing.store(false, Ordering::Release);
     let snap = {
-        let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         g.state = PlayerPlaybackState::Paused;
         g.signal_path = SignalPathDto::default();
         g.error = Some(format!(
@@ -177,7 +198,10 @@ pub(super) fn set_output_issue(shared: &Shared, err: String) {
 }
 
 pub(super) fn begin_loading(shared: &Shared, index: usize, duration_ms: u64) -> u64 {
-    let mut snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    let mut snapshot = shared
+        .snapshot
+        .lock()
+        .expect("player snapshot mutex poisoned");
     let track = snapshot.queue.get(index).map(track_identity);
     let changed = snapshot.index != index || snapshot.track != track;
     if changed || snapshot.state != PlayerPlaybackState::Loading {
@@ -207,7 +231,10 @@ pub(super) fn commit_opened(
 ) -> PlayerSnapshot {
     let position_ms = sample_to_ms(frame, rate);
     shared.position_ms.store(position_ms, Ordering::Relaxed);
-    let mut snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    let mut snapshot = shared
+        .snapshot
+        .lock()
+        .expect("player snapshot mutex poisoned");
     snapshot.state = state;
     snapshot.index = index;
     snapshot.track = snapshot.queue.get(index).map(track_identity);
@@ -228,7 +255,10 @@ pub(super) fn set_idle(shared: &Shared) {
     shared.desired_playing.store(false, Ordering::Release);
     shared.position_ms.store(0, Ordering::Relaxed);
     let snap = {
-        let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         g.generation = advance_generation(shared);
         g.state = PlayerPlaybackState::Idle;
         g.track = None;
@@ -243,7 +273,10 @@ pub(super) fn set_idle(shared: &Shared) {
 pub(super) fn set_error(shared: &Shared, err: String) {
     shared.desired_playing.store(false, Ordering::Release);
     let snap = {
-        let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         g.state = PlayerPlaybackState::Error;
         g.signal_path = SignalPathDto::default();
         g.clock = PresentationClockDto::default();

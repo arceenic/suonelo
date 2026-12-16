@@ -1,25 +1,26 @@
 mod actions;
 mod deadline;
 mod dto;
+mod indexes;
+mod journal;
 mod planning;
 mod playlists;
 mod releases;
 mod runner;
 mod scheduler;
-pub(crate) use deadline::WakeCounters;
-mod journal;
 mod suspend;
-pub(crate) use journal::SCHEMA as JOURNAL_SCHEMA;
 mod telemetry;
 
 pub use actions::retry_track_lyrics;
+pub(crate) use deadline::WakeCounters;
 pub use dto::{
     ClearReport, CloseSummary, Confirmation, FileDto, FileKind, FilePhase, JobDto, JobMode,
     QueueEvent, QueueSnapshot, Status, TrackLyricsDto, TrackLyricsSource, TrackLyricsState,
 };
+pub(crate) use journal::SCHEMA as JOURNAL_SCHEMA;
 pub use releases::QueueEntryRequest;
 pub use scheduler::scheduler;
-pub(crate) use telemetry::TransferMeter;
+pub(crate) use telemetry::{PendingDispatch, TransferMeter};
 
 use crate::{
     media::{self, AudioReplacement, ReleaseLayout},
@@ -28,7 +29,7 @@ use crate::{
     storage::{DownloadMode, MaxConnections, Settings},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::Instant,
@@ -38,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 use actions::retryable_file;
 use dto::release_progress;
+use indexes::QueueIndexes;
+use planning::project_lyrics_rows;
 use playlists::{PlaylistGroup, PlaylistMember};
 use telemetry::RateWindow;
 
@@ -115,11 +118,21 @@ pub struct Job {
     pub(in crate::queue) audio_file_ids: BTreeMap<usize, u64>,
     pub(in crate::queue) pending_additions: Option<releases::ReleaseScope>,
     pub(in crate::queue) resolving_additions: bool,
+    pub(super) file_index: HashMap<u64, usize>,
+    pub(super) audio_track_by_file_id: HashMap<u64, usize>,
+    pub(super) plan_track_ids: HashSet<String>,
+    pub(super) lyrics_by_track: HashMap<usize, u64>,
 }
 
 impl Queue {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Returns a player-ready DTO snapshot for a single job in O(log N) lookup
+    /// time, avoiding full-queue snapshot allocation.
+    pub(crate) fn job_for_player(&self, job_id: u64) -> Option<JobDto> {
+        self.jobs.get(&job_id).map(Job::snapshot)
     }
 }
 
@@ -133,6 +146,9 @@ impl Job {
 
     pub(super) fn audio_track_index(&self, file_id: u64) -> Option<usize> {
         if !self.audio_file_ids.is_empty() {
+            if self.audio_track_by_file_id.len() == self.audio_file_ids.len() {
+                return self.audio_track_by_file_id.get(&file_id).copied();
+            }
             return self
                 .audio_file_ids
                 .iter()
@@ -149,17 +165,24 @@ impl Job {
     }
 
     pub(super) fn contains_track_id(&self, track_id: &str) -> bool {
-        self.release_scope
+        if self
+            .release_scope
             .as_ref()
             .is_some_and(|scope| scope.contains_track(track_id))
             || self
                 .pending_additions
                 .as_ref()
                 .is_some_and(|scope| scope.contains_track(track_id))
-            || self
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.tracks.iter().any(|track| track.id == track_id))
+        {
+            return true;
+        }
+        let Some(plan) = &self.plan else {
+            return false;
+        };
+        if !self.plan_track_ids.is_empty() {
+            return self.plan_track_ids.contains(track_id);
+        }
+        plan.tracks.iter().any(|track| track.id == track_id)
     }
 
     pub(super) fn has_queued_primary_files(&self) -> bool {
@@ -202,114 +225,6 @@ impl Job {
     }
 }
 
-fn clear_pending_lyrics(file: &mut FileDto) {
-    if file.kind == FileKind::Audio
-        && matches!(
-            file.status,
-            Status::Failed | Status::Cancelled | Status::Unavailable
-        )
-        && file
-            .lyrics
-            .as_ref()
-            .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
-    {
-        file.lyrics = None;
-    }
-}
-
-fn project_lyrics_rows(job: &Job, files: &mut Vec<FileDto>) {
-    let projected: Vec<_> = files
-        .iter()
-        .filter(|file| file.kind == FileKind::Lyrics)
-        .filter_map(|lrc| {
-            let Extra::Lyrics { track, .. } = job.extras.get(&lrc.id)? else {
-                return None;
-            };
-            Some((
-                job.audio_file_id(*track),
-                lrc.id,
-                lrc.status,
-                lrc.path.clone(),
-                lrc.reason.clone(),
-            ))
-        })
-        .collect();
-    for (audio_id, lrc_id, status, path, reason) in projected {
-        let Some(audio) = files
-            .iter_mut()
-            .find(|file| file.id == audio_id && file.kind == FileKind::Audio)
-        else {
-            continue;
-        };
-        match status {
-            Status::Queued | Status::Downloading | Status::Retrying => {
-                if matches!(
-                    audio.status,
-                    Status::Failed | Status::Cancelled | Status::Unavailable
-                ) {
-                    audio.lyrics = None;
-                } else if audio
-                    .lyrics
-                    .as_ref()
-                    .is_none_or(|lyrics| lyrics.state == TrackLyricsState::Pending)
-                {
-                    audio.lyrics = Some(TrackLyricsDto::pending(Some(lrc_id)));
-                }
-            }
-            Status::Completed => {
-                if audio
-                    .lyrics
-                    .as_ref()
-                    .is_none_or(|lyrics| lyrics.state != TrackLyricsState::Ready)
-                {
-                    audio.lyrics = Some(TrackLyricsDto {
-                        state: TrackLyricsState::Ready,
-                        file_id: Some(lrc_id),
-                        path: path.map(|p| p.to_string_lossy().into_owned()),
-                        source: None,
-                        timed: None,
-                        reason: None,
-                    });
-                }
-            }
-            Status::Unavailable => {
-                audio.lyrics = Some(TrackLyricsDto {
-                    state: TrackLyricsState::Unavailable,
-                    file_id: Some(lrc_id),
-                    path: None,
-                    source: None,
-                    timed: None,
-                    reason,
-                });
-            }
-            Status::Failed => {
-                audio.lyrics = Some(TrackLyricsDto {
-                    state: TrackLyricsState::Failed,
-                    file_id: Some(lrc_id),
-                    path: None,
-                    source: None,
-                    timed: None,
-                    reason,
-                });
-            }
-            Status::Cancelled => {
-                if audio
-                    .lyrics
-                    .as_ref()
-                    .is_some_and(|lyrics| lyrics.state == TrackLyricsState::Pending)
-                {
-                    audio.lyrics = None;
-                }
-            }
-            Status::Incomplete => {}
-        }
-    }
-    for file in files.iter_mut() {
-        clear_pending_lyrics(file);
-    }
-    files.retain(|file| file.kind != FileKind::Lyrics);
-}
-
 pub(super) struct Batch {
     pub(super) jobs: Vec<u64>,
     pub(super) confirmation: Option<Confirmation>,
@@ -337,6 +252,11 @@ pub struct Queue {
     pub(super) suspended: bool,
     pub(super) journal_dirty: bool,
     pub(super) wake: Arc<tokio::sync::Notify>,
+    indexes: QueueIndexes,
+    pub(super) batch_depth: usize,
+    pub(super) pending_snapshot: bool,
+    pub(super) pending_events: Vec<QueueEvent>,
+    pub(super) deferred_wake: bool,
 }
 
 pub(super) fn is_pending_audio(job: &Job, file: &FileDto) -> bool {
@@ -348,6 +268,8 @@ pub(super) fn is_pending_audio(job: &Job, file: &FileDto) -> bool {
 pub(super) fn prune_orphan_extras(job: &mut Job) {
     let ids: BTreeSet<_> = job.dto.files.iter().map(|file| file.id).collect();
     job.extras.retain(|id, _| ids.contains(id));
+    job.lyrics_by_track
+        .retain(|_, file_id| ids.contains(file_id));
 }
 
 pub(super) fn drive_full_reason(drive: &str) -> String {
@@ -361,5 +283,7 @@ pub(super) fn mark_file_unavailable(file: &mut FileDto, reason: impl Into<String
     file.independent_retry = false;
 }
 
+#[cfg(test)]
+mod rewrite_tests;
 #[cfg(test)]
 mod tests;

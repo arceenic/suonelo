@@ -45,55 +45,7 @@ pub fn check(
     if !enabled {
         return "disabled".into();
     }
-    let start = Instant::now();
-    let mut step = |method| {
-        if start.elapsed() >= budget {
-            Err("timeout".into())
-        } else {
-            adapter.call(method)
-        }
-    };
-    let result = (|| -> Result<String, String> {
-        if step("presence")? == Some(0) {
-            return Ok("skipped".into());
-        }
-        let exists = step("exists")? == Some(1);
-        step("load")?;
-        let old = if exists { step("get")? } else { None };
-        if exists && old == Some(0) {
-            return Ok("unchanged".into());
-        }
-        audit
-            .append(op, "intent", old, None, None)
-            .map_err(|_| "intent-unavailable")?;
-        audit
-            .append(op, "attempted", old, None, None)
-            .map_err(|_| "intent-unavailable")?;
-        for method in ["set", "save", "readback", "update"] {
-            match step(method) {
-                Ok(value) => {
-                    if method == "readback" {
-                        if value != Some(0) {
-                            let _ =
-                                audit.append(op, "failed", old, value, Some("persistence-unknown"));
-                            return Err("persistence-unknown".into());
-                        }
-                        audit
-                            .append(op, "persistence_verified", old, value, None)
-                            .map_err(|_| "audit-unavailable")?;
-                    }
-                }
-                Err(error) => {
-                    let _ = audit.append(op, "failed", old, None, Some(&error));
-                    return Err(error);
-                }
-            }
-        }
-        audit
-            .append(op, "effective_verified", old, Some(0), None)
-            .map_err(|_| "audit-unavailable")?;
-        Ok("verified-explicit".into())
-    })();
+    let result = execute_guard_sequence(adapter, audit, op, budget);
     // A host-only zero never implies child protection.
     match result {
         Ok(outcome)
@@ -108,6 +60,60 @@ pub fn check(
         Ok(outcome) => outcome,
         Err(error) => error,
     }
+}
+
+fn execute_guard_sequence(
+    adapter: &mut dyn Adapter,
+    audit: &Audit,
+    op: &str,
+    budget: Duration,
+) -> Result<String, String> {
+    let start = Instant::now();
+    let mut step = |method| {
+        if start.elapsed() >= budget {
+            Err("timeout".into())
+        } else {
+            adapter.call(method)
+        }
+    };
+    if step("presence")? == Some(0) {
+        return Ok("skipped".into());
+    }
+    let exists = step("exists")? == Some(1);
+    step("load")?;
+    let old = if exists { step("get")? } else { None };
+    if exists && old == Some(0) {
+        return Ok("unchanged".into());
+    }
+    audit
+        .append(op, "intent", old, None, None)
+        .map_err(|_| "intent-unavailable")?;
+    audit
+        .append(op, "attempted", old, None, None)
+        .map_err(|_| "intent-unavailable")?;
+    for method in ["set", "save", "readback", "update"] {
+        match step(method) {
+            Ok(value) => {
+                if method == "readback" {
+                    if value != Some(0) {
+                        let _ = audit.append(op, "failed", old, value, Some("persistence-unknown"));
+                        return Err("persistence-unknown".into());
+                    }
+                    audit
+                        .append(op, "persistence_verified", old, value, None)
+                        .map_err(|_| "audit-unavailable")?;
+                }
+            }
+            Err(error) => {
+                let _ = audit.append(op, "failed", old, None, Some(&error));
+                return Err(error);
+            }
+        }
+    }
+    audit
+        .append(op, "effective_verified", old, Some(0), None)
+        .map_err(|_| "audit-unavailable")?;
+    Ok("verified-explicit".into())
 }
 
 #[cfg(test)]

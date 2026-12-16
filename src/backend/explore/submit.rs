@@ -1,8 +1,8 @@
-use super::{ExploreItemKind, require_account, valid_item_id};
+use super::{require_account, valid_item_id};
 use crate::{
     app::{App, AppState, Destination},
     error::{AppError, Result},
-    qobuz::{ResourceKind, normalize_link},
+    qobuz::{ResourceKind, explore::ExploreItemKind, normalize_link},
     queue::QueueEntryRequest,
     storage::Bookmark,
 };
@@ -28,7 +28,10 @@ pub struct ExploreSubmissionReport {
     pub duplicates: usize,
 }
 
-fn build_requests(state: &AppState, req: &ExploreSubmissionRequest) -> Result<Vec<QueueEntryRequest>> {
+fn build_requests(
+    state: &AppState,
+    req: &ExploreSubmissionRequest,
+) -> Result<Vec<QueueEntryRequest>> {
     if !valid_item_id(&req.id) {
         return Err(AppError::invalid("explore", "Invalid catalog item ID."));
     }
@@ -41,7 +44,9 @@ fn build_requests(state: &AppState, req: &ExploreSubmissionRequest) -> Result<Ve
         let link = normalize_link(&format!("https://play.qobuz.com/{slug}/{}", req.id))
             .map_err(|e| AppError::qobuz(e, "explore"))?;
         let mut entry = QueueEntryRequest::from_link(link);
-        if req.kind == ExploreItemKind::Album && let Some(item) = item {
+        if req.kind == ExploreItemKind::Album
+            && let Some(item) = item
+        {
             entry.album_title = Some(item.title.clone());
             entry.album_artist = item.byline.clone();
             entry.total_tracks = item
@@ -68,15 +73,23 @@ fn build_requests(state: &AppState, req: &ExploreSubmissionRequest) -> Result<Ve
             Ok(QueueEntryRequest {
                 link,
                 release_id,
-                album_title: album_row
-                    .map(|a| a.title.clone())
-                    .or_else(|| (req.kind == ExploreItemKind::Album).then(|| item.map(|i| i.title.clone())).flatten()),
-                album_artist: album_row
-                    .and_then(|a| a.byline.clone())
-                    .or_else(|| (req.kind == ExploreItemKind::Album).then(|| item.and_then(|i| i.byline.clone())).flatten()),
+                album_title: album_row.map(|a| a.title.clone()).or_else(|| {
+                    (req.kind == ExploreItemKind::Album)
+                        .then(|| item.map(|i| i.title.clone()))
+                        .flatten()
+                }),
+                album_artist: album_row.and_then(|a| a.byline.clone()).or_else(|| {
+                    (req.kind == ExploreItemKind::Album)
+                        .then(|| item.and_then(|i| i.byline.clone()))
+                        .flatten()
+                }),
                 total_tracks: album_row
                     .and_then(|a| a.track_count)
-                    .or_else(|| (req.kind == ExploreItemKind::Album).then(|| item.and_then(|i| i.track_count)).flatten())
+                    .or_else(|| {
+                        (req.kind == ExploreItemKind::Album)
+                            .then(|| item.and_then(|i| i.track_count))
+                            .flatten()
+                    })
                     .and_then(|c| usize::try_from(c).ok())
                     .filter(|c| *c > 0),
                 search_origin: false,
@@ -85,7 +98,10 @@ fn build_requests(state: &AppState, req: &ExploreSubmissionRequest) -> Result<Ve
         .collect()
 }
 
-pub fn submit(app: &Arc<App>, request: ExploreSubmissionRequest) -> Result<ExploreSubmissionReport> {
+pub fn submit(
+    app: &Arc<App>,
+    request: ExploreSubmissionRequest,
+) -> Result<ExploreSubmissionReport> {
     let mut state = app.state();
     state.ensure_ready()?;
     require_account(&state)?;
@@ -99,9 +115,11 @@ pub fn submit(app: &Arc<App>, request: ExploreSubmissionRequest) -> Result<Explo
             let mut accepted = Vec::new();
             for req in requests {
                 if !seen.insert(req.link.key.clone())
-                    || state
-                        .queue
-                        .is_duplicate_request(&req.link.key, req.release_id.as_deref(), &settings)
+                    || state.queue.is_duplicate_request(
+                        &req.link.key,
+                        req.release_id.as_deref(),
+                        &settings,
+                    )
                 {
                     report.duplicates += 1;
                 } else {
@@ -109,7 +127,9 @@ pub fn submit(app: &Arc<App>, request: ExploreSubmissionRequest) -> Result<Explo
                     report.accepted += 1;
                 }
             }
-            state.queue.enqueue_requests(accepted, &settings, reason, None);
+            state
+                .queue
+                .enqueue_requests(accepted, &settings, reason, None);
         }
         Destination::Bookmarks => {
             let mut next_id = state.next_bookmark;

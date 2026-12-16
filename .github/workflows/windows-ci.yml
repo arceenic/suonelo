@@ -57,9 +57,9 @@ jobs:
 
       - name: Check build inputs and install the Rust target
         run: |
-          python scripts/check-windows-ci-artifact.py source
+          python scripts/tests/check-windows-ci-artifact.py source
           if ($LASTEXITCODE -ne 0) { throw 'Build input privacy check failed.' }
-          python scripts/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json"
+          python scripts/tests/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json"
           if ($LASTEXITCODE -ne 0) { throw 'Frontend privacy check failed.' }
           $rust = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['rust-version'])"
           if ($LASTEXITCODE -ne 0 -or $rust -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Rust toolchain version.' }
@@ -104,7 +104,7 @@ jobs:
             cargo build --release --locked --target "$env:RUST_TARGET" --manifest-path Cargo.toml --bin suonelo
             if ($LASTEXITCODE -ne 0) { throw 'Windows compilation failed.' }
           }
-          python scripts/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json" --verify
+          python scripts/tests/check-windows-ci-artifact.py frontend "$env:RUNNER_TEMP/frontend.json" --verify
           if ($LASTEXITCODE -ne 0) { throw 'Embedded frontend verification failed.' }
 
       - name: Verify and stage the executable
@@ -115,7 +115,7 @@ jobs:
           New-Item -ItemType Directory -Path $destination | Out-Null
           $stagedExe = Join-Path $destination 'suonelo.exe'
           Copy-Item -LiteralPath $binary -Destination $stagedExe
-          python scripts/check-windows-ci-artifact.py binary $stagedExe --arch "$env:WINDOWS_ARCH"
+          python scripts/tests/check-windows-ci-artifact.py binary $stagedExe --arch "$env:WINDOWS_ARCH"
           if ($LASTEXITCODE -ne 0) { throw 'Executable privacy or architecture check failed.' }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
@@ -132,7 +132,7 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid app version.' }
           $peVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($stagedExe).ProductVersion
           if ($peVersion -notin @($version, "$version.0")) { throw 'Executable version differs from package.json.' }
-          ./scripts/package-portable.ps1 -OutputRoot $destination -FrontendLicensesPath (Join-Path $env:RUNNER_TEMP 'win32-frontend/FRONTEND-LICENSES.txt')
+          ./scripts/package-win.ps1 -ReleaseRoot $destination -FrontendLicensesPath (Join-Path $env:RUNNER_TEMP 'win32-frontend/FRONTEND-LICENSES.txt') -Force
 
       - name: Verify lockfiles stayed unchanged
         run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
@@ -143,8 +143,8 @@ jobs:
         with:
           name: windows-package
           path: |
-            ${{ runner.temp }}/suonelo-artifact/*.zip
-            ${{ runner.temp }}/suonelo-artifact/*.zip.sha256
+            ${{ runner.temp }}/suonelo-artifact/packages/win/*.zip
+            ${{ runner.temp }}/suonelo-artifact/packages/win/*.txt
           if-no-files-found: error
           retention-days: 7
 

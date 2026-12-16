@@ -219,9 +219,18 @@ mod windows_tests {
     #[test]
     fn prepare_extracts_token_snippets_and_rejects_malformed_input() {
         for (raw, expected) in [
-            (r#"{"user_auth_token":"extracted-json-token"}"#, "extracted-json-token"),
-            ("?user_auth_token=extracted-url-token&app_id=123456789", "extracted-url-token"),
-            ("curl -H 'x-user-auth-token: extracted-curl-token' https://example.test", "extracted-curl-token"),
+            (
+                r#"{"user_auth_token":"extracted-json-token"}"#,
+                "extracted-json-token",
+            ),
+            (
+                "?user_auth_token=extracted-url-token&app_id=123456789",
+                "extracted-url-token",
+            ),
+            (
+                "curl -H 'x-user-auth-token: extracted-curl-token' https://example.test",
+                "extracted-curl-token",
+            ),
         ] {
             let (prepared, retry) = token_input(raw, false).prepare(None, None, None).unwrap();
             assert_eq!(prepared.token, expected);
@@ -230,7 +239,11 @@ mod windows_tests {
         }
         for invalid in ["bad token", "bad\x00token", r#"{"other":"v"}"#] {
             assert_eq!(
-                token_input(invalid, false).prepare(None, None, None).err().unwrap().code,
+                token_input(invalid, false)
+                    .prepare(None, None, None)
+                    .err()
+                    .unwrap()
+                    .code,
                 "invalid_token"
             );
         }
@@ -255,14 +268,35 @@ mod windows_tests {
         let mut encrypted = fs::read(&path).unwrap();
         let plaintext = protect(&mut encrypted, false).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
-        let keys: BTreeSet<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        let keys: BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(
             keys,
-            BTreeSet::from(["account_id", "credentials", "fingerprint_key", "token_committed_at_ms"])
+            BTreeSet::from([
+                "account_id",
+                "credentials",
+                "fingerprint_key",
+                "token_committed_at_ms"
+            ])
         );
         let text = std::str::from_utf8(&plaintext).unwrap();
-        for forbidden in ["tier_label", "masked_hint", "auth_method", "tierLabel", "maskedHint", "authMethod", "@"] {
-            assert!(!text.contains(forbidden), "vault payload unexpectedly contained {forbidden}");
+        for forbidden in [
+            "tier_label",
+            "masked_hint",
+            "auth_method",
+            "tierLabel",
+            "maskedHint",
+            "authMethod",
+            "@",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "vault payload unexpectedly contained {forbidden}"
+            );
         }
 
         let dto = AccountDto {
@@ -304,6 +338,7 @@ mod windows_tests {
             pbData: plain.as_mut_ptr(),
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: `input` points to `plain` and `output` receives DPAPI-allocated bytes freed below.
         let mut encrypted = unsafe {
             CryptProtectData(
                 &input,
@@ -322,6 +357,19 @@ mod windows_tests {
         };
         let decrypted = protect(&mut encrypted, false).unwrap();
         assert_eq!(&*decrypted, b"dpapi-machine-fallback-fixture");
+    }
+
+    #[test]
+    fn dpapi_protect_round_trips_empty_and_non_empty_secrets_with_raii_cleanup() {
+        let mut empty = Vec::new();
+        let mut encrypted_empty = protect(&mut empty, true).unwrap();
+        let decrypted_empty = protect(&mut encrypted_empty, false).unwrap();
+        assert!(decrypted_empty.is_empty());
+
+        let mut secret = Zeroizing::new(b"dpapi-secret-payload".to_vec());
+        let mut encrypted = protect(&mut secret, true).unwrap();
+        let decrypted = protect(&mut encrypted, false).unwrap();
+        assert_eq!(&*decrypted, b"dpapi-secret-payload");
     }
 }
 
@@ -393,9 +441,7 @@ mod token_tests {
         assert!(same == saved && !retry);
         let (empty, retry) = input("").prepare(Some(&saved), None, Some(NOW)).unwrap();
         assert!(empty == saved && !retry);
-        let (fresh, retry) = input("first-token")
-            .prepare(None, None, Some(NOW))
-            .unwrap();
+        let (fresh, retry) = input("first-token").prepare(None, None, Some(NOW)).unwrap();
         assert!(fresh.app_id.is_empty() && fresh.app_secret.is_empty() && !retry);
     }
 
@@ -444,11 +490,7 @@ mod token_tests {
         );
         for token in ["bad token".to_owned(), "t".repeat(4097)] {
             assert_eq!(
-                input(&token)
-                    .prepare(None, None, None)
-                    .err()
-                    .unwrap()
-                    .code,
+                input(&token).prepare(None, None, None).err().unwrap().code,
                 "invalid_token"
             );
         }
@@ -615,10 +657,16 @@ mod token_tests {
             let verified = pair("saved-token", TokenTransport::Query);
             let mut stored = None;
             let fingerprint = vault
-                .save_with(verified.clone(), "42".into(), false, Some(NOW), |_, record| {
-                    stored = Some(encode_keychain_record(record)?);
-                    Ok(())
-                })
+                .save_with(
+                    verified.clone(),
+                    "42".into(),
+                    false,
+                    Some(NOW),
+                    |_, record| {
+                        stored = Some(encode_keychain_record(record)?);
+                        Ok(())
+                    },
+                )
                 .unwrap();
             let stored = stored.expect("normalized, verified metadata must be persisted");
             let restored = decode_keychain_record(&stored).unwrap();
@@ -665,9 +713,13 @@ mod token_tests {
 
         let replacement = pair("next-token", TokenTransport::Query);
         let error = vault
-            .save_with(replacement.clone(), "43".into(), false, Some(NOW), |_, _| {
-                Err(vault_io())
-            })
+            .save_with(
+                replacement.clone(),
+                "43".into(),
+                false,
+                Some(NOW),
+                |_, _| Err(vault_io()),
+            )
             .unwrap_err();
         assert_eq!(error.code, vault_io().code);
         assert_eq!(vault.credentials().unwrap().token, "first-token");
@@ -734,10 +786,7 @@ mod token_tests {
     fn keychain_access_denial_blocks_replacement_and_removal() {
         let mut vault = Vault::new("fixture".into());
         vault.load_error = Some(keychain_error(-25293));
-        let candidate = vault
-            .prepare_token(input("new-token"))
-            .unwrap()
-            .credentials;
+        let candidate = vault.prepare_token(input("new-token")).unwrap().credentials;
         assert_eq!(
             vault
                 .save_with(candidate, "42".into(), false, Some(NOW), |_, _| {

@@ -282,7 +282,15 @@ fn animated_webp_uses_first_canvas_and_gif_offsets_are_composited() {
 
 #[test]
 fn tiled_orientation_matches_reference_for_all_eight_orientations_and_sample_precisions() {
-    for (width, height) in [(5, 3), (67, 41), (3, 3), (64, 64)] {
+    for (width, height) in [
+        (5, 3),
+        (67, 41),
+        (3, 3),
+        (64, 64),
+        (65, 65),
+        (67, 67),
+        (96, 96),
+    ] {
         let rgba8 = DynamicImage::ImageRgba8(RgbaImage::from_fn(width, height, |x, y| {
             Rgba([x as u8, y as u8, (x + y) as u8, (x * 17 + y * 3) as u8])
         }));
@@ -306,6 +314,21 @@ fn tiled_orientation_matches_reference_for_all_eight_orientations_and_sample_pre
                     super::orient::apply(original.clone(), orientation, &CancellationToken::new())
                         .unwrap();
                 assert_eq!(actual, expected, "sample-exact {width}x{height} exif{exif}");
+                if let DynamicImage::ImageRgb8(rgb_img) = &original {
+                    let mut buf = rgb_img.as_raw().clone();
+                    let mut scratch = Vec::new();
+                    let (rw, rh) = super::orient::apply_rgb8_buf(
+                        &mut buf,
+                        &mut scratch,
+                        width,
+                        height,
+                        orientation,
+                        &CancellationToken::new(),
+                    )
+                    .unwrap();
+                    assert_eq!((rw, rh), (expected.width(), expected.height()));
+                    assert_eq!(&buf, expected.as_rgb8().unwrap().as_raw());
+                }
             }
         }
     }
@@ -371,8 +394,8 @@ fn every_oriented_alpha_icc_png_matches_pixelwise_reference_for_eight_and_sixtee
 
 #[test]
 fn explore_preset_uses_butteraugli_1_50_baseline_and_balanced_huffman_effort() {
-    use jpegli::encoder::{ChromaSubsampling, ColorMode, Quality};
     use crate::media::jpeg_rows::{EXPLORE_BUTTERAUGLI_DISTANCE, explore_preset};
+    use jpegli::encoder::{ChromaSubsampling, ColorMode, Quality};
 
     let config = explore_preset(
         Quality::ApproxButteraugli(EXPLORE_BUTTERAUGLI_DISTANCE),
@@ -437,7 +460,7 @@ fn explore_preset_uses_butteraugli_1_50_baseline_and_balanced_huffman_effort() {
             break;
         }
         let len = u16::from_be_bytes([jpeg[i], jpeg[i + 1]]) as usize;
-        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+        if matches!(marker, 0xC0..=0xC2) {
             sof_marker = Some(marker);
         } else if marker == 0xC4 {
             dht_total_bytes += len;
@@ -450,4 +473,78 @@ fn explore_preset_uses_butteraugli_1_50_baseline_and_balanced_huffman_effort() {
         dht_total_bytes > 0 && dht_total_bytes < 420,
         "optimized Huffman tables should be compact, got {dht_total_bytes} bytes"
     );
+}
+
+#[test]
+fn edge_cases_zero_dims_truncated_inputs_and_icc_mismatch_fail_without_panicking() {
+    use crate::media::jpeg_rows;
+    use jpegli::encoder::{ChromaSubsampling, EncoderConfig};
+
+    assert!(target_dimensions(0, 100, Ladder::Album).is_empty());
+    assert!(target_dimensions(100, 0, Ladder::Playlist).is_empty());
+    assert!(target_dimensions(0, 0, Ladder::Album).is_empty());
+
+    let cancel = CancellationToken::new();
+    let cfg = EncoderConfig::new(85.0, ChromaSubsampling::Quarter);
+    assert!(jpeg_rows::encode(&[], (0, 10), cfg.clone(), &cancel).is_err());
+    assert!(jpeg_rows::encode(&[], (10, 0), cfg.clone(), &cancel).is_err());
+    assert!(jpeg_rows::encode(&[0, 1, 2], (u32::MAX, u32::MAX), cfg, &cancel).is_err());
+
+    for x in 0..=255_u8 {
+        for a in 0..=255_u8 {
+            let expected = ((u16::from(x) * u16::from(a) + 127) / 255) as u8;
+            assert_eq!(super::color::mul_div_255(x, a), expected);
+        }
+    }
+
+    let truncated_inputs: &[&[u8]] = &[
+        b"",
+        b"\xff\xd8\xff",
+        b"\xff\xd8\xff\xe0\x00\x10JFIF",
+        b"\xff\xd8\xff\xc0\x00\x07\x08\x00\x01",
+        b"\x89PNG\r\n\x1a\n",
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00",
+        b"GIF89a\x02\x00",
+        b"RIFF\x10\x00\x00\x00WEBP",
+        b"RIFF\x18\x00\x00\x00WEBPVP8L\x04\x00\x00\x00",
+    ];
+    let mut worker = TransformWorker::default();
+    for &bad in truncated_inputs {
+        assert!(
+            decode::decode(bad, SourceClass::Standard, &cancel, &mut Timings::default()).is_err()
+        );
+        assert!(
+            worker
+                .transform(bad, SourceClass::Standard, Ladder::Album, &cancel)
+                .is_err()
+        );
+    }
+
+    // RGB PNG paired with a Grayscale ICC profile and with a malformed ICC profile.
+    let gray_icc = moxcms::ColorProfile::new_gray_with_gamma(2.2)
+        .encode()
+        .unwrap();
+    let rgb = RgbImage::from_pixel(8, 8, Rgb([100, 150, 200]));
+    for bad_icc in [gray_icc, b"not-a-valid-icc-profile".to_vec()] {
+        let mut encoded = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut encoded);
+        encoder.set_icc_profile(bad_icc).unwrap();
+        encoder
+            .write_image(rgb.as_raw(), 8, 8, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(
+            decode::decode(
+                &encoded,
+                SourceClass::Standard,
+                &cancel,
+                &mut Timings::default()
+            )
+            .is_err()
+        );
+        assert!(
+            worker
+                .transform(&encoded, SourceClass::Standard, Ladder::Album, &cancel)
+                .is_err()
+        );
+    }
 }

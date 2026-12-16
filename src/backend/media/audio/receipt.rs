@@ -1,5 +1,5 @@
-use std::path::Path;
 use serde::Serialize;
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use super::super::{
@@ -8,12 +8,9 @@ use super::super::{
 };
 #[cfg(target_os = "macos")]
 use super::inspect::{inspect, verify_full_duration};
-use super::{
-    AudioRequest, Enrichment,
-    pipeline::lyrics_unavailable,
-};
-use crate::qobuz::LyricsSource;
+use super::{AudioRequest, Enrichment, pipeline::lyrics_unavailable};
 use crate::qobuz::Lyrics;
+use crate::qobuz::LyricsSource;
 
 pub(super) fn audio_receipt(
     request: AudioRequest<'_>,
@@ -77,7 +74,11 @@ pub(super) fn audio_receipt(
         )
     })?;
     Ok(Receipt {
-        kind: if request.credentials.access_mode.is_preview() { "audio_preview" } else { "audio" },
+        kind: if request.credentials.access_mode.is_preview() {
+            "audio_preview"
+        } else {
+            "audio"
+        },
         identity: request.track.id.clone(),
         variant,
     })
@@ -92,7 +93,9 @@ impl Media {
         cancel: &CancellationToken,
     ) -> Result<Option<Enrichment>, MediaError> {
         if let Some(approval) = request.replacement {
-            self.store.verify_replacement(path, &request.track.id, approval, cancel).await?;
+            self.store
+                .verify_replacement(path, &request.track.id, approval, cancel)
+                .await?;
             return Ok(None);
         }
         let lyrics = if request.options.lyrics_mode == LyricsMode::Embed {
@@ -108,18 +111,16 @@ impl Media {
         let mut conflict = None;
         for &lyrics_embedded in lyrics {
             for &cover_embedded in covers {
-                let receipt = audio_receipt(
-                    request,
-                    quality,
-                    lyrics_embedded,
-                    cover_embedded,
-                    None,
-                )?;
+                let receipt =
+                    audio_receipt(request, quality, lyrics_embedded, cover_embedded, None)?;
                 match self.store.verify_variant(path, &receipt, cancel).await {
                     Ok(Some(matched_variant)) => {
                         #[cfg(target_os = "macos")]
                         if request.require_full_duration {
-                            verify_full_duration(request.track, inspect(path, quality.format).await?)?;
+                            verify_full_duration(
+                                request.track,
+                                inspect(path, quality.format).await?,
+                            )?;
                         }
                         let saved = if lyrics_embedded {
                             serde_json::from_str::<serde_json::Value>(&matched_variant)

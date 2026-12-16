@@ -131,13 +131,13 @@ pub(super) fn open_storage_blocking(
     #[cfg(target_os = "macos")]
     let db_path = data_dir.join("suonelo.sqlite3");
     let policy = JournalPolicy::from(fs_kind);
-    let (storage, settings, bookmarks, next_bookmark) =
-        Storage::initialize_with_policy(db_path.clone(), policy)?;
+    let startup = Storage::initialize_with_startup_state(db_path.clone(), policy)?;
     Ok(MountedStorage {
-        storage,
-        settings,
-        bookmarks,
-        next_bookmark,
+        storage: startup.storage,
+        settings: startup.settings,
+        bookmarks: startup.bookmarks,
+        next_bookmark: startup.next_id,
+        has_pending_stages: startup.has_pending_stages,
         lock,
         readiness: StorageReadiness::Ready {
             mode,

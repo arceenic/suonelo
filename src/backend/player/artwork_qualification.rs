@@ -100,7 +100,7 @@ pub(crate) struct SoftwarePlayback {
 }
 impl SoftwarePlayback {
     pub fn start() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().expect("qualification temp dir");
         let path = directory.path().join("real-decoder.flac");
         super::tests::write_test_flac(&path, 30);
         let counters = Arc::new(Counters::default());
@@ -133,7 +133,7 @@ impl SoftwarePlayback {
                 }],
                 0,
             )
-            .unwrap();
+            .expect("qualification playback start");
         let deadline = Instant::now() + Duration::from_secs(2);
         while counters.periods.load(Ordering::Relaxed) == 0 {
             assert!(Instant::now() < deadline);
@@ -146,9 +146,9 @@ impl SoftwarePlayback {
         }
     }
     pub fn finish(self) -> serde_json::Value {
-        self.player.stop().unwrap();
+        self.player.stop().expect("qualification stop");
         tokio::runtime::Runtime::new()
-            .unwrap()
+            .expect("qualification tokio runtime")
             .block_on(self.player.shutdown());
         json!({"softwarePeriods":self.counters.periods.load(Ordering::Relaxed),"sourceFramesPacked":self.counters.frames.load(Ordering::Relaxed),
             "periodFrames":480,"periodUnderruns":self.counters.underruns.load(Ordering::Relaxed),

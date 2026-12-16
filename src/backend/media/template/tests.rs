@@ -224,8 +224,7 @@ fn authoritative_naming_and_safe_mode_fixtures_match_download_paths() {
             track: json!({"title": values["track title"], "performer": {"name": values["artist"]}}),
             album: json!({"title": values["album name"], "artist": {"name": values["album artist"]}, "release_date_original": values.get("year").map(|year| format!("{year}-01-01")), "media_count": 1}).into(),
         };
-        let (path, _) =
-            plan_output(Path::new(""), &options, &track, &delivered, None, 3).unwrap();
+        let (path, _) = plan_output(Path::new(""), &options, &track, &delivered, None, 3).unwrap();
         assert_eq!(
             path.to_string_lossy().replace('\\', "/"),
             case["expectedRelativePath"].as_str().unwrap(),
@@ -553,4 +552,55 @@ fn album_version_populates_album_tokens_optional_groups_cover_fallback_and_safe_
             .join("Music for the Moon (Deluxe Edition)")
             .join("03 - Quiet orbit.flac")
     );
+}
+
+#[test]
+fn deduplicate_disc_dirs_disambiguates_colliding_multi_disc_templates() {
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let root = Path::new("C:/Music");
+    let mut track = ResolvedTrack {
+        id: "11".into(),
+        title: "Song".into(),
+        album_id: "alb-multi".into(),
+        disc: 2,
+        number: 1,
+        track: json!({"title": "Song"}),
+        album: Arc::new(json!({"title": "Album", "artist": {"name": "Artist"}, "media_count": 3})),
+        unavailable: None,
+    };
+    let options = OutputOptions {
+        folder_template: "%album artist%/%album title%/Disc %disc number%".into(),
+        filename_template: "%track title%".into(),
+        ..Default::default()
+    };
+    let (path, layout) = plan_output(
+        root,
+        &options,
+        &track,
+        &DeliveredQuality::requested(4),
+        None,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        path,
+        root.join("Artist")
+            .join("Album")
+            .join("Disc 2")
+            .join("Song.flac")
+    );
+    assert_eq!(layout.disc_dirs.len(), 3);
+
+    let mut dirs = BTreeMap::from([
+        (1, PathBuf::from("C:/Music/Artist/Album")),
+        (2, PathBuf::from("C:/Music/Artist/album")),
+        (3, PathBuf::from("C:/Music/Artist/Unique")),
+    ]);
+    deduplicate_disc_dirs(&mut dirs);
+    assert_eq!(dirs[&1], PathBuf::from("C:/Music/Artist/Album/Disc 1"));
+    assert_eq!(dirs[&2], PathBuf::from("C:/Music/Artist/album/Disc 2"));
+    assert_eq!(dirs[&3], PathBuf::from("C:/Music/Artist/Unique"));
+    track.disc = 1;
 }

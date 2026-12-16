@@ -37,8 +37,8 @@ fn connection_repairs_persist_once_and_keep_explicit_preferences() {
             assert_eq!(saved.max_connections, MaxConnections::Count(expected));
             assert_eq!(saved.download_mode, DownloadMode::Concurrent);
             assert_eq!(saved.output.lyrics_mode, LyricsMode::Off);
-            assert_eq!(saved.output.tags["qobuzAlbumId"], false);
-            assert_eq!(saved.output.tags["qobuzTrackId"], true);
+            assert!(!saved.output.tags["qobuzAlbumId"]);
+            assert!(saved.output.tags["qobuzTrackId"]);
             assert_eq!(saved.output.quality, 2);
         }
     }

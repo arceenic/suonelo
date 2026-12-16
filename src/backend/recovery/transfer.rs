@@ -1,10 +1,15 @@
-use super::{FileWaiter, Observer, Recovery, RecoveryNotice, RetryBudget, seconds_left, volume};
+use super::cooldown::seconds_left;
+use super::{
+    CONCURRENT_MEDIA_LIMIT, FileWaiter, Observer, Recovery, RecoveryNotice, RetryBudget,
+    SEQUENTIAL_MEDIA_LIMIT, State, normalize_host,
+};
 use std::{path::Path, pin::Pin, sync::Arc, sync::atomic::Ordering};
 use tokio::{
     sync::futures::Notified,
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
+
 #[derive(Clone)]
 pub struct TransferContext {
     pub(super) recovery: Arc<Recovery>,
@@ -20,6 +25,7 @@ impl TransferContext {
         self.suspend = Some(token);
         self
     }
+
     pub(crate) fn is_suspended(&self) -> bool {
         self.suspend
             .as_ref()
@@ -49,14 +55,14 @@ impl TransferContext {
 
     pub(crate) async fn wait_for_media(&self, cancel: &CancellationToken) -> bool {
         self.wait_condition(cancel, || {
-            let state = self.recovery.state.lock().unwrap();
+            let state = self.recovery.lock_state();
             !state.suspended && !state.media_pause.is_cancelled()
         })
         .await
     }
 
     pub(crate) fn is_sequential(&self) -> bool {
-        let state = self.recovery.state.lock().unwrap();
+        let state = self.recovery.lock_state();
         state.sequential_media && state.media_limits.contains_key(&self.job)
     }
 
@@ -76,24 +82,9 @@ impl TransferContext {
     }
 
     pub async fn acquire(&self, host: &str, cancel: &CancellationToken) -> Option<TransferPermit> {
-        let host = host.to_ascii_lowercase();
+        let host = normalize_host(host).into_owned();
         let id = self.recovery.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut waiter = TransferWaiter {
-            recovery: &self.recovery,
-            id,
-            active: true,
-        };
-        self.recovery
-            .state
-            .lock()
-            .unwrap()
-            .file_waiters
-            .push_back(FileWaiter {
-                id,
-                job: self.job,
-                limit: self.limit,
-                host: host.clone(),
-            });
+        let mut waiter = self.enqueue_waiter(id, &host);
         let mut last_report = None;
         loop {
             let notice = self.recovery.changed.notified();
@@ -102,61 +93,70 @@ impl TransferContext {
             if cancel.is_cancelled() {
                 return None;
             }
-            let (permit, cooldown) = {
-                let mut state = self.recovery.state.lock().unwrap();
-                let cooldown = state
-                    .hosts
-                    .get(&host)
-                    .and_then(|gate| gate.until)
-                    .filter(|until| *until > Instant::now());
-                if state.next_file() == Some(id) {
-                    state.file_waiters.retain(|waiter| waiter.id != id);
-                    state.file_count += 1;
-                    *state.files_by_job.entry(self.job).or_default() += 1;
-                    state.grant_number += 1;
-                    let grant = state.grant_number;
-                    state.last_grant.insert(self.job, grant);
-                    (
-                        Some(TransferPermit {
-                            recovery: self.recovery.clone(),
-                            job: self.job,
-                            pause: state.media_pause.clone(),
-                        }),
-                        None,
-                    )
-                } else {
-                    (None, cooldown)
-                }
-            };
+            let (permit, cooldown, suspended) = self.try_acquire_slot(id, &host);
             if let Some(permit) = permit {
                 waiter.active = false;
                 drop(waiter);
                 (self.observer)(RecoveryNotice::Transferring);
                 return Some(permit);
             }
-            let deadline = cooldown.inspect(|until| {
-                if let Some(seconds) =
-                    seconds_left(*until).filter(|seconds| Some(*seconds) != last_report)
-                {
-                    last_report = Some(seconds);
-                    (self.observer)(RecoveryNotice::RateLimited { seconds });
-                }
-            });
-            let deadline = if self.recovery.state.lock().unwrap().suspended {
-                None
-            } else {
-                deadline
-            };
+            let deadline = report_cooldown(&self.observer, cooldown, suspended, &mut last_report);
             if !await_notice(notice, Some(cancel), deadline).await {
                 return None;
             }
         }
     }
 
-    pub fn disk_full(&self, path: &Path) {
-        if let Some(key) = volume(path) {
-            self.recovery.state.lock().unwrap().drives.insert(key);
+    fn enqueue_waiter(&self, id: u64, host: &str) -> TransferWaiter<'_> {
+        self.recovery
+            .lock_state()
+            .file_waiters
+            .push_back(FileWaiter {
+                id,
+                job: self.job,
+                limit: self.limit,
+                host: host.to_owned(),
+            });
+        TransferWaiter {
+            recovery: &self.recovery,
+            id,
+            active: true,
         }
+    }
+
+    fn try_acquire_slot(
+        &self,
+        id: u64,
+        host: &str,
+    ) -> (Option<TransferPermit>, Option<Instant>, bool) {
+        let mut state = self.recovery.lock_state();
+        let cooldown = state
+            .hosts
+            .get(host)
+            .and_then(|gate| gate.until)
+            .filter(|until| *until > Instant::now());
+        if state.next_file() == Some(id) {
+            state.file_waiters.retain(|waiter| waiter.id != id);
+            state.file_count += 1;
+            *state.files_by_job.entry(self.job).or_default() += 1;
+            state.grant_number += 1;
+            let grant = state.grant_number;
+            state.last_grant.insert(self.job, grant);
+            return (
+                Some(TransferPermit {
+                    recovery: self.recovery.clone(),
+                    job: self.job,
+                    pause: state.media_pause.clone(),
+                }),
+                None,
+                false,
+            );
+        }
+        (None, cooldown, state.suspended)
+    }
+
+    pub fn disk_full(&self, path: &Path) {
+        self.recovery.block_drive(path);
     }
 
     pub fn wait_for_drive(&self, path: &Path, cancel: &CancellationToken) -> bool {
@@ -172,6 +172,63 @@ impl TransferContext {
     ) -> bool {
         self.wait_condition(cancel, || self.recovery.drive_blocked(path).is_none())
             .await
+    }
+}
+
+fn report_cooldown(
+    observer: &Observer,
+    cooldown: Option<Instant>,
+    suspended: bool,
+    last_report: &mut Option<u64>,
+) -> Option<Instant> {
+    let deadline = cooldown.inspect(|until| {
+        if let Some(seconds) = seconds_left(*until).filter(|seconds| Some(*seconds) != *last_report)
+        {
+            *last_report = Some(seconds);
+            observer(RecoveryNotice::RateLimited { seconds });
+        }
+    });
+    if suspended { None } else { deadline }
+}
+
+impl State {
+    pub(super) fn capacity(&self) -> bool {
+        self.step
+            .cap
+            .is_none_or(|cap| self.api_count + self.file_count < cap)
+    }
+
+    pub(super) fn next_file(&self) -> Option<u64> {
+        let ceiling = if self.sequential_media {
+            SEQUENTIAL_MEDIA_LIMIT
+        } else {
+            CONCURRENT_MEDIA_LIMIT
+        };
+        if self.suspended
+            || self.media_pause.is_cancelled()
+            || self.file_count >= ceiling
+            || !self.capacity()
+        {
+            return None;
+        }
+        let now = Instant::now();
+        self.file_waiters
+            .iter()
+            .filter(|waiter| {
+                let limit = self
+                    .media_limits
+                    .get(&waiter.job)
+                    .copied()
+                    .unwrap_or(waiter.limit);
+                self.files_by_job.get(&waiter.job).copied().unwrap_or(0) < limit
+                    && self
+                        .hosts
+                        .get(&waiter.host)
+                        .and_then(|host| host.until)
+                        .is_none_or(|until| until <= now)
+            })
+            .min_by_key(|waiter| self.last_grant.get(&waiter.job).copied().unwrap_or(0))
+            .map(|waiter| waiter.id)
     }
 }
 
@@ -196,20 +253,20 @@ pub(super) async fn await_notice(
 }
 
 struct TransferWaiter<'a> {
-    pub(super) recovery: &'a Recovery,
-    pub(super) id: u64,
-    pub(super) active: bool,
+    recovery: &'a Recovery,
+    id: u64,
+    active: bool,
 }
 
 impl Drop for TransferWaiter<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.recovery
-                .state
-                .lock()
-                .unwrap()
-                .file_waiters
-                .retain(|waiter| waiter.id != self.id);
+            {
+                let Ok(mut state) = self.recovery.state.lock() else {
+                    return;
+                };
+                state.file_waiters.retain(|waiter| waiter.id != self.id);
+            }
             self.recovery.changed.notify_waiters();
         }
     }
@@ -222,37 +279,37 @@ pub struct TransferPermit {
 }
 
 impl TransferPermit {
-    #[cfg(test)]
-    pub fn rate_limited_host(&self, host: &str, retry_after: Option<&str>) {
-        self.recovery.rate_limited_host(host, retry_after);
-    }
-
     pub fn rate_limited_from_headers(&self, host: &str, headers: &reqwest::header::HeaderMap) {
         self.recovery.rate_limited_from_headers(host, headers);
     }
 
     pub fn success_host(&self, host: &str) {
-        if let Some(gate) = self
-            .recovery
-            .state
-            .lock()
-            .unwrap()
-            .hosts
-            .get_mut(&host.to_ascii_lowercase())
-        {
+        let host = normalize_host(host);
+        if host.is_empty() {
+            return;
+        }
+        let mut state = self.recovery.lock_state();
+        if let Some(gate) = state.hosts.get_mut(host.as_ref()) {
             gate.fallback = 0;
+            if gate.until.is_none() {
+                state.hosts.remove(host.as_ref());
+            }
         }
     }
 }
 
 impl Drop for TransferPermit {
     fn drop(&mut self) {
-        let mut state = self.recovery.state.lock().unwrap();
-        state.file_count -= 1;
-        if let Some(count) = state.files_by_job.get_mut(&self.job) {
-            *count -= 1;
-            if *count == 0 {
-                state.files_by_job.remove(&self.job);
+        {
+            let Ok(mut state) = self.recovery.state.lock() else {
+                return;
+            };
+            state.file_count = state.file_count.saturating_sub(1);
+            if let Some(count) = state.files_by_job.get_mut(&self.job) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.files_by_job.remove(&self.job);
+                }
             }
         }
         self.recovery.changed.notify_waiters();

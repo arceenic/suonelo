@@ -1,8 +1,5 @@
 mod ops;
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) use ops::{StartupPlan, plan_startup};
 
 use crate::{
@@ -57,7 +54,11 @@ impl StorageReadiness {
     pub fn dto(&self, local_root: &Path) -> DataFolderDto {
         let default_app_data_path = local_root.join("data").to_string_lossy().into_owned();
         match self {
-            Self::Ready { mode, data_dir, is_remote } => DataFolderDto {
+            Self::Ready {
+                mode,
+                data_dir,
+                is_remote,
+            } => DataFolderDto {
                 status: DataFolderStatus::Ready,
                 mode: Some(*mode),
                 path: data_dir.to_string_lossy().into_owned(),
@@ -103,7 +104,7 @@ pub(crate) async fn open_startup_custom(app: &Arc<App>, data_dir: PathBuf) {
     match result {
         Ok(mounted) => {
             app.apply_mounted_storage(mounted, false);
-            let _ = app.media.cleanup_stages().await;
+            app.cleanup_startup_stages().await;
             app.wake_scheduler();
         }
         Err(error) => {
@@ -126,7 +127,10 @@ pub async fn select_initial(
         let state = app.state();
         state.ensure_open()?;
         if matches!(state.readiness, StorageReadiness::Ready { .. }) {
-            return Err(AppError::invalid("storage", "The data folder is already initialized."));
+            return Err(AppError::invalid(
+                "storage",
+                "The data folder is already initialized.",
+            ));
         }
     }
     let (target_dir, config) = ops::resolve_selection(&app.local_root, mode, custom_path)?;
@@ -139,7 +143,7 @@ pub async fn select_initial(
     .await
     .map_err(AppError::task)??;
     app.apply_mounted_storage(mounted, true);
-    let _ = app.media.cleanup_stages().await;
+    app.cleanup_startup_stages().await;
     app.wake_scheduler();
     Ok(())
 }
@@ -152,7 +156,10 @@ pub async fn retry(app: &Arc<App>) -> Result<()> {
         match &state.readiness {
             StorageReadiness::Ready { .. } => return Ok(()),
             StorageReadiness::NeedsInitialChoice => {
-                return Err(AppError::invalid("storage", "Choose a data folder before retrying."));
+                return Err(AppError::invalid(
+                    "storage",
+                    "Choose a data folder before retrying.",
+                ));
             }
             StorageReadiness::Offline { path, .. } => path.clone(),
         }
@@ -167,7 +174,7 @@ pub async fn retry(app: &Arc<App>) -> Result<()> {
     match result {
         Ok(mounted) => {
             app.apply_mounted_storage(mounted, true);
-            let _ = app.media.cleanup_stages().await;
+            app.cleanup_startup_stages().await;
             app.wake_scheduler();
             Ok(())
         }
@@ -246,3 +253,6 @@ fn busy_error() -> AppError {
         true,
     )
 }
+
+#[cfg(test)]
+mod tests;

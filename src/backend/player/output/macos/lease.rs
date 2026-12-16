@@ -43,14 +43,20 @@ pub(super) fn await_readback(mut matches: impl FnMut() -> bool, stage: &str) -> 
     }
 }
 
+fn current_pid() -> libc::pid_t {
+    // SAFETY: `libc::getpid()` is always safe to call and returns the current process ID.
+    unsafe { libc::getpid() }
+}
+
 impl HogGuard {
     pub(super) fn acquire(
         dev: ca::AudioObjectID,
         callbacks_stopped: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let scope = hog_scope(dev).ok_or("CoreAudio hog mode is unavailable")?;
+        let pid = current_pid();
         let owner = get_prop::<libc::pid_t>(dev, addr(ca::kAudioDevicePropertyHogMode, scope))?;
-        if owner != -1 && owner != unsafe { libc::getpid() } {
+        if owner != -1 && owner != pid {
             return Err(format!("CoreAudio hog owned by PID {owner}"));
         }
         let mut guard = Self {
@@ -63,9 +69,7 @@ impl HogGuard {
             active: None,
             callbacks_stopped,
         };
-        let status = set_prop(dev, addr(ca::kAudioDevicePropertyHogMode, scope), &unsafe {
-            libc::getpid()
-        });
+        let status = set_prop(dev, addr(ca::kAudioDevicePropertyHogMode, scope), &pid);
         if status != 0 {
             return Err(format!("CoreAudio hog set OSStatus {status}"));
         }
@@ -86,10 +90,14 @@ impl HogGuard {
         Ok(guard)
     }
 
+    pub(super) fn scope(&self) -> ca::AudioObjectPropertyScope {
+        self.scope
+    }
+
     pub(super) fn verify_owner(&self) -> Result<(), String> {
         let actual: libc::pid_t =
             get_prop(self.dev, addr(ca::kAudioDevicePropertyHogMode, self.scope))?;
-        if actual != unsafe { libc::getpid() } {
+        if actual != current_pid() {
             return Err(format!("CoreAudio hog ownership lost to PID {actual}"));
         }
         Ok(())

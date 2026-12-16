@@ -1,9 +1,10 @@
 use super::artwork::read_embedded_artwork;
 use super::decoder::probe_audio_summary;
 use super::dto::{LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot};
+use super::error::PlayerError;
 use super::{Cmd, Player};
 use crate::app::App;
-use crate::error::{AppError, Result};
+use crate::error::Result;
 use crate::platform::paths::is_reparse_or_symlink;
 use crate::queue::{FileKind, JobDto, Status};
 use std::sync::atomic::Ordering;
@@ -24,7 +25,7 @@ impl Player {
                 .shared
                 .snapshot
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .expect("player snapshot mutex poisoned");
             if g.state == PlayerPlaybackState::Idle && g.queue.is_empty() {
                 g.device = settings.0;
                 g.bit_perfect_requested = settings.1;
@@ -39,7 +40,7 @@ impl Player {
         self.shared
             .channels
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("player channels mutex poisoned")
             .push(channel);
         Ok(snap)
     }
@@ -53,12 +54,7 @@ impl Player {
         let (job, device, bit_perfect, volume) = {
             let state = app.state();
             state.ensure_open()?;
-            let job = state
-                .queue
-                .snapshot()
-                .jobs
-                .into_iter()
-                .find(|j| j.id == job_id);
+            let job = state.queue.job_for_player(job_id);
             (
                 job,
                 state.settings.audio_output_device.clone(),
@@ -66,7 +62,7 @@ impl Player {
                 state.settings.player_volume,
             )
         };
-        let job = job.ok_or_else(|| AppError::invalid("player", "Release not found in queue."))?;
+        let job = job.ok_or(PlayerError::Invalid("Release not found in queue."))?;
         self.play_release_job(&job, file_id, device, bit_perfect, volume)
     }
 
@@ -86,32 +82,10 @@ impl Player {
         self.shared
             .snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .expect("player snapshot mutex poisoned")
             .volume = vol;
         self.dispatch(|reply| Cmd::Load {
             queue: tracks,
-            index,
-            device,
-            bit_perfect,
-            reply,
-        })
-    }
-
-    #[cfg(test)]
-    pub fn play_queue(&self, queue: Vec<LocalTrackEntry>, index: usize) -> Result<PlayerSnapshot> {
-        if queue.is_empty() || index >= queue.len() {
-            return Err(AppError::invalid("player", "Track index out of range."));
-        }
-        let (device, bit_perfect) = {
-            let g = self
-                .shared
-                .snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (g.device.clone(), g.bit_perfect_requested)
-        };
-        self.dispatch(|reply| Cmd::Load {
-            queue,
             index,
             device,
             bit_perfect,
@@ -125,7 +99,7 @@ impl Player {
                 .shared
                 .snapshot
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .expect("player snapshot mutex poisoned");
             g.queue
                 .iter()
                 .find(|t| t.job_id == job_id && t.file_id == file_id)
@@ -138,10 +112,7 @@ impl Player {
                 state.ensure_open()?;
                 state
                     .queue
-                    .snapshot()
-                    .jobs
-                    .into_iter()
-                    .find(|j| j.id == job_id)
+                    .job_for_player(job_id)
                     .and_then(|j| {
                         j.files.into_iter().find(|f| {
                             f.id == file_id
@@ -150,13 +121,10 @@ impl Player {
                         })
                     })
                     .and_then(|f| f.path)
-                    .ok_or_else(|| {
-                        AppError::invalid("player", "Track audio file is unavailable.")
-                    })?
+                    .ok_or(PlayerError::Invalid("Track audio file is unavailable."))?
             }
         };
-        read_embedded_artwork(&path)
-            .map_err(|m| AppError::new("player_artwork_failed", "player", m, false))
+        read_embedded_artwork(&path).map_err(|m| PlayerError::ArtworkFailed(m).into_app_error())
     }
 }
 
@@ -212,8 +180,9 @@ fn build_release_tracks(job: &JobDto, file_id: u64) -> Result<(Vec<LocalTrackEnt
             is_preview,
         });
     }
-    let idx = start_idx
-        .ok_or_else(|| AppError::invalid("player", "Selected track is not completed on disk."))?;
+    let idx = start_idx.ok_or(PlayerError::Invalid(
+        "Selected track is not completed on disk.",
+    ))?;
     Ok((tracks, idx))
 }
 
@@ -233,4 +202,39 @@ fn parse_quality_meta(quality: Option<&str>) -> (Option<u32>, Option<f64>) {
         .and_then(|n| n.parse::<f64>().ok())
         .map(|khz| khz * 1_000.0);
     (bits, rate)
+}
+
+#[cfg(test)]
+mod test_api {
+    use super::{Cmd, Player};
+    use crate::error::Result;
+    use crate::player::dto::{LocalTrackEntry, PlayerSnapshot};
+    use crate::player::error::PlayerError;
+
+    impl Player {
+        pub fn play_queue(
+            &self,
+            queue: Vec<LocalTrackEntry>,
+            index: usize,
+        ) -> Result<PlayerSnapshot> {
+            if queue.is_empty() || index >= queue.len() {
+                return Err(PlayerError::Invalid("Track index out of range.").into());
+            }
+            let (device, bit_perfect) = {
+                let g = self
+                    .shared
+                    .snapshot
+                    .lock()
+                    .expect("player snapshot mutex poisoned");
+                (g.device.clone(), g.bit_perfect_requested)
+            };
+            self.dispatch(|reply| Cmd::Load {
+                queue,
+                index,
+                device,
+                bit_perfect,
+                reply,
+            })
+        }
+    }
 }

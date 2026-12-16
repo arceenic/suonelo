@@ -1,18 +1,30 @@
 use super::OutputRequest;
 use crate::player::dto::{
-    FormatEvidence, PcmAlignment, PcmFormatDto, PcmRepresentation, SessionOutcome, SignalPathDto,
-    SignalPathMode,
+    FormatEvidence, OutputAccess, PcmAlignment, PcmFormatDto, PcmRepresentation, SessionOutcome,
+    SignalPathDto, SignalPathMode,
 };
+
+pub(super) type RankKey = (u8, u8, u8, u32, u8, u8);
 
 /// Prefer native rate without quantization, then bandwidth-preserving conversion
 /// with all source bits. Losing eight bits raises the quantization floor by 48 dB;
 /// it is never an arbitrary price paid merely to avoid filtered resampling.
 /// Same-family rates break ties only after precision and required bandwidth.
-pub(super) fn rank(req: &OutputRequest, format: &PcmFormatDto) -> (u8, u8, u8, u32, u8, u8) {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn rank(req: &OutputRequest, format: &PcmFormatDto) -> RankKey {
+    let source = super::source_format(req);
+    rank_with_source(req, &source, format)
+}
+
+/// Pre-sourced variant for sorting many candidates without re-allocating channel layouts.
+pub(super) fn rank_with_source(
+    req: &OutputRequest,
+    source: &PcmFormatDto,
+    format: &PcmFormatDto,
+) -> RankKey {
     let loss = req.bits_per_sample.saturating_sub(format.valid_bits);
     let same_rate = req.sample_rate == format.sample_rate;
-    let source = super::source_format(req);
-    let layout = if matching_layout(&source, format) {
+    let layout = if matching_layout(source, format) {
         0
     } else if format.channel_layout.is_none() && req.channels == format.channels {
         1
@@ -41,6 +53,20 @@ pub(super) fn rank(req: &OutputRequest, format: &PcmFormatDto) -> (u8, u8, u8, u
     )
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn is_unchanged_pcm(
+    req: &OutputRequest,
+    source: &PcmFormatDto,
+    format: &PcmFormatDto,
+) -> bool {
+    let exact_capable = req.is_lossless && !req.is_preview && req.bits_per_sample <= 24;
+    exact_capable
+        && format.sample_rate == source.sample_rate
+        && format.channels == source.channels
+        && format.valid_bits >= req.bits_per_sample
+        && format.representation == PcmRepresentation::SignedInteger
+}
+
 fn matching_layout(source: &PcmFormatDto, target: &PcmFormatDto) -> bool {
     source.channels == target.channels
         && source.layout_evidence != FormatEvidence::Unknown
@@ -66,36 +92,47 @@ pub(super) fn accepted(
         && format.valid_bits >= req.bits_per_sample
         && format.representation == PcmRepresentation::SignedInteger;
     let exact = unchanged && matching_layout(&source, &format);
-    if session.access == crate::player::dto::OutputAccess::Exclusive {
-        session.outcome = if exact {
-            SessionOutcome::Exact
-        } else if unchanged {
-            SessionOutcome::Unverified
-        } else {
-            SessionOutcome::Converted
-        };
-        path.mode = if exact {
-            SignalPathMode::BitPerfect
-        } else if unchanged {
-            SignalPathMode::ExclusiveUnverified
-        } else {
-            SignalPathMode::ConvertedExclusive
-        };
-        session.unity_gain = unchanged;
-        if format.sample_rate != req.sample_rate {
-            session.processing.push("sample_rate_conversion".into());
-        }
-        if format.valid_bits < req.bits_per_sample {
-            session.processing.push("precision_reduction_tpdf".into());
-        }
-        if !unchanged {
-            session.processing.push("gain".into());
-        }
+    if session.access == OutputAccess::Exclusive {
+        apply_exclusive_outcome(&mut path.mode, session, req, &format, unchanged, exact);
     }
     session.accepted_format = Some(format);
     // Successful native initialization establishes the client format. Shared engine and
     // physical hardware formats are deliberately not inferred from this descriptor.
     session.format_evidence = FormatEvidence::Observed;
+}
+
+fn apply_exclusive_outcome(
+    mode: &mut SignalPathMode,
+    session: &mut crate::player::dto::OutputSessionDto,
+    req: &OutputRequest,
+    format: &PcmFormatDto,
+    unchanged: bool,
+    exact: bool,
+) {
+    session.outcome = if exact {
+        SessionOutcome::Exact
+    } else if unchanged {
+        SessionOutcome::Unverified
+    } else {
+        SessionOutcome::Converted
+    };
+    *mode = if exact {
+        SignalPathMode::BitPerfect
+    } else if unchanged {
+        SignalPathMode::ExclusiveUnverified
+    } else {
+        SignalPathMode::ConvertedExclusive
+    };
+    session.unity_gain = unchanged;
+    if format.sample_rate != req.sample_rate {
+        session.processing.push("sample_rate_conversion".into());
+    }
+    if format.valid_bits < req.bits_per_sample {
+        session.processing.push("precision_reduction_tpdf".into());
+    }
+    if !unchanged {
+        session.processing.push("gain".into());
+    }
 }
 
 pub(super) fn integer_format(
@@ -133,6 +170,7 @@ mod tests {
             is_preview: false,
         }
     }
+
     fn format(rate: u32, bits: u8) -> PcmFormatDto {
         let req = request();
         let mut fmt = integer_format(rate, 2, bits, 32, PcmAlignment::Msb);
@@ -140,6 +178,7 @@ mod tests {
         fmt.layout_evidence = FormatEvidence::Observed;
         fmt
     }
+
     #[test]
     fn ranking_preserves_precision_then_native_rate_then_rate_family() {
         let req = request();
@@ -150,6 +189,7 @@ mod tests {
         assert!(rank(&req, &format(48_000, 32)) < rank(&req, &format(192_000, 24)));
         assert!(rank(&req, &format(48_000, 24)) < rank(&req, &format(22_050, 24)));
     }
+
     #[test]
     fn exact_requires_known_equal_order_and_proven_decoder_precision() {
         let mut req = request();
@@ -158,13 +198,22 @@ mod tests {
         fmt.channel_layout = None;
         fmt.layout_evidence = FormatEvidence::Unknown;
         accepted(&mut path, &req, "device".into(), fmt);
-        assert_eq!(path.session.unwrap().outcome, SessionOutcome::Unverified);
+        assert_eq!(
+            path.session.expect("output session").outcome,
+            SessionOutcome::Unverified
+        );
         let mut path = signal_path(&req, SignalPathMode::BitPerfect, None);
         accepted(&mut path, &req, "device".into(), format(44_100, 24));
-        assert_eq!(path.session.unwrap().outcome, SessionOutcome::Exact);
+        assert_eq!(
+            path.session.expect("output session").outcome,
+            SessionOutcome::Exact
+        );
         req.bits_per_sample = 32;
         let mut path = signal_path(&req, SignalPathMode::BitPerfect, None);
         accepted(&mut path, &req, "device".into(), format(44_100, 32));
-        assert_ne!(path.session.unwrap().outcome, SessionOutcome::Exact);
+        assert_ne!(
+            path.session.expect("output session").outcome,
+            SessionOutcome::Exact
+        );
     }
 }

@@ -32,7 +32,9 @@ pub fn begin() -> std::io::Result<()> {
         return Err(std::io::Error::other("unknown prototype mode"));
     }
     let exe = std::env::current_exe()?;
-    let root = exe.parent().unwrap();
+    let root = exe
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing executable directory"))?;
     if !root
         .components()
         .any(|p| p.as_os_str() == "round8-preload-suite")
@@ -66,7 +68,9 @@ pub fn begin() -> std::io::Result<()> {
 
 pub fn mark(stage: &str, detail: serde_json::Value) {
     if let Some(p) = PROBE.get() {
-        let mut f = p.file.lock().unwrap();
+        let Ok(mut f) = p.file.lock() else {
+            return;
+        };
         let _ = writeln!(
             f,
             "{}",
@@ -144,14 +148,19 @@ pub fn native_close(window: &tauri::Window) -> Option<bool> {
         let state = window.state::<std::sync::Arc<crate::app::App>>();
         let pending = state.state().queue.pending();
         if pending {
+            // SAFETY: `w!(...)` parameters are static null-terminated UTF-16 strings for a modal dialog.
             unsafe {
                 use windows::{
-                    Win32::UI::WindowsAndMessaging::{IDOK, MB_ICONWARNING, MB_OKCANCEL, MessageBoxW},
+                    Win32::UI::WindowsAndMessaging::{
+                        IDOK, MB_ICONWARNING, MB_OKCANCEL, MessageBoxW,
+                    },
                     core::w,
                 };
                 if MessageBoxW(
                     None,
-                    w!("Active or queued work will stop. Finalized files will be kept. Close this test session?"),
+                    w!(
+                        "Active or queued work will stop. Finalized files will be kept. Close this test session?"
+                    ),
                     w!("suonelo"),
                     MB_OKCANCEL | MB_ICONWARNING,
                 ) != IDOK
@@ -176,9 +185,10 @@ pub fn build(
     root: &Path,
 ) -> tauri::Result<()> {
     let Some(p) = PROBE.get() else {
-        WebviewWindowBuilder::from_config(app, config)?
+        let window = WebviewWindowBuilder::from_config(app, config)?
             .data_directory(root.join("data").join("webview"))
             .build()?;
+        crate::platform::icon::apply_initial(&window);
         return Ok(());
     };
     WindowBuilder::new(app, "startup")
@@ -192,7 +202,8 @@ pub fn build(
         let Some(p) = PROBE.get() else { return };
         if !p.shown.load(Ordering::SeqCst) && !p.closed.load(Ordering::SeqCst) {
             let h = deadline.clone();
-            let _ = deadline.run_on_main_thread(move || fail(&h, "30-second startup deadline".into()));
+            let _ =
+                deadline.run_on_main_thread(move || fail(&h, "30-second startup deadline".into()));
         }
     });
     mark(
@@ -214,14 +225,22 @@ pub fn build(
             )
         })
         .build()?;
+    crate::platform::icon::apply_initial(&w);
     if !p.hidden {
         mark("main_visible_at_creation", serde_json::json!({}));
     }
+    attach_webview_probe(&w, handle)?;
+    Ok(())
+}
+
+fn attach_webview_probe(w: &tauri::WebviewWindow, handle: tauri::AppHandle) -> tauri::Result<()> {
     w.with_webview(move |view| {
         mark(
             "environment_ready",
             serde_json::json!({"observation":"environment exposed by supported Tauri platform API after build"}),
         );
+        // SAFETY: Tauri supplies a live COM `ICoreWebView2Controller` on the main thread
+        // inside `with_webview`.
         unsafe {
             let result = (|| -> windows::core::Result<()> {
                 let core = view.controller().CoreWebView2()?;
@@ -245,7 +264,9 @@ pub fn build(
                     "controller_ready",
                     serde_json::json!({"browser_pid":pid,"process_failed_listener":true}),
                 );
-                PROBE.get().unwrap().controller.store(true, Ordering::SeqCst);
+                if let Some(p) = PROBE.get() {
+                    p.controller.store(true, Ordering::SeqCst);
+                }
                 reveal(&handle);
                 Ok(())
             })();
@@ -253,6 +274,5 @@ pub fn build(
                 fail(&handle, format!("native observer registration: {e}"));
             }
         }
-    })?;
-    Ok(())
+    })
 }

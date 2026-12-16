@@ -1,6 +1,9 @@
 use super::{OutputRequest, PcmTarget, WaveFormatSpec, com, wa};
+use crate::player::dto::{FormatEvidence, PcmAlignment, PcmFormatDto, PcmRepresentation};
+use crate::player::output::negotiation::{RankKey, integer_format, rank_with_source};
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::core::{GUID, HRESULT};
+
 pub(super) fn channel_mask(ch: u16) -> u32 {
     match ch {
         1 => 0x4,
@@ -55,11 +58,38 @@ fn make_pcm(rate: u32, ch: u16, bits: u16) -> wa::WAVEFORMATEX {
     }
 }
 
-pub(super) fn describe(spec: WaveFormatSpec) -> crate::player::dto::PcmFormatDto {
-    use crate::player::dto::{FormatEvidence, PcmAlignment};
+fn layout_from_mask(mask: u32) -> Option<Vec<String>> {
+    if mask == 0 {
+        return None;
+    }
+    const LABELS: [&str; 11] = [
+        "front_left",
+        "front_right",
+        "front_center",
+        "lfe",
+        "back_left",
+        "back_right",
+        "front_left_center",
+        "front_right_center",
+        "back_center",
+        "side_left",
+        "side_right",
+    ];
+    Some(
+        LABELS
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, label)| (*label).to_string())
+            .collect(),
+    )
+}
+
+pub(super) fn describe(spec: WaveFormatSpec) -> PcmFormatDto {
     let (wave, valid, mask) = match spec {
         WaveFormatSpec::Extensible(ext) => (
             ext.Format,
+            // SAFETY: `ext` is an initialized `WAVEFORMATEXTENSIBLE`; `Samples` is a `u16` union.
             unsafe { ext.Samples.wValidBitsPerSample },
             ext.dwChannelMask,
         ),
@@ -79,7 +109,7 @@ pub(super) fn describe(spec: WaveFormatSpec) -> crate::player::dto::PcmFormatDto
     } else {
         PcmAlignment::Packed
     };
-    let mut format = crate::player::output::negotiation::integer_format(
+    let mut format = integer_format(
         wave.nSamplesPerSec,
         wave.nChannels,
         valid as u8,
@@ -88,53 +118,35 @@ pub(super) fn describe(spec: WaveFormatSpec) -> crate::player::dto::PcmFormatDto
     );
     let float = match spec {
         WaveFormatSpec::Extensible(ext) => {
-            let subtype = ext.SubFormat;
-            subtype == super::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            let subformat = ext.SubFormat;
+            subformat == super::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
         }
         WaveFormatSpec::Pcm(wave) => wave.wFormatTag == 3,
     };
     if float {
-        format.representation = crate::player::dto::PcmRepresentation::Float;
+        format.representation = PcmRepresentation::Float;
     }
-    if mask != 0 {
-        const LABELS: [&str; 11] = [
-            "front_left",
-            "front_right",
-            "front_center",
-            "lfe",
-            "back_left",
-            "back_right",
-            "front_left_center",
-            "front_right_center",
-            "back_center",
-            "side_left",
-            "side_right",
-        ];
-        format.channel_layout = Some(
-            LABELS
-                .iter()
-                .enumerate()
-                .filter(|(bit, _)| mask & (1 << bit) != 0)
-                .map(|(_, label)| (*label).to_string())
-                .collect(),
-        );
+    if let Some(layout) = layout_from_mask(mask) {
+        format.channel_layout = Some(layout);
         format.layout_evidence = FormatEvidence::Observed;
     }
     format
 }
 
-pub(super) fn shared_engine_format(
-    client: &wa::IAudioClient,
-) -> Option<crate::player::dto::PcmFormatDto> {
+pub(super) fn shared_engine_format(client: &wa::IAudioClient) -> Option<PcmFormatDto> {
+    // SAFETY: `client` is a valid `IAudioClient`; `GetMixFormat` returns a CoTaskMem pointer.
     let pointer = unsafe { client.GetMixFormat() }.ok()?;
+    // SAFETY: `pointer` points to an initialized `WAVEFORMATEX` allocated by WASAPI.
     let wave = unsafe { pointer.read_unaligned() };
     let spec = if wave.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && wave.cbSize >= 22 {
+        // SAFETY: `cbSize >= 22` guarantees WASAPI allocated a full `WAVEFORMATEXTENSIBLE`.
         WaveFormatSpec::Extensible(unsafe {
             pointer.cast::<wa::WAVEFORMATEXTENSIBLE>().read_unaligned()
         })
     } else {
         WaveFormatSpec::Pcm(wave)
     };
+    // SAFETY: `pointer` was allocated by `GetMixFormat` via `CoTaskMemAlloc`.
     unsafe { com::CoTaskMemFree(Some(pointer.cast())) };
     let supported = match spec {
         WaveFormatSpec::Extensible(ext) => {
@@ -166,7 +178,8 @@ pub(super) fn exclusive_candidates(req: &OutputRequest) -> Vec<(WaveFormatSpec, 
     ];
     rates.sort_unstable();
     rates.dedup();
-    let mut candidates = Vec::new();
+    let source = crate::player::output::source_format(req);
+    let mut ranked: Vec<(RankKey, WaveFormatSpec, PcmTarget)> = Vec::new();
     for rate in rates {
         for (container, valid) in [(16, 16), (24, 24), (32, 24), (32, 32), (32, 16)] {
             for mask in [channel_mask(req.channels), 0] {
@@ -178,10 +191,9 @@ pub(super) fn exclusive_candidates(req: &OutputRequest) -> Vec<(WaveFormatSpec, 
                     KSDATAFORMAT_SUBTYPE_PCM,
                     mask,
                 ));
-                if let Some(target) =
-                    crate::player::output::packing::target_for_format(&describe(spec))
-                {
-                    candidates.push((spec, target));
+                let dto = describe(spec);
+                if let Some(target) = crate::player::output::packing::target_for_format(&dto) {
+                    ranked.push((rank_with_source(req, &source, &dto), spec, target));
                 }
             }
         }
@@ -190,20 +202,26 @@ pub(super) fn exclusive_candidates(req: &OutputRequest) -> Vec<(WaveFormatSpec, 
             (24, PcmTarget::S24PackedLe),
             (32, PcmTarget::S32Le),
         ] {
-            candidates.push((
-                WaveFormatSpec::Pcm(make_pcm(rate, req.channels, bits)),
-                target,
-            ));
+            let spec = WaveFormatSpec::Pcm(make_pcm(rate, req.channels, bits));
+            let dto = describe(spec);
+            ranked.push((rank_with_source(req, &source, &dto), spec, target));
         }
     }
-    candidates
-        .sort_by_key(|(spec, _)| crate::player::output::negotiation::rank(req, &describe(*spec)));
-    candidates
+    ranked.sort_by_key(|(rank, _, _)| *rank);
+    ranked
+        .into_iter()
+        .map(|(_, spec, target)| (spec, target))
+        .collect()
+}
+
+fn aligned_buffer_duration(frames: u32, rate: u32) -> i64 {
+    let rate = u128::from(rate.max(1));
+    ((u128::from(frames) * 10_000_000 + rate / 2) / rate).min(i64::MAX as u128) as i64
 }
 
 fn init_exclusive_once(
     device: &wa::IMMDevice,
-    wfx: *const wa::WAVEFORMATEX,
+    spec: &WaveFormatSpec,
     event_driven: bool,
     duration: i64,
     periodicity: i64,
@@ -213,52 +231,57 @@ fn init_exclusive_once(
     } else {
         0
     };
-    {
-        let mut client: wa::IAudioClient =
-            unsafe { device.Activate(com::CLSCTX_ALL, None) }.map_err(|e| e.code())?;
-        match unsafe {
-            client.Initialize(
-                wa::AUDCLNT_SHAREMODE_EXCLUSIVE,
-                flags,
-                duration,
-                periodicity,
-                wfx,
-                None,
-            )
-        } {
-            Ok(()) => {
-                let frames = unsafe { client.GetBufferSize() }.map_err(|e| e.code())?;
-                Ok((client, frames))
-            }
-            Err(err) if err.code() == wa::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
-                let frames = unsafe { client.GetBufferSize() }.map_err(|e| e.code())?;
-                let rate = unsafe { (*wfx).nSamplesPerSec.max(1) };
-                let aligned = ((10_000_000.0 * f64::from(frames)) / f64::from(rate) + 0.5) as i64;
-                drop(client);
-                client = unsafe { device.Activate(com::CLSCTX_ALL, None) }.map_err(|e| e.code())?;
-                let p = if event_driven { aligned } else { 0 };
-                unsafe {
-                    client.Initialize(
-                        wa::AUDCLNT_SHAREMODE_EXCLUSIVE,
-                        flags,
-                        aligned,
-                        p,
-                        wfx,
-                        None,
-                    )
-                }
-                .map_err(|e| e.code())?;
-                let final_frames = unsafe { client.GetBufferSize() }.map_err(|e| e.code())?;
-                Ok((client, final_frames))
-            }
-            Err(err) => Err(err.code()),
+    let wfx = spec.as_ptr();
+    // SAFETY: `device` is a valid `IMMDevice` and COM is initialized on this thread.
+    let mut client: wa::IAudioClient =
+        unsafe { device.Activate(com::CLSCTX_ALL, None) }.map_err(|e| e.code())?;
+    // SAFETY: `wfx` points to a valid `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` for exclusive mode.
+    match unsafe {
+        client.Initialize(
+            wa::AUDCLNT_SHAREMODE_EXCLUSIVE,
+            flags,
+            duration,
+            periodicity,
+            wfx,
+            None,
+        )
+    } {
+        Ok(()) => {
+            // SAFETY: `client` was initialized above.
+            let frames = unsafe { client.GetBufferSize() }.map_err(|e| e.code())?;
+            Ok((client, frames))
         }
+        Err(err) if err.code() == wa::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+            // SAFETY: `GetBufferSize` returns the aligned frame count after `BUFFER_SIZE_NOT_ALIGNED`.
+            let frames = unsafe { client.GetBufferSize() }.map_err(|e| e.code())?;
+            let aligned = aligned_buffer_duration(frames, spec.sample_rate());
+            drop(client);
+            // SAFETY: Reactivating a fresh `IAudioClient` on `device` after aligned buffer size query.
+            client = unsafe { device.Activate(com::CLSCTX_ALL, None) }.map_err(|e| e.code())?;
+            let p = if event_driven { aligned } else { 0 };
+            // SAFETY: `wfx` remains valid and `aligned` matches the hardware-aligned buffer duration.
+            unsafe {
+                client.Initialize(
+                    wa::AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    flags,
+                    aligned,
+                    p,
+                    wfx,
+                    None,
+                )
+            }
+            .map_err(|e| e.code())?;
+            // SAFETY: `client` was initialized above.
+            let final_frames = unsafe { client.GetBufferSize() }.map_err(|e| e.code())?;
+            Ok((client, final_frames))
+        }
+        Err(err) => Err(err.code()),
     }
 }
 
 pub(super) fn init_exclusive(
     device: &wa::IMMDevice,
-    wfx: *const wa::WAVEFORMATEX,
+    spec: &WaveFormatSpec,
     def_p: i64,
     min_p: i64,
 ) -> Result<(wa::IAudioClient, u32, bool), String> {
@@ -274,7 +297,7 @@ pub(super) fn init_exclusive(
     }
     let mut first = None;
     for period in &periods {
-        match init_exclusive_once(device, wfx, true, *period, *period) {
+        match init_exclusive_once(device, spec, true, *period, *period) {
             Ok((client, frames)) => return Ok((client, frames, true)),
             Err(hr) => {
                 first.get_or_insert(hr);
@@ -287,7 +310,7 @@ pub(super) fn init_exclusive(
         }
     }
     let pull_dur = periods[0].max(100_000).saturating_mul(4);
-    let (client, frames) = init_exclusive_once(device, wfx, false, pull_dur, 0).map_err(|hr| {
+    let (client, frames) = init_exclusive_once(device, spec, false, pull_dur, 0).map_err(|hr| {
         format!(
             "Exclusive event Initialize: 0x{:08x}; pull Initialize: 0x{:08x}",
             first.unwrap_or(hr).0 as u32,

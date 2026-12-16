@@ -1,3 +1,8 @@
+mod additions;
+pub(super) mod admission;
+mod collect;
+mod resolve;
+
 use crate::{
     app::App,
     media::AudioReplacement,
@@ -13,13 +18,11 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use super::{Phase, Queue, Status, releases::ReleaseScope, runner::run_job};
-
-mod admission;
-mod resolve;
+use additions::resolve_active_additions;
 use admission::select_run_tasks;
-#[cfg(test)]
-pub(super) use admission::write_destinations;
-use resolve::{resolve_active_additions, resolve_batch};
+use collect::{collect_active_addition_tasks, collect_candidate_paths, collect_plan_tasks};
+use resolve::resolve_batch;
+
 pub(super) struct PlanTask {
     pub(super) lifecycle_cycle: u64,
     pub(super) id: u64,
@@ -101,90 +104,134 @@ pub async fn scheduler(app: Arc<App>) {
     }
 }
 
+struct ScheduledPrep {
+    account: Credentials,
+    epoch: u64,
+    interval: Duration,
+    plan_batch: Option<(u64, Vec<PlanTask>)>,
+    additions: Vec<ActiveAdditionTask>,
+    check_paths: HashSet<PathBuf>,
+}
+
+fn schedule_interval(settings: &Settings) -> Duration {
+    Duration::try_from_secs_f64(settings.interval_seconds).unwrap_or(Duration::MAX)
+}
+
 pub(super) fn schedule(app: &Arc<App>) -> Option<super::deadline::Deadline> {
-    let (account, epoch, interval, check_paths) = {
-        let mut state = app.state();
-        let Some(account) = sync_recovery_and_rate(app, &mut state) else {
-            return super::deadline::next(
-                app,
-                &state.queue,
-                Duration::try_from_secs_f64(state.settings.interval_seconds)
-                    .unwrap_or(Duration::MAX),
-            );
-        };
-        let epoch = state.account_epoch;
-        let interval =
-            Duration::try_from_secs_f64(state.settings.interval_seconds).unwrap_or(Duration::MAX);
-        let queue = &mut state.queue;
-        if queue.apply_search_coverage() {
-            queue.changed();
-        }
-        if let Some((batch_id, tasks)) = collect_plan_tasks(queue, app) {
-            app.tasks.spawn(resolve_batch(
-                app.clone(),
-                account.clone(),
-                epoch,
-                batch_id,
-                tasks,
-            ));
-        }
-        for addition in collect_active_addition_tasks(queue, app) {
-            app.tasks.spawn(resolve_active_additions(
-                app.clone(),
-                account.clone(),
-                epoch,
-                addition,
-            ));
-        }
-        let paths = collect_candidate_paths(app, queue);
-        (account, epoch, interval, paths)
+    let (prep, dispatch1) = prepare_schedule_phase(app);
+    dispatch1.flush(app);
+    let prep = match prep {
+        Ok(prep) => prep,
+        Err(deadline) => return deadline,
     };
-    let valid_dirs: HashSet<PathBuf> = check_paths
+    if let Some((batch_id, tasks)) = prep.plan_batch {
+        app.tasks.spawn(resolve_batch(
+            app.clone(),
+            prep.account.clone(),
+            prep.epoch,
+            batch_id,
+            tasks,
+        ));
+    }
+    for addition in prep.additions {
+        app.tasks.spawn(resolve_active_additions(
+            app.clone(),
+            prep.account.clone(),
+            prep.epoch,
+            addition,
+        ));
+    }
+    let valid_dirs: HashSet<PathBuf> = prep
+        .check_paths
         .into_iter()
         .filter(|path| path.is_dir())
         .collect();
+    let ((run_task, deadline), dispatch2) = {
+        let mut state = app.state();
+        let current_interval = schedule_interval(&state.settings);
+        let ready = !state.closing
+            && state.account_epoch == prep.epoch
+            && app.lifecycle.admission().is_some();
+        let now = Instant::now();
+        state.queue.with_dispatch(|queue| {
+            let task = ready
+                .then(|| {
+                    select_run_tasks(
+                        app,
+                        queue,
+                        &prep.account,
+                        prep.epoch,
+                        prep.interval,
+                        &valid_dirs,
+                        now,
+                    )
+                })
+                .flatten();
+            let active_interval = if ready {
+                prep.interval
+            } else {
+                current_interval
+            };
+            let deadline = super::deadline::next_at(app, queue, active_interval, now);
+            (task, deadline)
+        })
+    };
+    dispatch2.flush(app);
+    if let Some(task) = run_task {
+        app.tasks.spawn(run_job(app.clone(), prep.account, task));
+    }
+    deadline
+}
+
+fn prepare_schedule_phase(
+    app: &Arc<App>,
+) -> (
+    Result<ScheduledPrep, Option<super::deadline::Deadline>>,
+    super::PendingDispatch,
+) {
     let mut state = app.state();
-    if state.closing || state.account_epoch != epoch || app.lifecycle.admission().is_none() {
-        return super::deadline::next(
-            app,
-            &state.queue,
-            Duration::try_from_secs_f64(state.settings.interval_seconds).unwrap_or(Duration::MAX),
+    let interval = schedule_interval(&state.settings);
+    if state.queue_restore_pending {
+        return (
+            Err(super::deadline::next_at(
+                app,
+                &state.queue,
+                interval,
+                Instant::now(),
+            )),
+            super::PendingDispatch::default(),
         );
     }
-    if let Some(task) = select_run_tasks(
-        app,
-        &mut state.queue,
-        &account,
-        epoch,
-        interval,
-        &valid_dirs,
-    ) {
-        app.tasks.spawn(run_job(app.clone(), account, task));
-    }
-    super::deadline::next(app, &state.queue, interval)
+    state.queue.begin_dispatch();
+    sync_recovery_and_rate(app, &mut state);
+    let account = prepare_scheduler_account(app, &mut state);
+    let result = match account {
+        None => Err(super::deadline::next_at(
+            app,
+            &state.queue,
+            interval,
+            Instant::now(),
+        )),
+        Some((account, epoch)) => {
+            let queue = &mut state.queue;
+            if queue.apply_search_coverage() {
+                queue.changed();
+            }
+            Ok(ScheduledPrep {
+                account,
+                epoch,
+                interval,
+                plan_batch: collect_plan_tasks(queue, app),
+                additions: collect_active_addition_tasks(queue, app),
+                check_paths: collect_candidate_paths(app, queue),
+            })
+        }
+    };
+    let dispatch = state.queue.finish_dispatch();
+    (result, dispatch)
 }
 
-fn collect_candidate_paths(app: &App, queue: &Queue) -> HashSet<PathBuf> {
-    let mut paths = HashSet::new();
-    for job in queue
-        .jobs
-        .values()
-        .filter(|job| job.phase == Phase::Eligible)
-    {
-        if let Some(dest) = job.settings.destination(&app.root) {
-            paths.insert(dest);
-        }
-        for layout in job.pinned.values() {
-            paths.insert(layout.album_root.clone());
-        }
-    }
-    paths
-}
-
-fn sync_recovery_and_rate(app: &Arc<App>, state: &mut crate::app::AppState) -> Option<Credentials> {
-    if state.queue_restore_pending {
-        return None;
-    }
+fn sync_recovery_and_rate(app: &Arc<App>, state: &mut crate::app::AppState) {
     let now = Instant::now();
     let drained = app.meter.drain();
     if drained > 0 {
@@ -202,6 +249,12 @@ fn sync_recovery_and_rate(app: &Arc<App>, state: &mut crate::app::AppState) -> O
             app.qobuz.recovery().release_drive(&path);
         }
     }
+}
+
+fn prepare_scheduler_account(
+    app: &Arc<App>,
+    state: &mut crate::app::AppState,
+) -> Option<(Credentials, u64)> {
     if state.closing || state.ensure_ready().is_err() || app.lifecycle.admission().is_none() {
         return None;
     }
@@ -214,24 +267,29 @@ fn sync_recovery_and_rate(app: &Arc<App>, state: &mut crate::app::AppState) -> O
         return None;
     }
     let account = state.account.clone()?;
-    if !app.lifecycle.queue_ready(state.account_epoch) {
-        if let Some(admission) = app.lifecycle.begin_queue_probe(state.account_epoch) {
+    let epoch = state.account_epoch;
+    if !app.lifecycle.queue_ready(epoch) {
+        if let Some(admission) = app.lifecycle.begin_queue_probe(epoch) {
             app.tasks.spawn(crate::lifecycle::revalidate::queue(
                 app.clone(),
                 admission,
-                state.account_epoch,
+                epoch,
                 state.fingerprint.clone(),
                 state.vault.account_id().map(str::to_owned),
-                account.clone(),
+                account,
             ));
         }
         return None;
     }
     state.queue.resume();
-    let api_wait = app.qobuz.api_waiting_reason(&account);
+    update_planning_status(app, &mut state.queue, &account);
+    Some((account, epoch))
+}
+
+fn update_planning_status(app: &App, queue: &mut Queue, account: &Credentials) {
+    let api_wait = app.qobuz.api_waiting_reason(account);
     let mut waiting_changed = false;
-    for job in state
-        .queue
+    for job in queue
         .jobs
         .values_mut()
         .filter(|job| job.phase == Phase::Planning)
@@ -251,111 +309,6 @@ fn sync_recovery_and_rate(app: &Arc<App>, state: &mut crate::app::AppState) -> O
         }
     }
     if waiting_changed {
-        state.queue.changed();
+        queue.changed();
     }
-    Some(account)
-}
-
-fn collect_plan_tasks(queue: &mut Queue, app: &App) -> Option<(u64, Vec<PlanTask>)> {
-    let admission = app.lifecycle.admission()?;
-    let preparing = queue
-        .batches
-        .values()
-        .filter(|batch| batch.planning)
-        .count();
-    let next_batch = (preparing < 2)
-        .then(|| {
-            queue
-                .batches
-                .iter()
-                .find(|(id, batch)| {
-                    !batch.planning
-                        && batch.jobs.iter().any(|job_id| {
-                            queue
-                                .jobs
-                                .get(job_id)
-                                .is_some_and(|job| job.batch == **id && job.phase == Phase::Waiting)
-                        })
-                })
-                .map(|(id, _)| *id)
-        })
-        .flatten()?;
-    let batch = queue.batches.get_mut(&next_batch).unwrap();
-    batch.planning = true;
-    let mut tasks = Vec::new();
-    for job_id in &batch.jobs {
-        let Some(job) = queue
-            .jobs
-            .get_mut(job_id)
-            .filter(|job| job.batch == next_batch && job.phase == Phase::Waiting)
-        else {
-            continue;
-        };
-        let addition_scope = if job.plan.is_some() {
-            job.pending_additions.take()
-        } else {
-            None
-        };
-        job.phase = Phase::Planning;
-        job.running = true;
-        job.dto.status = Status::Downloading;
-        job.dto.reason = Some("Resolving Qobuz links and counting tracks…".into());
-        tasks.push(PlanTask {
-            lifecycle_cycle: admission.cycle,
-            id: *job_id,
-            generation: job.generation,
-            key: job.link.key.clone(),
-            existing: job.plan.clone(),
-            release_id: job.release_id.clone(),
-            release_scope: job.release_scope.clone(),
-            addition_scope,
-            limited_to_album_releases: job.settings.output.limited_to_album_releases,
-            smart_discography: job.settings.output.smart_discography,
-            cancel: app
-                .lifecycle
-                .bind(&job.cancel, &app.stop, &app.tasks)
-                .map(|(_, cancel)| cancel)
-                .unwrap_or_else(|| {
-                    let cancel = CancellationToken::new();
-                    cancel.cancel();
-                    cancel
-                }),
-        });
-    }
-    queue.changed();
-    Some((next_batch, tasks))
-}
-
-fn collect_active_addition_tasks(queue: &mut Queue, app: &App) -> Vec<ActiveAdditionTask> {
-    let mut tasks = Vec::new();
-    for job in queue.jobs.values_mut() {
-        if job.phase != Phase::Active || job.resolving_additions || job.cancel.is_cancelled() {
-            continue;
-        }
-        let Some(album_id) = job.release_id.clone() else {
-            continue;
-        };
-        let Some(scope) = job.pending_additions.take() else {
-            continue;
-        };
-        job.resolving_additions = true;
-        tasks.push(ActiveAdditionTask {
-            lifecycle_cycle: app.lifecycle.snapshot().cycle,
-            id: job.dto.id,
-            generation: job.generation,
-            album_id,
-            scope,
-            limited_to_album_releases: job.settings.output.limited_to_album_releases,
-            cancel: app
-                .lifecycle
-                .bind(&job.cancel, &app.stop, &app.tasks)
-                .map(|(_, cancel)| cancel)
-                .unwrap_or_else(|| {
-                    let cancel = CancellationToken::new();
-                    cancel.cancel();
-                    cancel
-                }),
-        });
-    }
-    tasks
 }

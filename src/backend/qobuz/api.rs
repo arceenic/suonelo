@@ -1,10 +1,14 @@
 use super::{
     API, ApiError, Credentials, Params, QobuzClient, QobuzError, TokenTransport, account_key,
-    api_response, clean_metadata, network_failure, no_response,
+    clean_metadata,
+    response::{api_response, api_response_typed, network_failure, no_response},
 };
 use crate::recovery::{ApiOutcome, RetryBudget};
-use reqwest::{RequestBuilder, StatusCode, header::HeaderValue};
+use reqwest::{RequestBuilder, Response, StatusCode, header::HeaderValue};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::{borrow::Cow, future::Future};
+
 impl QobuzClient {
     pub(super) async fn request(
         &self,
@@ -16,21 +20,23 @@ impl QobuzClient {
             .await
     }
 
-    pub(super) fn authenticated_request(
+    fn authenticated_request_slice(
         &self,
         endpoint: &'static str,
-        mut params: Params,
+        params: &[(&'static str, String)],
         credentials: &Credentials,
     ) -> Result<RequestBuilder, ApiError> {
-        let request = self
-            .api
-            .get(format!("{API}{endpoint}"))
-            .header("X-App-Id", &credentials.app_id);
+        #[cfg(test)]
+        let base = self.bench_api_base.as_deref().unwrap_or(API);
+        #[cfg(not(test))]
+        let base = API;
+        let client = self.api_client()?;
+        let request = client
+            .get(format!("{base}{endpoint}"))
+            .header("X-App-Id", &credentials.app_id)
+            .query(params);
         match credentials.transport {
-            TokenTransport::Query => {
-                params.push(("user_auth_token", credentials.token.clone()));
-                Ok(request.query(&params))
-            }
+            TokenTransport::Query => Ok(request.query(&[("user_auth_token", &credentials.token)])),
             TokenTransport::HeaderOnly => {
                 let mut token = HeaderValue::from_str(&credentials.token).map_err(|_| {
                     QobuzError::new(
@@ -40,9 +46,19 @@ impl QobuzClient {
                     )
                 })?;
                 token.set_sensitive(true);
-                Ok(request.query(&params).header("X-User-Auth-Token", token))
+                Ok(request.header("X-User-Auth-Token", token))
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn authenticated_request(
+        &self,
+        endpoint: &'static str,
+        params: Params,
+        credentials: &Credentials,
+    ) -> Result<RequestBuilder, ApiError> {
+        self.authenticated_request_slice(endpoint, &params, credentials)
     }
 
     pub(super) async fn request_with_budget(
@@ -56,28 +72,60 @@ impl QobuzClient {
         if let Some(fixture) = &self.fixture {
             return (fixture.api)(endpoint, params(), credentials);
         }
+        self.execute_with_recovery(
+            endpoint,
+            || Cow::Owned(params()),
+            credentials,
+            budget,
+            |response| api_response(response, credentials, endpoint),
+        )
+        .await
+    }
+
+    async fn execute_with_recovery<'a, T, Fut>(
+        &self,
+        endpoint: &'static str,
+        params: impl Fn() -> Cow<'a, [(&'static str, String)]>,
+        credentials: &Credentials,
+        budget: &RetryBudget,
+        decode: impl Fn(Response) -> Fut,
+    ) -> Result<T, ApiError>
+    where
+        Fut: Future<Output = Result<T, ApiError>>,
+    {
+        #[cfg(test)]
+        if self.bypass_recovery {
+            let response = self
+                .authenticated_request_slice(endpoint, &params(), credentials)?
+                .send()
+                .await
+                .map_err(|error| ApiError::from(network_failure(&error)))?;
+            return decode(response).await;
+        }
         let request = self.recovery.request(account_key(credentials));
         loop {
             let permit = request.acquire().await;
             let response = self
-                .authenticated_request(endpoint, params(), credentials)?
+                .authenticated_request_slice(endpoint, &params(), credentials)?
                 .send()
                 .await;
-            let result = match response {
-                Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
-                    let retry_after = crate::recovery::retry_after_header(response.headers());
-                    permit.finish(ApiOutcome::RateLimited(retry_after));
-                    if budget.single_attempt {
-                        return Err(QobuzError::new(
-                            "rate_limit",
-                            "Qobuz is limiting requests. Try again after the cooldown.",
-                            true,
-                        )
-                        .into());
-                    }
-                    continue;
+            if let Ok(resp) = &response
+                && resp.status() == StatusCode::TOO_MANY_REQUESTS
+            {
+                let retry_after = crate::recovery::retry_after_header(resp.headers());
+                permit.finish(ApiOutcome::RateLimited(retry_after));
+                if budget.single_attempt {
+                    return Err(QobuzError::new(
+                        "rate_limit",
+                        "Qobuz is limiting requests. Try again after the cooldown.",
+                        true,
+                    )
+                    .into());
                 }
-                Ok(response) => api_response(response, credentials, endpoint).await,
+                continue;
+            }
+            let result = match response {
+                Ok(resp) => decode(resp).await,
                 Err(error) => {
                     let failure = network_failure(&error);
                     if budget.defer_no_response
@@ -97,37 +145,12 @@ impl QobuzClient {
                     Err(failure.into())
                 }
             };
-            let outcome = match &result {
-                Ok(_) => ApiOutcome::Success,
-                Err(error) if error.error.code == "rate_limit" => ApiOutcome::RateLimited(None),
-                Err(error) if error.error.code == "api_timeout" => ApiOutcome::TimedOut,
-                Err(error) if error.error.code == "network" => ApiOutcome::Transient,
-                Err(_) => ApiOutcome::Rejected,
-            };
+            let outcome = classify_result(&result);
             let probing = permit.probing();
             permit.finish(outcome);
-            if budget.single_attempt {
+            if budget.single_attempt || !should_retry(outcome, probing, budget, &request).await {
                 return result;
             }
-            match outcome {
-                ApiOutcome::RateLimited(_) => continue,
-                ApiOutcome::TimedOut | ApiOutcome::Transient => {
-                    let reason = if matches!(outcome, ApiOutcome::TimedOut) {
-                        "Qobuz API request timed out. Retrying…"
-                    } else {
-                        "Qobuz API connection was interrupted. Retrying…"
-                    };
-                    if budget.wait(reason).await {
-                        continue;
-                    }
-                    if probing {
-                        request.block_probe();
-                        continue;
-                    }
-                }
-                _ => (),
-            }
-            return result;
         }
     }
 
@@ -138,7 +161,13 @@ impl QobuzClient {
         credentials: &Credentials,
     ) -> Result<Value, QobuzError> {
         let mut value = self
-            .request(endpoint, || params.clone(), credentials)
+            .execute_with_recovery(
+                endpoint,
+                || Cow::Borrowed(&params),
+                credentials,
+                &RetryBudget::default(),
+                |response| api_response(response, credentials, endpoint),
+            )
             .await
             .map_err(|failure| failure.error)?;
         if !value.is_object() {
@@ -148,5 +177,67 @@ impl QobuzClient {
         }
         clean_metadata(&mut value);
         Ok(value)
+    }
+
+    pub(super) async fn catalog_typed<T: DeserializeOwned>(
+        &self,
+        endpoint: &'static str,
+        params: Params,
+        credentials: &Credentials,
+    ) -> Result<T, QobuzError> {
+        #[cfg(all(target_os = "macos", test))]
+        if let Some(fixture) = &self.fixture {
+            let value =
+                (fixture.api)(endpoint, params, credentials).map_err(|failure| failure.error)?;
+            return serde_json::from_value::<T>(value).map_err(|_| {
+                QobuzError::invalid_response("Qobuz returned an unreadable API response.")
+            });
+        }
+        self.execute_with_recovery(
+            endpoint,
+            || Cow::Borrowed(&params),
+            credentials,
+            &RetryBudget::default(),
+            |response| api_response_typed(response, credentials, endpoint),
+        )
+        .await
+        .map_err(|failure| failure.error)
+    }
+}
+
+fn classify_result<T>(result: &Result<T, ApiError>) -> ApiOutcome<'_> {
+    match result {
+        Ok(_) => ApiOutcome::Success,
+        Err(error) if error.error.code == "rate_limit" => ApiOutcome::RateLimited(None),
+        Err(error) if error.error.code == "api_timeout" => ApiOutcome::TimedOut,
+        Err(error) if error.error.code == "network" => ApiOutcome::Transient,
+        Err(_) => ApiOutcome::Rejected,
+    }
+}
+
+async fn should_retry<'a>(
+    outcome: ApiOutcome<'a>,
+    probing: bool,
+    budget: &RetryBudget,
+    request: &crate::recovery::ApiRequest,
+) -> bool {
+    match outcome {
+        ApiOutcome::RateLimited(_) => true,
+        ApiOutcome::TimedOut | ApiOutcome::Transient => {
+            let reason = if matches!(outcome, ApiOutcome::TimedOut) {
+                "Qobuz API request timed out. Retrying…"
+            } else {
+                "Qobuz API connection was interrupted. Retrying…"
+            };
+            if budget.wait(reason).await {
+                return true;
+            }
+            if probing {
+                request.block_probe();
+                return true;
+            }
+            false
+        }
+        _ => false,
     }
 }

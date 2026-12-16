@@ -1,15 +1,18 @@
+mod append;
 mod enqueue;
+mod job;
 mod merge;
+
+pub(in crate::queue) use job::{sort_job_files, update_release_subtitle};
 
 use crate::{
     qobuz::{CanonicalResource, ResourceKey, ResourceKind},
-    search::activity::event_time,
     storage::Settings,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use tokio_util::sync::CancellationToken;
+use std::collections::BTreeSet;
 
-use super::{FileKind, Job, JobDto, JobMode, Phase, Queue, Status};
+use crate::queue::{Job, JobMode, Queue};
+use job::{SingleJobSpec, build_single_job};
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::queue) enum ReleaseScope {
@@ -65,112 +68,6 @@ impl QueueEntryRequest {
     }
 }
 
-pub(in crate::queue) fn release_subtitle(
-    artist: Option<&str>,
-    mode: JobMode,
-    selected: usize,
-    total: Option<usize>,
-) -> String {
-    let prefix = match artist.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => format!("{name} · Album"),
-        None => "Album".to_owned(),
-    };
-    match mode {
-        JobMode::Booklet => {
-            let unit = if selected == 1 { "PDF" } else { "PDFs" };
-            format!("{prefix} · {selected} {unit}")
-        }
-        JobMode::Audio => {
-            if let Some(total) = total.filter(|total| *total > selected) {
-                format!("{prefix} · {selected} of {total} tracks")
-            } else {
-                let unit = if selected == 1 { "track" } else { "tracks" };
-                format!("{prefix} · {selected} {unit}")
-            }
-        }
-    }
-}
-
-pub(in crate::queue) fn update_release_subtitle(job: &mut Job) {
-    let primary = job.dto.mode.primary_file();
-    let planned_count = job
-        .dto
-        .files
-        .iter()
-        .filter(|file| file.kind == primary)
-        .count();
-    let count = if planned_count > 0 || job.plan.is_some() {
-        planned_count
-    } else {
-        match &job.release_scope {
-            Some(ReleaseScope::Tracks(ids)) => ids.len(),
-            Some(ReleaseScope::Full) => job.release_total_tracks.unwrap_or(0),
-            None => 0,
-        }
-    };
-    if job.dto.mode == JobMode::Audio
-        && job.plan.is_some()
-        && job
-            .release_total_tracks
-            .is_some_and(|total| total > 0 && planned_count >= total)
-        && job.release_scope.is_some()
-    {
-        job.release_scope = Some(ReleaseScope::Full);
-    }
-    if count == 0 && job.plan.is_none() {
-        job.dto.subtitle = job.release_artist.clone().unwrap_or_default();
-        return;
-    }
-    job.dto.subtitle = release_subtitle(
-        job.release_artist.as_deref(),
-        job.dto.mode,
-        count,
-        job.release_total_tracks,
-    );
-}
-
-pub(in crate::queue) fn sort_job_files(job: &mut Job) {
-    let Some(plan) = &job.plan else {
-        return;
-    };
-    let mut audio = Vec::new();
-    let mut extras = Vec::new();
-    for file in job.dto.files.drain(..) {
-        if file.kind == FileKind::Audio {
-            audio.push(file);
-        } else {
-            extras.push(file);
-        }
-    }
-    audio.sort_by(|a, b| {
-        let key_a = job
-            .audio_track_index(a.id)
-            .and_then(|idx| plan.tracks.get(idx))
-            .map(|t| {
-                (
-                    t.disc,
-                    if t.number > 0 { t.number } else { u32::MAX },
-                    t.id.as_str(),
-                    a.id,
-                )
-            });
-        let key_b = job
-            .audio_track_index(b.id)
-            .and_then(|idx| plan.tracks.get(idx))
-            .map(|t| {
-                (
-                    t.disc,
-                    if t.number > 0 { t.number } else { u32::MAX },
-                    t.id.as_str(),
-                    b.id,
-                )
-            });
-        key_a.cmp(&key_b)
-    });
-    job.dto.files = audio;
-    job.dto.files.extend(extras);
-}
-
 pub(in crate::queue) fn compatible_release_settings(
     job: &Job,
     settings: &Settings,
@@ -202,27 +99,56 @@ impl Queue {
     ) -> bool {
         let mode = JobMode::from_settings(settings);
         match key.kind {
-            ResourceKind::Album => self.jobs.values().any(|job| {
-                job.playlist.is_none()
-                    && job.release_id.as_deref() == Some(key.id.as_str())
-                    && job.has_full_release()
+            ResourceKind::Album => self.indexes.jobs_by_release(&key.id).iter().any(|id| {
+                self.jobs.get(id).is_some_and(|job| {
+                    job.playlist.is_none()
+                        && job.release_id.as_deref() == Some(key.id.as_str())
+                        && job.has_full_release()
+                })
             }),
-            ResourceKind::Track => self.jobs.values().any(|job| {
-                if !compatible_release_settings(job, settings, mode) {
-                    return false;
-                }
-                if job.link.key == *key {
-                    return true;
-                }
-                if let Some(album) = release_id
-                    && job.release_id.as_deref() != Some(album)
-                {
-                    return false;
-                }
-                job.contains_track_id(&key.id)
-            }),
-            _ => self.jobs.values().any(|job| job.link.key == *key),
+            ResourceKind::Track => self.is_duplicate_track_request(key, release_id, settings, mode),
+            _ => !self.indexes.jobs_by_link(key).is_empty(),
         }
+    }
+
+    fn is_duplicate_track_request(
+        &self,
+        key: &ResourceKey,
+        release_id: Option<&str>,
+        settings: &Settings,
+        mode: JobMode,
+    ) -> bool {
+        let link_match = self.indexes.jobs_by_link(key).iter().any(|id| {
+            self.jobs
+                .get(id)
+                .is_some_and(|job| compatible_release_settings(job, settings, mode))
+        });
+        if link_match {
+            return true;
+        }
+        let matches_track_in = |id: &u64| {
+            self.jobs.get(id).is_some_and(|job| {
+                compatible_release_settings(job, settings, mode)
+                    && release_id.is_none_or(|album| job.release_id.as_deref() == Some(album))
+                    && job.contains_track_id(&key.id)
+            })
+        };
+        if let Some(album) = release_id {
+            return self
+                .indexes
+                .jobs_by_release(album)
+                .iter()
+                .any(matches_track_in);
+        }
+        self.indexes
+            .jobs_by_track(&key.id)
+            .iter()
+            .any(matches_track_in)
+            || self
+                .indexes
+                .unresolved_full_releases()
+                .iter()
+                .any(matches_track_in)
     }
 
     pub(in crate::queue) fn find_compatible_release_job(
@@ -232,13 +158,16 @@ impl Queue {
         mode: JobMode,
         exclude_id: Option<u64>,
     ) -> Option<u64> {
-        self.ordered_jobs()
-            .into_iter()
-            .find(|job| {
+        self.indexes
+            .jobs_by_release(album_id)
+            .iter()
+            .filter_map(|id| self.jobs.get(id))
+            .filter(|job| {
                 exclude_id.is_none_or(|excluded| job.dto.id != excluded)
                     && compatible_release_settings(job, settings, mode)
                     && job.release_id.as_deref() == Some(album_id)
             })
+            .min_by_key(|job| job.row_order)
             .map(|job| job.dto.id)
     }
 
@@ -260,79 +189,23 @@ impl Queue {
     ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
-        let resource_kind = if release_id.is_some() {
-            ResourceKind::Album
-        } else {
-            link.key.kind
-        };
-        let title = album_title
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| link.original_url.clone());
-        let mut job = Job {
-            dto: JobDto {
-                id,
-                url: link.original_url.clone(),
-                title,
-                subtitle: String::new(),
-                edition: None,
-                mode: JobMode::from_settings(settings),
-                generation: 0,
-                progress: Some(0),
-                clearable: true,
-                thumbnail: None,
-                resource_kind,
-                status: Status::Queued,
-                reason: Some(reason.into()),
-                drive_blocked: false,
-                can_retry: false,
-                files: Vec::new(),
-            },
+        let job = build_single_job(SingleJobSpec {
+            id,
             link,
-            settings: settings.clone(),
-            phase: Phase::Waiting,
+            settings,
             batch,
-            generation: 0,
-            cancel: CancellationToken::new(),
-            running: false,
-            suspended: false,
-            restored_files: BTreeMap::new(),
-            restored_order: Vec::new(),
-            plan: None,
-            pinned: BTreeMap::new(),
-            paths: BTreeMap::new(),
-            extras: BTreeMap::new(),
-            asset_roots: BTreeMap::new(),
-            only_file: None,
-            retrying: false,
-            drive_retry: BTreeSet::new(),
-            active_drive_blocks: BTreeSet::new(),
-            blocked_destination: None,
-            playlist_path: None,
-            playlist_reserved: false,
-            playlist_only_status: None,
-            artwork_failures: BTreeMap::new(),
-            missing_embedded: BTreeSet::new(),
+            reason,
             quality_override,
-            activity_at: Some(event_time()),
-            search_coverage: None,
             search_origin,
-            replacements: HashMap::new(),
-            approved_replacement: None,
-            row_order: (id, 0),
             album_row,
-            playlist: None,
             release_id,
             release_scope,
-            release_total_tracks: total_tracks,
-            release_artist: album_artist,
-            audio_file_ids: BTreeMap::new(),
-            pending_additions: None,
-            resolving_additions: false,
-        };
-        if job.release_id.is_some() {
-            update_release_subtitle(&mut job);
-        }
+            album_title,
+            album_artist,
+            total_tracks,
+        });
         self.jobs.insert(id, job);
+        self.sync_job_indexes(id);
         id
     }
 }

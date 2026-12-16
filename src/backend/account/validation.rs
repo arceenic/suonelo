@@ -68,13 +68,43 @@ async fn validate_candidate_awake(
         input.remembered_fallback.as_ref(),
         emit,
     );
+    await_validation_result(
+        app,
+        credentials,
+        input,
+        cancel,
+        &admission.cancel,
+        validation,
+    )
+    .await
+}
+
+async fn await_validation_result(
+    app: &App,
+    credentials: &crate::qobuz::Credentials,
+    input: &PreparedToken,
+    cancel: &CancellationToken,
+    suspend: &CancellationToken,
+    validation: impl std::future::Future<
+        Output = std::result::Result<
+            (
+                crate::qobuz::Credentials,
+                String,
+                crate::qobuz::auth::SessionSummary,
+            ),
+            crate::qobuz::QobuzError,
+        >,
+    >,
+) -> Result<ValidatedAccount> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = input;
     tokio::pin!(validation);
     let mut recovery = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(account_changed()),
-            _ = admission.cancel.cancelled() => return Err(AppError::new("application_suspended", "account", "Account validation is waiting for wake.", true)),
+            _ = suspend.cancelled() => return Err(AppError::new("application_suspended", "account", "Account validation is waiting for wake.", true)),
             result = &mut validation => return result
                 .map(|(credentials, id, summary)| ValidatedAccount {
                     credentials,

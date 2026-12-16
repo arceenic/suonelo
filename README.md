@@ -62,7 +62,7 @@ These are practical starting points for running the app. RAM, free space, and do
 | **Free storage** | 1 GB | 10 GB or more for your music |
 | **Download speed** | Around 5 Mbps | 25 Mbps or faster for hi-res batches |
 
-On Linux, install the x86-64 `.deb` from GitHub Releases with `sudo apt install ./suonelo-1.0.##-linux-x86_64.deb`. The package declares the desktop runtime dependencies and recommends GNOME Keyring. Other Secret Service providers can work with an encrypted session and a persistent default collection. If access is interrupted, unlock or start the keyring and choose **Retry keyring access**.
+On Linux, install the x86-64 `.deb` from GitHub Releases with `sudo apt install ./suonelo-1.0.14-linux-x64.deb`. The package declares the desktop runtime dependencies and recommends GNOME Keyring. Other Secret Service providers can work with an encrypted session and a persistent default collection. If access is interrupted, unlock or start the keyring and choose **Retry keyring access**.
 
 Linux stores the profile in `$XDG_DATA_HOME/com.suonelo.desktop`, normally `~/.local/share/com.suonelo.desktop`. A persistent Secret Service collection holds the credentials for that profile. Launch with `--qa-profile=NAME` to use a separate profile and keyring item. Existing experimental Linux data beside a previously built executable stays in its original location. Package removal leaves the profile and keyring item available for reinstall.
 
@@ -77,18 +77,18 @@ cd suonelo
 
 ### Windows x64
 
-Install PowerShell 7 and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK. Then run this in PowerShell.
+Install PowerShell 7 and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK. Then run this in PowerShell:
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
-pwsh -File scripts/build-portable.ps1 -OutputRoot target/my-candidate
+pwsh -File scripts/build-win.ps1
 ```
 
-The script builds the portable ZIP and a SHA-256 checksum in the output folder. Pick a fresh output folder for each build.
+The script writes the unpacked portable release (including `Licenses/`) to `release/suonelo-X.Y.Z-win-x64/` and places `suonelo-X.Y.Z-win-x64.zip` with its matching `suonelo-X.Y.Z-win-x64.txt` SHA-256 checksum in `release/packages/win/`. Pass `-Force` to replace an existing build for the same version.
 
 ### macOS
 
-Install the Xcode Command Line Tools with `xcode-select --install` if needed. Open a native Terminal session with Node and Rust built for your Mac’s CPU.
+Install Xcode (or the Xcode Command Line Tools with `xcode-select --install`). Open a native Terminal session with Node and Rust built for your Mac’s CPU.
 
 ```sh
 # Apple silicon
@@ -98,17 +98,18 @@ rustup target add aarch64-apple-darwin
 rustup target add x86_64-apple-darwin
 ```
 
-Run only the target command for your Mac, then build the app.
+Run only the target command for your Mac, then build and package the app:
 
 ```sh
-bash scripts/build-macos.sh --app
+bash scripts/build-mac.sh --app
+bash scripts/package-mac.sh --cpu arm64   # or --cpu x64
 ```
 
-The script builds and tests the app and writes a locally signed `suonelo.app` to `target/<rust-target>/release/bundle/macos/`.
+`build-mac.sh` compiles with privacy path remapping enabled by default, builds adaptive Light/Dark/Tinted `Assets.car` icons when Xcode's `actool` is available, and ad-hoc signs `suonelo.app`. `package-mac.sh` stages `release/suonelo-X.Y.Z-macOS-arm64|x64/` (with `Licenses/`) and outputs the verified `.dmg` and matching `.txt` checksum in `release/packages/macOS/`.
 
 ### Linux x86-64
 
-On Ubuntu 22.04, install the native Tauri and packaging tools, then run the build script.
+On Ubuntu 22.04, install the native Tauri and packaging tools, then run the build script:
 
 ```sh
 sudo apt install build-essential libwebkit2gtk-4.1-dev libxdo-dev \
@@ -117,11 +118,11 @@ sudo apt install build-essential libwebkit2gtk-4.1-dev libxdo-dev \
 bash scripts/build-linux.sh
 ```
 
-Find the `.deb`, executable `.AppImage`, and `SHA256SUMS.txt` in `suonelo-1.0.##-linux-x86_64/` at the project root. Rebuilding the same version creates a numbered folder alongside it.
+Find the unpacked release (with `Licenses/`) in `release/suonelo-X.Y.Z-linux-x64/` and the packaged `.deb`, `.AppImage`, and `suonelo-X.Y.Z-linux-x64.txt` checksum in `release/packages/linux/`. Pass `--force` to replace an existing build for the same version.
 
 ## Backup the source
 
-Run `python scripts/backup-source.py` with Python 3.10 or later on Linux, macOS, or Windows. The script saves a timestamped `.tar.gz` and SHA-256 checksum under `.agent-backups/`. It includes source, lockfiles, assets, and non-planning documentation. It checks the archive by restoring it to a temporary directory and comparing file hashes. Use `--include-plans` for a full pre-edit snapshot or `--exclude 'path/*'` to omit additional files. Use `--project` and `--output` to select another project or destination.
+Run `python scripts/project/create-backup.py --scope <default|full|complete>` with Python 3.10 or later on Linux, macOS, or Windows. The script writes a UTC+4 archive (`suonelo-source-YYMMMDD-HHMMSS.zip`) and matching SHA-256 checksum (`suonelo-source-YYMMMDD-HHMMSS.txt`) under `.agent-backups/` and verifies integrity via isolated restoration. Use `--scope default` (default) to preserve Git and compilable source, `--scope full` to also include docs, scripts, `p.cmd`, `.tools`, and `.agents`, or `--scope complete` to capture the full workspace except `.agent-backups/` and `release/`.
 
 
 ## Disclaimer

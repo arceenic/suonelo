@@ -1,12 +1,12 @@
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 
 use lofty::{
     TextEncoding,
-    config::{ParseOptions, WriteOptions},
+    config::ParseOptions,
     file::AudioFile,
     flac::FlacFile,
     id3::v2::{Frame, Id3v2Tag, UnsynchronizedTextFrame},
@@ -14,26 +14,13 @@ use lofty::{
 };
 
 use super::super::{AudioFormat, MediaError, codec};
+use super::tag_io::{
+    LOFTY_READ_BUFFER_BYTES, file_in_use, is_sharing_violation, map_io_error, map_lofty_error,
+    save_audio_tags,
+};
 use crate::platform::paths::is_reparse_or_symlink;
 
 const MAX_LYRICS_BYTES: u64 = 1024 * 1024;
-const IN_USE_MESSAGE: &str = "Close or pause playback on this track before embedding lyrics.";
-
-fn is_sharing_violation(error: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        matches!(error.raw_os_error(), Some(5 | 32 | 33))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-fn file_in_use(path: &Path) -> MediaError {
-    MediaError::new("file_in_use", IN_USE_MESSAGE, true).at_path(path)
-}
 
 fn unsafe_path(path: &Path, what: &str) -> MediaError {
     MediaError::new(
@@ -92,32 +79,34 @@ fn read_sidecar_text(path: &Path) -> Result<Option<String>, MediaError> {
         .at_path(path));
     }
     let text = String::from_utf8(bytes).map_err(|_| {
-        MediaError::new("lyrics_encoding", "The lyrics file is not valid UTF-8.", false)
-            .at_path(path)
+        MediaError::new(
+            "lyrics_encoding",
+            "The lyrics file is not valid UTF-8.",
+            false,
+        )
+        .at_path(path)
     })?;
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
 fn read_embedded_text(audio_path: &Path) -> Result<Option<String>, MediaError> {
+    const READ_MSG: &str = "Could not read embedded lyrics from the audio file.";
     let meta = fs::symlink_metadata(audio_path)
         .map_err(|error| MediaError::disk(error).at_path(audio_path))?;
     if is_reparse_or_symlink(&meta) || !meta.is_file() {
         return Err(unsafe_path(audio_path, "audio file"));
     }
     let format = detect_format(audio_path)?;
-    let mut file =
-        File::open(audio_path).map_err(|error| MediaError::disk(error).at_path(audio_path))?;
-    let parse_error = || {
-        MediaError::new(
-            "tags",
-            "Could not read embedded lyrics from the audio file.",
-            true,
-        )
-        .at_path(audio_path)
-    };
+    let file = File::open(audio_path)
+        .map_err(|error| map_io_error(error, audio_path, "disk", READ_MSG))?;
+    let mut reader = BufReader::with_capacity(LOFTY_READ_BUFFER_BYTES, file);
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false);
     let text = match format {
         AudioFormat::Flac => {
-            let flac = FlacFile::read_from(&mut file, ParseOptions::new()).map_err(|_| parse_error())?;
+            let flac = FlacFile::read_from(&mut reader, options)
+                .map_err(|err| map_lofty_error(&err, audio_path, "tags", READ_MSG))?;
             flac.vorbis_comments().and_then(|comments| {
                 comments
                     .get("LYRICS")
@@ -127,7 +116,8 @@ fn read_embedded_text(audio_path: &Path) -> Result<Option<String>, MediaError> {
             })
         }
         AudioFormat::Mp3 => {
-            let mpeg = MpegFile::read_from(&mut file, ParseOptions::new()).map_err(|_| parse_error())?;
+            let mpeg = MpegFile::read_from(&mut reader, options)
+                .map_err(|err| map_lofty_error(&err, audio_path, "tags", READ_MSG))?;
             mpeg.id3v2().and_then(extract_id3_uslt)
         }
     };
@@ -196,50 +186,53 @@ pub(super) fn read_flac_streaminfo_payload(path: &Path) -> Result<[u8; 34], Medi
         )
         .at_path(path));
     }
-    Ok(header[8..42].try_into().expect("34-byte STREAMINFO payload"))
+    Ok(header[8..42]
+        .try_into()
+        .expect("34-byte STREAMINFO payload"))
 }
 
 fn write_lyrics_tag(path: &Path, format: AudioFormat, lyrics_text: &str) -> Result<(), MediaError> {
-    let tag_error = || {
-        MediaError::new(
-            "tags",
-            "Could not write embedded lyrics to the audio file.",
-            true,
-        )
-        .at_path(path)
-    };
-    let mut file = File::open(path).map_err(|error| MediaError::disk(error).at_path(path))?;
+    const TAG_MSG: &str = "Could not write embedded lyrics to the audio file.";
+    let file = File::open(path).map_err(|error| map_io_error(error, path, "disk", TAG_MSG))?;
+    let mut reader = BufReader::with_capacity(LOFTY_READ_BUFFER_BYTES, file);
     match format {
         AudioFormat::Flac => {
-            let mut audio =
-                FlacFile::read_from(&mut file, ParseOptions::new()).map_err(|_| tag_error())?;
-            drop(file);
+            let mut audio = FlacFile::read_from(&mut reader, ParseOptions::new())
+                .map_err(|err| map_lofty_error(&err, path, "tags", TAG_MSG))?;
+            drop(reader);
             if audio.vorbis_comments().is_none() {
                 audio.set_vorbis_comments(Default::default());
             }
-            let tag = audio.vorbis_comments_mut().ok_or_else(tag_error)?;
+            let tag = audio
+                .vorbis_comments_mut()
+                .ok_or_else(|| MediaError::new("tags", TAG_MSG, true).at_path(path))?;
             tag.insert("LYRICS".into(), lyrics_text.to_owned());
-            audio
-                .save_to_path(path, WriteOptions::default())
-                .map_err(|_| tag_error())
+            save_audio_tags(
+                path,
+                AudioFormat::Flac,
+                &audio,
+                audio.id3v2().is_none(),
+                TAG_MSG,
+            )
         }
         AudioFormat::Mp3 => {
-            let mut audio =
-                MpegFile::read_from(&mut file, ParseOptions::new()).map_err(|_| tag_error())?;
-            drop(file);
+            let mut audio = MpegFile::read_from(&mut reader, ParseOptions::new())
+                .map_err(|err| map_lofty_error(&err, path, "tags", TAG_MSG))?;
+            drop(reader);
             if audio.id3v2().is_none() {
                 audio.set_id3v2(Id3v2Tag::new());
             }
-            let tag = audio.id3v2_mut().ok_or_else(tag_error)?;
+            let tag = audio
+                .id3v2_mut()
+                .ok_or_else(|| MediaError::new("tags", TAG_MSG, true).at_path(path))?;
             tag.insert(Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
                 TextEncoding::UTF8,
                 *b"und",
                 "suonelo lyrics",
                 lyrics_text.to_owned(),
             )));
-            audio
-                .save_to_path(path, WriteOptions::default())
-                .map_err(|_| tag_error())
+            let stream_safe = audio.id3v1().is_none() && audio.ape().is_none();
+            save_audio_tags(path, AudioFormat::Mp3, &audio, stream_safe, TAG_MSG)
         }
     }
 }
@@ -290,21 +283,19 @@ pub fn embed_lyrics_in_place(audio_path: &Path, lyrics_text: &str) -> Result<(),
         temp.as_file_mut()
             .flush()
             .map_err(|error| MediaError::disk(error).at_path(temp.path()))?;
-        temp.as_file_mut()
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| MediaError::disk(error).at_path(temp.path()))?;
     }
+    let temp_path = temp.into_temp_path();
 
     let original_streaminfo = if format == AudioFormat::Flac {
-        Some(read_flac_streaminfo_payload(temp.path())?)
+        Some(read_flac_streaminfo_payload(&temp_path)?)
     } else {
         None
     };
 
-    write_lyrics_tag(temp.path(), format, lyrics_text)?;
+    write_lyrics_tag(&temp_path, format, lyrics_text)?;
 
     if let Some(expected_streaminfo) = original_streaminfo {
-        let updated_streaminfo = read_flac_streaminfo_payload(temp.path())?;
+        let updated_streaminfo = read_flac_streaminfo_payload(&temp_path)?;
         if updated_streaminfo != expected_streaminfo {
             return Err(MediaError::new(
                 "flac_verification",
@@ -313,16 +304,16 @@ pub fn embed_lyrics_in_place(audio_path: &Path, lyrics_text: &str) -> Result<(),
             )
             .at_path(audio_path));
         }
-        codec::verify_sync(temp.path())?;
+        codec::verify_sync(&temp_path)?;
     }
 
     fs::OpenOptions::new()
         .write(true)
-        .open(temp.path())
+        .open(&temp_path)
         .and_then(|file| file.sync_all())
-        .map_err(|error| MediaError::disk(error).at_path(temp.path()))?;
+        .map_err(|error| MediaError::disk(error).at_path(&temp_path))?;
 
-    temp.persist(audio_path).map_err(|error| {
+    temp_path.persist(audio_path).map_err(|error| {
         if is_sharing_violation(&error.error) {
             file_in_use(audio_path)
         } else {

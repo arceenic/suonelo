@@ -1,4 +1,4 @@
-use super::Managed;
+use super::{Managed, blocking};
 use crate::{
     account::{self, ValidationResult},
     app::App,
@@ -8,6 +8,14 @@ use crate::{
 };
 use std::sync::Arc;
 use tauri::ipc::Channel;
+
+pub(super) async fn stop_player_if_active(app: Arc<App>) -> Result<()> {
+    blocking(move || {
+        app.player.stop_if_active();
+        Ok(())
+    })
+    .await
+}
 
 #[tauri::command]
 pub async fn reset_vault(app: Managed<'_>, confirmation: bool) -> Result<AccountDto> {
@@ -19,7 +27,7 @@ pub async fn reset_vault(app: Managed<'_>, confirmation: bool) -> Result<Account
     }
     let status = account::reset_vault(app.inner().clone()).await?;
     app.lyrics_preview.clear();
-    app.player.stop_if_active();
+    stop_player_if_active(app.inner().clone()).await?;
     Ok(status)
 }
 
@@ -49,7 +57,7 @@ pub async fn validate_credentials(
     let result = account::validate_credentials(app.inner().clone(), attempt, input, phase).await?;
     if result.account.is_some() {
         app.lyrics_preview.clear();
-        app.player.stop_if_active();
+        stop_player_if_active(app.inner().clone()).await?;
     }
     Ok(result)
 }
@@ -70,7 +78,7 @@ pub async fn start_email_sign_in(
     let result = account::start_email_sign_in(window, app.inner().clone(), attempt, phase).await?;
     if result.account.is_some() {
         app.lyrics_preview.clear();
-        app.player.stop_if_active();
+        stop_player_if_active(app.inner().clone()).await?;
     }
     Ok(result)
 }
@@ -87,7 +95,7 @@ pub fn focus_email_sign_in(
 pub async fn confirm_account_validation(app: Managed<'_>, attempt: String) -> Result<AccountDto> {
     let status = account::confirm_validation(app.inner().clone(), attempt).await?;
     app.lyrics_preview.clear();
-    app.player.stop_if_active();
+    stop_player_if_active(app.inner().clone()).await?;
     Ok(status)
 }
 

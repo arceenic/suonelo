@@ -39,10 +39,9 @@ jobs:
             /tsconfig.json
             /Cargo.toml
             /Cargo.lock
-            /scripts/build-macos.sh
-            /scripts/build-macos-stable.py
-            /scripts/package-macos-dmg.sh
-            /scripts/scan-macos-release-privacy.py
+            /scripts/build-mac.sh
+            /scripts/package-mac.sh
+            /scripts/tests/scan-macos-release-privacy.py
             /src/backend/
             /src/capabilities/
             /src/icons/
@@ -51,8 +50,8 @@ jobs:
             /tauri.conf.json
             /tauri.macos.conf.json
             /docs/CHANGELOG.md
+            /docs/licenses/
             /LICENSE
-            /licenses/
 
       - name: Download prebuilt macOS frontend export
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -89,7 +88,7 @@ jobs:
 
       - name: Run native arm64 release tests (fast PR/branch check)
         if: ${{ !inputs.package_release }}
-        run: python3 scripts/build-macos-stable.py --check --cpu arm64 --skip-frontend-setup --release-tests
+        run: bash scripts/build-mac.sh --check --cpu arm64 --skip-frontend-setup --release-tests
 
       - name: Set up native Node.js for Tauri bundling
         if: ${{ inputs.package_release }}
@@ -105,29 +104,29 @@ jobs:
 
       - name: Build and test native macOS arm64 bundle
         if: ${{ inputs.package_release }}
-        run: python3 scripts/build-macos-stable.py --app --cpu arm64 --skip-frontend-setup --release-tests
+        run: bash scripts/build-mac.sh --app --cpu arm64 --skip-frontend-setup --release-tests
 
       - name: Build macOS x86_64 bundle (reusing host proc-macros and frontend)
         if: ${{ inputs.package_release }}
-        run: python3 scripts/build-macos-stable.py --app --cpu amd64 --skip-frontend-setup --skip-tests
+        run: bash scripts/build-mac.sh --app --cpu x64 --skip-frontend-setup --skip-tests
 
       - name: Verify lockfiles stayed unchanged
         run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
 
       - name: Package, verify, and smoke-test unsigned arm64 DMG
         if: ${{ inputs.package_release }}
-        run: bash scripts/package-macos-dmg.sh --cpu arm64 --output-dir "$RUNNER_TEMP/suonelo-release-arm64"
+        run: bash scripts/package-mac.sh --cpu arm64 --release-root "$RUNNER_TEMP/suonelo-release-arm64" --output-dir "$RUNNER_TEMP/suonelo-pkg-arm64" --force
 
       - name: Package, verify, and smoke-test unsigned x86_64 DMG
         if: ${{ inputs.package_release }}
-        run: bash scripts/package-macos-dmg.sh --cpu amd64 --output-dir "$RUNNER_TEMP/suonelo-release-x86_64"
+        run: bash scripts/package-mac.sh --cpu x64 --release-root "$RUNNER_TEMP/suonelo-release-x64" --output-dir "$RUNNER_TEMP/suonelo-pkg-x64" --force
 
       - name: Upload verified arm64 DMG and checksum
         if: ${{ inputs.package_release }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mac-arm64-package
-          path: ${{ runner.temp }}/suonelo-release-arm64/
+          path: ${{ runner.temp }}/suonelo-pkg-arm64/
           retention-days: 7
           if-no-files-found: error
           compression-level: 0
@@ -137,7 +136,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mac-intel-package
-          path: ${{ runner.temp }}/suonelo-release-x86_64/
+          path: ${{ runner.temp }}/suonelo-pkg-x64/
           retention-days: 7
           if-no-files-found: error
           compression-level: 0

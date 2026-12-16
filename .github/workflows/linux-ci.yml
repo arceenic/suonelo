@@ -71,7 +71,7 @@ jobs:
         run: |
           cargo clippy --manifest-path Cargo.toml --locked --target "$RUST_TARGET" --all-targets
           cargo test --manifest-path Cargo.toml --locked --target "$RUST_TARGET"
-          bash scripts/test-linux-keyring.sh --restart cargo test --manifest-path Cargo.toml \
+          bash scripts/tests/test-linux-keyring.sh --restart cargo test --manifest-path Cargo.toml \
             --locked --target "$RUST_TARGET" vault::linux::tests::isolated_provider_lifecycle -- --ignored --exact
 
       - name: Set up Node.js for Tauri bundling
@@ -91,7 +91,7 @@ jobs:
         run: |
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/build/source --remap-path-prefix=$RUNNER_TEMP=/build/temp --remap-path-prefix=$HOME=/build/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/build/rustup -C debuginfo=0"
           cargo test --release --manifest-path Cargo.toml --locked --target "$RUST_TARGET"
-          bash scripts/test-linux-keyring.sh --restart cargo test --release --manifest-path Cargo.toml \
+          bash scripts/tests/test-linux-keyring.sh --restart cargo test --release --manifest-path Cargo.toml \
             --locked --target "$RUST_TARGET" vault::linux::tests::isolated_provider_lifecycle -- --ignored --exact
           npm run tauri -- build --target "$RUST_TARGET" --bundles deb \
             --config '{"build":{"beforeBuildCommand":null}}' -- --locked
@@ -101,14 +101,16 @@ jobs:
         run: |
           git diff --exit-code HEAD -- package-lock.json Cargo.lock
           version=$(node -p 'require("./package.json").version')
-          package="suonelo-$version-linux-x86_64.deb"
+          artifact="suonelo-$version-linux-x64"
+          package="$artifact.deb"
+          checksum="$artifact.txt"
           staging="$RUNNER_TEMP/suonelo-linux-release"
           mkdir "$staging"
           cp "target/$RUST_TARGET/release/bundle/deb/suonelo_${version}_amd64.deb" "$staging/$package"
-          python3 scripts/check-linux-package.py "$staging/$package"
+          python3 scripts/tests/check-linux-package.py "$staging/$package"
           cd "$staging"
-          sha256sum "$package" > "$package.sha256"
-          sha256sum -c "$package.sha256"
+          sha256sum "$package" > "$checksum"
+          sha256sum -c "$checksum"
 
       - name: Upload the verified Debian package
         if: ${{ inputs.package_release }}

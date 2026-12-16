@@ -1,13 +1,25 @@
-use std::{fs::{self, File}, io::{BufReader, Read, Write}, path::Path};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
 
-use image::{DynamicImage, ImageReader, Limits, RgbImage, imageops::FilterType};
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image, ImageRef},
+};
+use image::RgbImage;
 use jpegli::encoder::{ChromaSubsampling, EncoderConfig};
 use tokio_util::sync::CancellationToken;
 
-use super::super::{Media, MediaError, blocking, cancellable, output_store::{CheckCancelled, Stage}};
+use super::super::{
+    Media, MediaError, blocking, cancellable, explore_artwork, jpeg_rows,
+    output_store::{CheckCancelled, Stage},
+};
 
 pub(in crate::media) const MAX_VORBIS_PICTURE_BLOCK: usize = (1 << 24) - 1;
 const EMBED_TARGET_MAX_BYTES: usize = 16_773_120;
+const MAX_SOURCE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 const MAX_DECODE_ALLOC_BYTES: u64 = 300 * 1024 * 1024;
 const MAX_DOWNSCALE_STEPS: i32 = 12;
@@ -19,8 +31,15 @@ const QUALITY_LADDER: [(f32, ChromaSubsampling); 5] = [
     (75.0, ChromaSubsampling::Quarter),
 ];
 
-pub(in crate::media) fn vorbis_picture_block_len(mime_type: &str, description: &str, image_bytes_len: usize) -> usize {
-    32_usize.saturating_add(mime_type.len()).saturating_add(description.len()).saturating_add(image_bytes_len)
+pub(in crate::media) fn vorbis_picture_block_len(
+    mime_type: &str,
+    description: &str,
+    image_bytes_len: usize,
+) -> usize {
+    32_usize
+        .saturating_add(mime_type.len())
+        .saturating_add(description.len())
+        .saturating_add(image_bytes_len)
 }
 
 pub(super) fn needs_vorbis_compression(path: &Path) -> Result<bool, MediaError> {
@@ -55,7 +74,11 @@ pub(super) async fn compress_for_vorbis_embed(
 ) -> Result<Stage, MediaError> {
     cancel.check()?;
     let _permit = cancellable(cancel, async {
-        media.processing.acquire().await.map_err(|_| MediaError::cancelled())
+        media
+            .processing
+            .acquire()
+            .await
+            .map_err(|_| MediaError::cancelled())
     })
     .await?;
     let stage = media.store.stage(staging_dir, ".jpg").await?;
@@ -86,64 +109,85 @@ fn decode_and_compress(
         .map_err(|error| MediaError::disk(error).at_path(target))
 }
 
-fn open_limited_reader(source: &Path, limits: Limits) -> Result<ImageReader<BufReader<File>>, MediaError> {
-    let mut reader = ImageReader::open(source).map_err(|_| embed_error())?.with_guessed_format().map_err(|_| embed_error())?;
-    reader.limits(limits);
-    Ok(reader)
-}
-
 fn decode_bounded_rgb(source: &Path, cancel: &CancellationToken) -> Result<RgbImage, MediaError> {
     cancel.check()?;
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-    let (width, height) = open_limited_reader(source, limits.clone())?.into_dimensions().map_err(|_| embed_error())?;
-    if width == 0 || height == 0 || u64::from(width).saturating_mul(u64::from(height)) > MAX_IMAGE_PIXELS {
+    let file = File::open(source).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::StorageFull {
+            MediaError::disk(error).at_path(source)
+        } else {
+            embed_error()
+        }
+    })?;
+    let len = file.metadata().map_err(|_| embed_error())?.len();
+    if len == 0 || len > MAX_SOURCE_BYTES as u64 {
         return Err(embed_error());
     }
-    cancel.check()?;
-    let image = open_limited_reader(source, limits)?.decode().map_err(|_| embed_error())?;
-    cancel.check()?;
-    Ok(flatten_to_rgb(image))
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| embed_error())?;
+    explore_artwork::decode_for_embed(
+        &bytes,
+        MAX_SOURCE_BYTES,
+        MAX_IMAGE_PIXELS,
+        MAX_DECODE_ALLOC_BYTES,
+        cancel,
+    )
+    .map_err(|error| {
+        if error.code == "cancelled" {
+            error
+        } else {
+            embed_error()
+        }
+    })
 }
 
-fn flatten_to_rgb(image: DynamicImage) -> RgbImage {
-    if !image.color().has_alpha() {
-        return image.into_rgb8();
+fn fits_vorbis_budget(jpeg: &[u8]) -> bool {
+    jpeg.len() <= EMBED_TARGET_MAX_BYTES
+        && vorbis_picture_block_len("image/jpeg", "", jpeg.len()) <= MAX_VORBIS_PICTURE_BLOCK
+}
+
+fn encode_rung(
+    rgb: &[u8],
+    dimensions: (u32, u32),
+    quality: f32,
+    subsampling: ChromaSubsampling,
+    cancel: &CancellationToken,
+) -> Result<Option<Vec<u8>>, MediaError> {
+    let fast = encode_jpegli(rgb, dimensions, quality, subsampling, false, cancel)?;
+    if fits_vorbis_budget(&fast) {
+        return Ok(Some(fast));
     }
-    let (width, height) = (image.width(), image.height());
-    let rgba = image.into_rgba8();
-    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for [r, g, b, a] in rgba.pixels().map(|pixel| pixel.0) {
-        if a == u8::MAX {
-            rgb.extend_from_slice(&[r, g, b]);
-        } else if a == 0 {
-            rgb.extend_from_slice(&[0, 0, 0]);
-        } else {
-            let alpha = u16::from(a);
-            rgb.push(((u16::from(r) * alpha + 127) / 255) as u8);
-            rgb.push(((u16::from(g) * alpha + 127) / 255) as u8);
-            rgb.push(((u16::from(b) * alpha + 127) / 255) as u8);
+    if fast.len() <= EMBED_TARGET_MAX_BYTES * 105 / 100 {
+        let progressive = encode_jpegli(rgb, dimensions, quality, subsampling, true, cancel)?;
+        if fits_vorbis_budget(&progressive) {
+            return Ok(Some(progressive));
         }
     }
-    RgbImage::from_raw(width, height, rgb).expect("RGB buffer matches RGBA dimensions")
+    Ok(None)
 }
 
 fn compress_to_budget(rgb: &RgbImage, cancel: &CancellationToken) -> Result<Vec<u8>, MediaError> {
+    let dims = rgb.dimensions();
     let mut idx = 0;
     while idx < QUALITY_LADDER.len() {
         let (quality, subsampling) = QUALITY_LADDER[idx];
-        let jpeg = encode_jpegli_progressive(rgb, quality, subsampling, cancel)?;
-        if jpeg.len() <= EMBED_TARGET_MAX_BYTES
-            && vorbis_picture_block_len("image/jpeg", "", jpeg.len()) <= MAX_VORBIS_PICTURE_BLOCK
-        {
-            return Ok(jpeg);
+        let fast = encode_jpegli(rgb.as_raw(), dims, quality, subsampling, false, cancel)?;
+        if fits_vorbis_budget(&fast) {
+            return Ok(fast);
+        }
+        if fast.len() <= EMBED_TARGET_MAX_BYTES * 105 / 100 {
+            let prog = encode_jpegli(rgb.as_raw(), dims, quality, subsampling, true, cancel)?;
+            if fits_vorbis_budget(&prog) {
+                return Ok(prog);
+            }
         }
         if idx + 1 >= QUALITY_LADDER.len() {
             break;
         }
         // Size-guided step selection: skip intermediate steps when far above budget.
-        let step = if (idx == 0 && jpeg.len() > EMBED_TARGET_MAX_BYTES * 2)
-            || (idx > 0 && jpeg.len() > EMBED_TARGET_MAX_BYTES * 5 / 4)
+        let step = if (idx == 0 && fast.len() > EMBED_TARGET_MAX_BYTES * 2)
+            || (idx > 0 && fast.len() > EMBED_TARGET_MAX_BYTES * 5 / 4)
         {
             2
         } else {
@@ -151,15 +195,36 @@ fn compress_to_budget(rgb: &RgbImage, cancel: &CancellationToken) -> Result<Vec<
         };
         idx = (idx + step).min(QUALITY_LADDER.len() - 1);
     }
-    let (orig_w, orig_h) = rgb.dimensions();
+
+    let (orig_w, orig_h) = dims;
+    let source =
+        ImageRef::new(orig_w, orig_h, rgb.as_raw(), PixelType::U8x3).map_err(|_| embed_error())?;
+    let mut resizer = Resizer::new();
+    let mut scratch = Vec::new();
+    let resize_options =
+        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
     for step in 1..=MAX_DOWNSCALE_STEPS {
         cancel.check()?;
         let scale = 0.85_f64.powi(step);
         let new_w = (f64::from(orig_w) * scale).round().max(1.0) as u32;
         let new_h = (f64::from(orig_h) * scale).round().max(1.0) as u32;
-        let resized = image::imageops::resize(rgb, new_w, new_h, FilterType::Lanczos3);
-        let jpeg = encode_jpegli_progressive(&resized, 85.0, ChromaSubsampling::Quarter, cancel)?;
-        if vorbis_picture_block_len("image/jpeg", "", jpeg.len()) <= MAX_VORBIS_PICTURE_BLOCK {
+        let needed = new_w as usize * new_h as usize * 3;
+        if scratch.len() < needed {
+            scratch.resize(needed, 0);
+        }
+        let mut destination =
+            Image::from_slice_u8(new_w, new_h, &mut scratch[..needed], PixelType::U8x3)
+                .map_err(|_| embed_error())?;
+        resizer
+            .resize(&source, &mut destination, &resize_options)
+            .map_err(|_| embed_error())?;
+        if let Some(jpeg) = encode_rung(
+            &scratch[..needed],
+            (new_w, new_h),
+            85.0,
+            ChromaSubsampling::Quarter,
+            cancel,
+        )? {
             return Ok(jpeg);
         }
         if new_w == 1 && new_h == 1 {
@@ -169,16 +234,25 @@ fn compress_to_budget(rgb: &RgbImage, cancel: &CancellationToken) -> Result<Vec<
     Err(embed_error())
 }
 
-fn encode_jpegli_progressive(
-    rgb: &RgbImage,
+fn encode_jpegli(
+    rgb: &[u8],
+    dimensions: (u32, u32),
     quality: f32,
     subsampling: ChromaSubsampling,
+    progressive: bool,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, MediaError> {
-    crate::media::jpeg_rows::encode(
-        rgb.as_raw(), rgb.dimensions(),
-        EncoderConfig::new(quality, subsampling).progressive(true), cancel,
-    ).map_err(|error| if error.code == "cancelled" { error } else { embed_error() })
+    let config = EncoderConfig::new(quality, subsampling)
+        .progressive(progressive)
+        .optimize_huffman(!progressive)
+        .sharp_yuv(false);
+    jpeg_rows::encode(rgb, dimensions, config, cancel).map_err(|error| {
+        if error.code == "cancelled" {
+            error
+        } else {
+            embed_error()
+        }
+    })
 }
 
 fn embed_error() -> MediaError {

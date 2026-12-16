@@ -201,67 +201,16 @@ fn prepare_steps(data: &Path, checkpoint: impl Fn(&str) -> Result<()>) -> Result
     let temporary = data.join(TEMP);
     let journal = data.join(JOURNAL);
     if !legacy.exists() && !journal.exists() {
-        if current.exists() {
-            checked(&open(&current)?)?;
-        }
         return Ok(current);
     }
-    let mut record: Record = if journal.exists() {
-        serde_json::from_slice(&fs::read(&journal).map_err(io)?).map_err(|_|problem("Migration state is unreadable. Preserve both databases and restore a consistent profile backup."))?
+    let mut record = if journal.exists() {
+        serde_json::from_slice(&fs::read(&journal).map_err(io)?).map_err(|_| {
+            problem("Migration state is unreadable. Preserve both databases and restore a consistent profile backup.")
+        })?
     } else {
-        if current.exists() {
-            return Err(problem(format!(
-                "Both {} and {} exist. Close the app and choose a consistent profile backup; neither database was overwritten.",
-                legacy.display(),
-                current.display()
-            )));
-        }
-        if temporary.exists() {
-            return Err(problem(
-                "An unrecognized migration temporary file exists. Preserve it and resolve the profile conflict.",
-            ));
-        }
-        let source = open(&legacy)?;
-        checkpoint_source(&source, fs_kind)?;
-        checked(&source)?;
-        let signature = fingerprint(&source)?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| problem("System time is invalid."))?
-            .as_nanos();
-        let backup = format!("pre-suonelo-{stamp}");
-        let folder = data
-            .parent()
-            .ok_or_else(|| problem("Invalid portable root."))?
-            .join("profile-backups")
-            .join(&backup);
-        copy_profile(data, &folder, true)?;
-        snapshot(&source, &folder.join(LEGACY))?;
-        if fingerprint(&open(&folder.join(LEGACY))?)? != signature {
-            return Err(problem("Profile backup verification failed."));
-        }
-        let record = Record {
-            backup,
-            fingerprint: signature,
-            complete: false,
-        };
-        write_record(data, &record)?;
-        checkpoint("backup")?;
-        record
+        begin_legacy_migration(data, &legacy, &current, &temporary, fs_kind, &checkpoint)?
     };
-    if !record.backup.starts_with("pre-suonelo-")
-        || !record
-            .backup
-            .chars()
-            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == '-')
-    {
-        return Err(problem("Migration backup path is invalid."));
-    }
-    let backup = data
-        .parent()
-        .ok_or_else(|| problem("Invalid portable root."))?
-        .join("profile-backups")
-        .join(&record.backup);
+    validate_record_backup(&record)?;
     if record.complete {
         if legacy.exists() {
             return Err(problem(
@@ -271,31 +220,97 @@ fn prepare_steps(data: &Path, checkpoint: impl Fn(&str) -> Result<()>) -> Result
         checked(&open(&current)?)?;
         return Ok(current);
     }
-    if !current.exists() {
-        if !legacy.exists() {
-            return Err(problem(
-                "Migration source is missing. Restore the complete consistent profile backup.",
-            ));
-        }
-        let source = open(&legacy)?;
-        if fingerprint(&source)? != record.fingerprint {
-            return Err(problem(
-                "The legacy profile changed after migration began. Preserve both profiles and resolve the conflict.",
-            ));
-        }
-        if temporary.exists() {
-            fs::remove_file(&temporary).map_err(io)?;
-        }
-        snapshot(&source, &temporary)?;
-        if fingerprint(&open(&temporary)?)? != record.fingerprint {
-            return Err(problem("New profile verification failed."));
-        }
-        checkpoint("temporary")?;
-        // Same-directory hard-link publication is atomic and fails if the destination exists.
-        publish_migrated(&temporary, &current, fs_kind)?;
-        checkpoint("published")?;
+    complete_legacy_migration(
+        data,
+        &legacy,
+        &current,
+        &temporary,
+        fs_kind,
+        &mut record,
+        &checkpoint,
+    )?;
+    Ok(current)
+}
+
+fn begin_legacy_migration(
+    data: &Path,
+    legacy: &Path,
+    current: &Path,
+    temporary: &Path,
+    fs_kind: FsKind,
+    checkpoint: &impl Fn(&str) -> Result<()>,
+) -> Result<Record> {
+    if current.exists() {
+        return Err(problem(format!(
+            "Both {} and {} exist. Close the app and choose a consistent profile backup; neither database was overwritten.",
+            legacy.display(),
+            current.display()
+        )));
     }
-    if fingerprint(&open(&current)?)? != record.fingerprint {
+    if temporary.exists() {
+        return Err(problem(
+            "An unrecognized migration temporary file exists. Preserve it and resolve the profile conflict.",
+        ));
+    }
+    let source = open(legacy)?;
+    checkpoint_source(&source, fs_kind)?;
+    checked(&source)?;
+    let signature = fingerprint(&source)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| problem("System time is invalid."))?
+        .as_nanos();
+    let backup = format!("pre-suonelo-{stamp}");
+    let folder = data
+        .parent()
+        .ok_or_else(|| problem("Invalid portable root."))?
+        .join("profile-backups")
+        .join(&backup);
+    copy_profile(data, &folder, true)?;
+    snapshot(&source, &folder.join(LEGACY))?;
+    if fingerprint(&open(&folder.join(LEGACY))?)? != signature {
+        return Err(problem("Profile backup verification failed."));
+    }
+    let record = Record {
+        backup,
+        fingerprint: signature,
+        complete: false,
+    };
+    write_record(data, &record)?;
+    checkpoint("backup")?;
+    Ok(record)
+}
+
+fn validate_record_backup(record: &Record) -> Result<()> {
+    if !record.backup.starts_with("pre-suonelo-")
+        || !record
+            .backup
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == '-')
+    {
+        return Err(problem("Migration backup path is invalid."));
+    }
+    Ok(())
+}
+
+fn complete_legacy_migration(
+    data: &Path,
+    legacy: &Path,
+    current: &Path,
+    temporary: &Path,
+    fs_kind: FsKind,
+    record: &mut Record,
+    checkpoint: &impl Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let backup = data
+        .parent()
+        .ok_or_else(|| problem("Invalid portable root."))?
+        .join("profile-backups")
+        .join(&record.backup);
+    if !current.exists() {
+        publish_from_legacy(legacy, current, temporary, fs_kind, record, checkpoint)?;
+    }
+    if fingerprint(&open(current)?)? != record.fingerprint {
         return Err(problem(
             "Published profile differs from its verified migration snapshot.",
         ));
@@ -316,10 +331,40 @@ fn prepare_steps(data: &Path, checkpoint: impl Fn(&str) -> Result<()>) -> Result
     }
     checkpoint("archived")?;
     record.complete = true;
-    write_record(data, &record)?;
-    Ok(current)
+    write_record(data, record)
 }
 
+fn publish_from_legacy(
+    legacy: &Path,
+    current: &Path,
+    temporary: &Path,
+    fs_kind: FsKind,
+    record: &Record,
+    checkpoint: &impl Fn(&str) -> Result<()>,
+) -> Result<()> {
+    if !legacy.exists() {
+        return Err(problem(
+            "Migration source is missing. Restore the complete consistent profile backup.",
+        ));
+    }
+    let source = open(legacy)?;
+    if fingerprint(&source)? != record.fingerprint {
+        return Err(problem(
+            "The legacy profile changed after migration began. Preserve both profiles and resolve the conflict.",
+        ));
+    }
+    if temporary.exists() {
+        fs::remove_file(temporary).map_err(io)?;
+    }
+    snapshot(&source, temporary)?;
+    if fingerprint(&open(temporary)?)? != record.fingerprint {
+        return Err(problem("New profile verification failed."));
+    }
+    checkpoint("temporary")?;
+    // Same-directory hard-link publication is atomic and fails if the destination exists.
+    publish_migrated(temporary, current, fs_kind)?;
+    checkpoint("published")
+}
 
 #[cfg(test)]
 mod tests;
@@ -396,7 +441,8 @@ mod remote_truncate_tests {
         assert_eq!(
             open(&current)
                 .unwrap()
-                .query_row("SELECT value FROM settings", [], |row| row.get::<_, String>(0))
+                .query_row("SELECT value FROM settings", [], |row| row
+                    .get::<_, String>(0))
                 .unwrap(),
             "remote-truncate"
         );

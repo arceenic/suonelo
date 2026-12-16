@@ -1,4 +1,8 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 mod account;
 mod app;
@@ -30,7 +34,7 @@ use diagnostics::preload;
 use platform::macos;
 #[cfg(target_os = "macos")]
 use tauri::WebviewWindowBuilder;
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, Window, WindowEvent};
 
 fn main() {
     if preload::begin().is_err() {
@@ -64,44 +68,63 @@ fn main() {
                 macos::show_startup_error(app.handle(), error);
             }
             #[cfg(not(target_os = "macos"))]
-            {
-                let _ = state.handle.set(app.handle().clone());
-                state.install_power();
-                let window = app
-                    .config()
-                    .app
-                    .windows
-                    .first()
-                    .ok_or("Missing main window configuration")?;
-                #[cfg(any(windows, target_os = "linux"))]
-                let window = &{
-                    let mut config = window.clone();
-                    config.title = format!("suonelo v{}", env!("CARGO_PKG_VERSION"));
-                    config
-                };
-                preload::build(app, window, &state.local_root)?;
-                tauri::async_runtime::spawn(state.clone().start());
-            }
+            setup_desktop(app, &state)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if matches!(window.label(), "main" | "startup")
-                    && let Some(exit) = preload::native_close(window)
-                {
-                    api.prevent_close();
-                    if exit {
-                        window.app_handle().exit(0);
-                    }
-                    return;
-                }
-                if window.label() == "main" {
-                    api.prevent_close();
-                    let _ = window.emit("close-requested", ());
-                }
-            }
-        })
+        .on_window_event(handle_window_event)
         .invoke_handler(commands::application_handler!());
+    run_builder(builder);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn setup_desktop(
+    app: &mut tauri::App<tauri::Wry>,
+    state: &std::sync::Arc<app::App>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let _ = state.handle.set(app.handle().clone());
+    state.install_power();
+    let window = app
+        .config()
+        .app
+        .windows
+        .first()
+        .ok_or("Missing main window configuration")?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let window = &{
+        let mut config = window.clone();
+        config.title = format!("suonelo v{}", env!("CARGO_PKG_VERSION"));
+        config
+    };
+    preload::build(app, window, &state.local_root)?;
+    tauri::async_runtime::spawn(state.clone().start());
+    Ok(())
+}
+
+fn handle_window_event(window: &Window<tauri::Wry>, event: &WindowEvent) {
+    match event {
+        WindowEvent::ThemeChanged(theme) if window.label() == "main" => {
+            platform::icon::apply_for_window(window, *theme);
+        }
+        WindowEvent::CloseRequested { api, .. } => {
+            if matches!(window.label(), "main" | "startup")
+                && let Some(exit) = preload::native_close(window)
+            {
+                api.prevent_close();
+                if exit {
+                    window.app_handle().exit(0);
+                }
+                return;
+            }
+            if window.label() == "main" {
+                api.prevent_close();
+                let _ = window.emit("close-requested", ());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn run_builder(builder: tauri::Builder<tauri::Wry>) {
     #[cfg(not(target_os = "macos"))]
     if builder.run(tauri::generate_context!()).is_err() {
         #[cfg(windows)]
@@ -138,9 +161,13 @@ fn setup_macos(app: &mut tauri::App<tauri::Wry>) -> error::Result<()> {
         .iter()
         .find(|window| window.label == "main")
         .ok_or_else(macos::webview_error)?;
-    WebviewWindowBuilder::from_config(app, window)
+    let main_window = WebviewWindowBuilder::from_config(app, window)
         .and_then(|builder| builder.incognito(profile.qa_name.is_some()).build())
         .map_err(|_| macos::webview_error())?;
+    platform::icon::apply_initial(&main_window);
     tauri::async_runtime::spawn(state.start());
     Ok(())
 }
+
+#[cfg(test)]
+mod bench_suite;

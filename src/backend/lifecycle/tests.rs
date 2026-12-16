@@ -96,3 +96,14 @@ fn hiding_only_cancels_speculation_and_preserves_user_work() {
     assert!(lifecycle.speculative_admission().is_some());
     assert!(artwork.cancel.is_cancelled());
 }
+
+#[test]
+fn clean_startup_is_ready_and_skips_redundant_probe() {
+    let lifecycle = Lifecycle::default();
+    assert_eq!(lifecycle.snapshot().cycle, 0);
+    assert_eq!(lifecycle.snapshot().phase, Phase::Awake);
+    assert!(lifecycle.queue_ready(0));
+    assert!(lifecycle.queue_ready(42));
+    assert!(lifecycle.begin_queue_probe(0).is_none());
+    assert!(lifecycle.begin_queue_probe(42).is_none());
+}

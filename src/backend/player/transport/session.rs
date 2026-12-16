@@ -17,6 +17,29 @@ pub(super) fn open_and_set(
     active: &mut Option<Active>,
     target: OpenTarget<'_>,
 ) {
+    let epoch = shared
+        .snapshot
+        .lock()
+        .expect("player snapshot mutex poisoned")
+        .command_id;
+    shared
+        .desired_playing
+        .store(target.playing, Ordering::Release);
+    if let Err(error) = open_and_prime(shared, owner, active, target, epoch) {
+        clear_active(shared, active);
+        if shared.command_sequence.load(Ordering::Acquire) == epoch {
+            set_output_issue(shared, error);
+        }
+    }
+}
+
+fn open_and_prime(
+    shared: &Shared,
+    owner: &super::Owners,
+    active: &mut Option<Active>,
+    target: OpenTarget<'_>,
+    epoch: u64,
+) -> Result<(), String> {
     let OpenTarget {
         track,
         index,
@@ -25,54 +48,26 @@ pub(super) fn open_and_set(
         origin,
         playing,
     } = target;
-    let epoch = shared
-        .snapshot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .command_id;
-    shared.desired_playing.store(playing, Ordering::Release);
-    let result = owner
-        .decoder
-        .open(Path::new(&track.path), epoch)
-        .and_then(|dec| {
-            let request = req_for_decoder(&dec, device, bit_perfect, track.is_preview);
-            let opened = owner.open(&request, epoch)?;
-            if shared.command_sequence.load(Ordering::Acquire) != epoch {
-                return Err("Transport operation superseded.".into());
-            }
-            let requested = origin.resolve(&dec);
-            let duration_ms = track_duration_ms(&dec, track);
-            let generation = super::state::begin_loading(shared, index, duration_ms);
-            let header = block_header(shared, &dec, &opened, requested);
-            bind_pipeline(owner, &dec, &opened, header, epoch)?;
-            let actual = owner.decoder.seek(requested, header, epoch)?;
-            if actual != requested {
-                return Err("Decoder landed at a different initial source frame.".into());
-            }
-            install_live_volume(shared, &opened);
-            *active = Some(super::state::primed_active(
-                dec,
-                opened,
-                actual,
-                index,
-                duration_ms,
-                generation,
-                track,
-            ));
-            start_and_publish(
-                shared,
-                owner,
-                active.as_ref().expect("primed output session"),
-                playing,
-            )?;
-            Ok(())
-        });
-    if let Err(error) = result {
-        clear_active(shared, active);
-        if shared.command_sequence.load(Ordering::Acquire) == epoch {
-            set_output_issue(shared, error);
-        }
+    let dec = owner.decoder.open(Path::new(&track.path), epoch)?;
+    let request = req_for_decoder(&dec, device, bit_perfect, track.is_preview);
+    let opened = owner.open(&request, epoch)?;
+    if shared.command_sequence.load(Ordering::Acquire) != epoch {
+        return Err("Transport operation superseded.".into());
     }
+    let requested = origin.resolve(&dec);
+    let duration_ms = track_duration_ms(&dec, track);
+    let generation = super::state::begin_loading(shared, index, duration_ms);
+    let header = block_header(shared, &dec, &opened, requested);
+    bind_pipeline(owner, &dec, &opened, header, epoch)?;
+    let actual = owner.decoder.seek(requested, header, epoch)?;
+    if actual != requested {
+        return Err("Decoder landed at a different initial source frame.".into());
+    }
+    install_live_volume(shared, &opened);
+    let primed =
+        super::state::primed_active(dec, opened, actual, index, duration_ms, generation, track);
+    let cur = active.insert(primed);
+    start_and_publish(shared, owner, cur, playing)
 }
 
 fn start_and_publish(
@@ -128,7 +123,7 @@ fn bind_pipeline(
     };
     let (producer, consumer) = create_pipe(
         header,
-        8192,
+        period,
         slots,
         owner.decoder.thread(),
         owner.output.thread(),
@@ -170,7 +165,10 @@ pub(super) fn set_output_cmd(
 ) {
     if active.is_none() && !shared.desired_playing.load(Ordering::Acquire) {
         let snapshot = {
-            let mut snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = shared
+                .snapshot
+                .lock()
+                .expect("player snapshot mutex poisoned");
             snapshot.device = device;
             snapshot.bit_perfect_requested = bit_perfect;
             snapshot.publish()
@@ -186,7 +184,10 @@ pub(super) fn set_output_cmd(
     let _ = super::state::quiesce_active(shared, owner, active.as_ref());
     update_checkpoint(shared, active.as_mut());
     let (was_playing, checkpoint, track, index) = {
-        let mut snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
         let checkpoint = snapshot.checkpoint();
         snapshot.generation = advance_generation(shared);
         snapshot.device = device.clone();
@@ -226,17 +227,20 @@ pub(super) fn prime_at(
     let epoch = shared
         .snapshot
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .expect("player snapshot mutex poisoned")
         .command_id;
     owner.decoder.pause(epoch)?;
     let current = shared
         .snapshot
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .expect("player snapshot mutex poisoned")
         .track;
     if current != Some(cur.ledger.latest().track) {
         let track = {
-            let snapshot = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = shared
+                .snapshot
+                .lock()
+                .expect("player snapshot mutex poisoned");
             snapshot.queue.get(snapshot.index).cloned()
         };
         let track = track.ok_or("Selected track no longer available.")?;
@@ -251,7 +255,7 @@ pub(super) fn prime_at(
     shared
         .snapshot
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .expect("player snapshot mutex poisoned")
         .remember_origin(actual, cur.dec.rate);
     cur.track_start = 0;
     cur.prepared = None;

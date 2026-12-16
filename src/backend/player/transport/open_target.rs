@@ -16,7 +16,8 @@ impl SourceOrigin {
     pub fn resolve(self, source: &PlayerDecoder) -> u64 {
         let frame = match self {
             Self::Frame(frame) => frame,
-            Self::Milliseconds(ms) => ms.saturating_mul(u64::from(source.rate)) / 1000,
+            Self::Milliseconds(ms) => ((u128::from(ms) * u128::from(source.rate)) / 1_000)
+                .min(u128::from(u64::MAX)) as u64,
         };
         source.total.map_or(frame, |total| frame.min(total))
     }

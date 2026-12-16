@@ -2,6 +2,7 @@ mod actions;
 mod model;
 mod open_target;
 mod playback;
+mod seek;
 mod session;
 mod sleep;
 mod state;
@@ -59,6 +60,40 @@ impl Owners {
     }
 }
 
+fn next_command(shared: &Shared, active: &Option<Active>) -> Option<super::QueuedCommand> {
+    loop {
+        let mut q = shared.cmds.lock().expect("player cmds mutex poisoned");
+        if let Some(cmd) = q.pop_front() {
+            return Some(cmd);
+        }
+        let is_playing = shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned")
+            .state
+            == PlayerPlaybackState::Playing;
+        if active.is_some() && is_playing {
+            return None;
+        }
+        let _guard = shared
+            .wake
+            .wait(q)
+            .expect("player wake condvar mutex poisoned");
+    }
+}
+
+fn finish_shutdown(shared: &Shared, owner: &Owners, active: &mut Option<Active>) {
+    clear_active(shared, active);
+    if let Err(error) = owner.output.release_all() {
+        shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned")
+            .error = Some(error);
+    }
+    set_idle(shared);
+}
+
 pub(super) fn worker_loop(shared: Arc<Shared>) {
     let owner = Owners {
         output: OutputOwner::new(
@@ -77,45 +112,20 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
     let mut active: Option<Active> = None;
     let mut last_tick = Instant::now();
     loop {
-        loop {
-            let cmd = {
-                let mut q = shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(c) = q.pop_front() {
-                    c
-                } else {
-                    let is_playing = shared
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .state
-                        == PlayerPlaybackState::Playing;
-                    if active.is_some() && is_playing {
-                        break;
-                    }
-                    let _g = shared.wake.wait(q).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-            };
-            {
-                let mut g = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                g.command_id = cmd.id;
-            }
+        while let Some(cmd) = next_command(&shared, &active) {
+            shared
+                .snapshot
+                .lock()
+                .expect("player snapshot mutex poisoned")
+                .command_id = cmd.id;
             if matches!(cmd.command, Cmd::Shutdown) {
-                clear_active(&shared, &mut active);
-                if let Err(error) = owner.output.release_all() {
-                    shared
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .error = Some(error);
-                }
-                set_idle(&shared);
+                finish_shutdown(&shared, &owner, &mut active);
                 return;
             }
             handle_cmd(&shared, &owner, &mut active, cmd.command, &mut last_tick);
         }
         {
-            let queued = shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
+            let queued = shared.cmds.lock().expect("player cmds mutex poisoned");
             if !queued.is_empty() {
                 continue;
             }
@@ -126,7 +136,7 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
             cur.opened.sink.wake();
         }
         step_audio(&shared, &owner, &mut active, &mut last_tick);
-        let queued = shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = shared.cmds.lock().expect("player cmds mutex poisoned");
         if queued.is_empty() {
             let _ = shared
                 .wake

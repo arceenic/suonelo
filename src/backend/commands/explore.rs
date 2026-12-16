@@ -9,10 +9,7 @@ use crate::{
 };
 
 #[tauri::command]
-pub async fn explore_feed(
-    app: Managed<'_>,
-    request: ExploreFeedRequest,
-) -> Result<ExploreFeed> {
+pub async fn explore_feed(app: Managed<'_>, request: ExploreFeedRequest) -> Result<ExploreFeed> {
     crate::explore::feed(app.inner(), request).await
 }
 
@@ -48,12 +45,17 @@ pub async fn explore_artwork(
 }
 
 #[tauri::command]
-pub async fn explore_pin_artwork(app: Managed<'_>, request: crate::explore::artwork::pins::ArtworkPinRequest) -> Result<()> {
-    crate::explore::artwork::pins::pin_viewport(app.inner(),request).await
+pub async fn explore_pin_artwork(
+    app: Managed<'_>,
+    request: crate::explore::artwork::pins::ArtworkPinRequest,
+) -> Result<()> {
+    crate::explore::artwork::pins::pin_viewport(app.inner(), request).await
 }
 
 #[tauri::command]
-pub(crate) async fn explore_artwork_diagnostics(app: Managed<'_>) -> Result<crate::explore::artwork::diagnostics::ArtworkDiagnostics> {
+pub(crate) async fn explore_artwork_diagnostics(
+    app: Managed<'_>,
+) -> Result<crate::explore::artwork::diagnostics::ArtworkDiagnostics> {
     crate::explore::artwork::diagnostics::snapshot(app.inner()).await
 }
 

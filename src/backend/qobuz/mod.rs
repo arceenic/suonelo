@@ -4,8 +4,14 @@ pub mod explore;
 pub(crate) mod hosted;
 mod lyrics;
 mod resources;
+mod response;
 pub mod search;
+mod serde_helpers;
 mod stream;
+mod text;
+
+pub(in crate::qobuz) use response::{bounded_body, network_failure};
+pub(in crate::qobuz) use text::safe_reason;
 
 #[cfg(target_os = "macos")]
 pub(crate) use auth::AppPair;
@@ -20,20 +26,22 @@ pub use stream::StreamOffer;
 
 use crate::recovery::{Recovery, RecoveryDto};
 use md5::{Digest, Md5};
-use reqwest::{Client, Response, StatusCode, redirect::Policy};
+use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
+use serde_helpers::{f64_value, media_url, nonempty, parse_positive_id, u32_value};
+#[cfg(all(target_os = "macos", test))]
 use serde_json::Value;
 use std::{
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use unicode_normalization::UnicodeNormalization;
-use url::Url;
+use text::clean_metadata;
 
 const API: &str = "https://www.qobuz.com/api.json/0.2/";
 const PLAYER: &str = "https://play.qobuz.com";
+const PLAYER_REFERER: &str = "https://play.qobuz.com/";
 const PLAYER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const JSON_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -74,15 +82,24 @@ impl fmt::Display for QobuzError {
 
 impl std::error::Error for QobuzError {}
 
+#[derive(Default)]
+struct LazyClients {
+    api: OnceLock<std::result::Result<Client, ()>>,
+    public: OnceLock<std::result::Result<Client, ()>>,
+}
+
 #[derive(Clone)]
 pub struct QobuzClient {
-    api: Client,
-    public: Client,
+    clients: Arc<LazyClients>,
     recovery: Arc<Recovery>,
     #[cfg(target_os = "macos")]
     media_signer: Arc<tokio::sync::Mutex<Option<stream::MediaSigner>>>,
     #[cfg(all(target_os = "macos", test))]
     pub(crate) fixture: Option<Arc<ProviderFixture>>,
+    #[cfg(test)]
+    bench_api_base: Option<String>,
+    #[cfg(test)]
+    bypass_recovery: bool,
 }
 
 #[cfg(all(target_os = "macos", test))]
@@ -127,58 +144,113 @@ impl From<QobuzError> for ApiError {
     }
 }
 
+fn build_api_client() -> Result<Client, QobuzError> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in [
+        ("Accept", "application/json, text/plain, */*"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Origin", PLAYER),
+        ("Referer", PLAYER_REFERER),
+        (
+            "Sec-Ch-Ua",
+            "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\"",
+        ),
+        ("Sec-Ch-Ua-Mobile", "?0"),
+        ("Sec-Ch-Ua-Platform", "\"Windows\""),
+        ("Sec-Fetch-Dest", "empty"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Sec-Fetch-Site", "same-site"),
+    ] {
+        headers.insert(name, reqwest::header::HeaderValue::from_static(value));
+    }
+    Client::builder()
+        .https_only(true)
+        .redirect(Policy::none())
+        .user_agent(PLAYER_UA)
+        .default_headers(headers)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| QobuzError::network())
+}
+
+fn build_public_client() -> Result<Client, QobuzError> {
+    Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| QobuzError::network())
+}
+
 impl QobuzClient {
     pub fn new() -> Result<Self, QobuzError> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        for (name, value) in [
-            ("Accept", "application/json, text/plain, */*"),
-            ("Accept-Language", "en-US,en;q=0.9"),
-            ("Origin", PLAYER),
-            (
-                "Sec-Ch-Ua",
-                "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\"",
-            ),
-            ("Sec-Ch-Ua-Mobile", "?0"),
-            ("Sec-Ch-Ua-Platform", "\"Windows\""),
-            ("Sec-Fetch-Dest", "empty"),
-            ("Sec-Fetch-Mode", "cors"),
-            ("Sec-Fetch-Site", "same-site"),
-        ] {
-            headers.insert(name, reqwest::header::HeaderValue::from_static(value));
-        }
-        headers.insert(
-            "Referer",
-            reqwest::header::HeaderValue::from_str(&format!("{PLAYER}/"))
-                .map_err(|_| QobuzError::network())?,
-        );
-        let api = Client::builder()
-            .https_only(true)
-            .redirect(Policy::none())
-            .user_agent(PLAYER_UA)
-            .default_headers(headers)
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|_| QobuzError::network())?;
-        let public = Client::builder()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(12))
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|_| QobuzError::network())?;
         Ok(Self {
-            api,
-            public,
+            clients: Arc::new(LazyClients::default()),
             recovery: Arc::new(Recovery::default()),
             #[cfg(target_os = "macos")]
             media_signer: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(all(target_os = "macos", test))]
             fixture: None,
+            #[cfg(test)]
+            bench_api_base: None,
+            #[cfg(test)]
+            bypass_recovery: false,
+        })
+    }
+
+    pub(super) fn api_client(&self) -> Result<&Client, QobuzError> {
+        self.clients
+            .api
+            .get_or_init(|| build_api_client().map_err(|_| ()))
+            .as_ref()
+            .map_err(|_| QobuzError::network())
+    }
+
+    pub(super) fn public_client(&self) -> Result<&Client, QobuzError> {
+        self.clients
+            .public
+            .get_or_init(|| build_public_client().map_err(|_| ()))
+            .as_ref()
+            .map_err(|_| QobuzError::network())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_bench(api_base: String) -> Result<Self, QobuzError> {
+        let api = Client::builder()
+            .https_only(false)
+            .redirect(Policy::none())
+            .user_agent(PLAYER_UA)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|_| QobuzError::network())?;
+        Ok(Self {
+            clients: Arc::new(LazyClients {
+                api: OnceLock::from(Ok(api)),
+                public: OnceLock::new(),
+            }),
+            recovery: Arc::new(Recovery::default()),
+            #[cfg(target_os = "macos")]
+            media_signer: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(all(target_os = "macos", test))]
+            fixture: None,
+            bench_api_base: Some(api_base),
+            bypass_recovery: true,
         })
     }
 
     #[cfg(test)]
     pub fn http_client(&self) -> &Client {
-        &self.public
+        self.public_client().expect("public HTTP client")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_api_client_initialized(&self) -> bool {
+        self.clients.api.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_public_client_initialized(&self) -> bool {
+        self.clients.public.get().is_some()
     }
 
     pub fn recovery(&self) -> &Arc<Recovery> {
@@ -219,351 +291,10 @@ fn account_key(credentials: &Credentials) -> u64 {
     hash.finish()
 }
 
-fn network_failure(error: &reqwest::Error) -> QobuzError {
-    if error.is_timeout() {
-        QobuzError::new("api_timeout", "The Qobuz API request timed out.", true)
-    } else {
-        QobuzError::network()
-    }
-}
-
-fn no_response(error: &reqwest::Error) -> bool {
-    use std::{error::Error, io::ErrorKind};
-    if error.is_timeout() || error.is_connect() {
-        return true;
-    }
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
-            matches!(
-                io.kind(),
-                ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::UnexpectedEof
-            )
-        }) {
-            return true;
-        }
-        cause = error.source();
-    }
-    false
-}
-
-async fn api_response(
-    response: Response,
-    credentials: &Credentials,
-    endpoint: &'static str,
-) -> Result<Value, ApiError> {
-    let classify = |status, body: &Value| {
-        if endpoint == "user/get"
-            && let Some(error) = identity_rejection(status, body)
-        {
-            return ApiError {
-                error,
-                status: Some(status),
-            };
-        }
-        api_failure(status, body, credentials)
-    };
-    let status = response.status();
-    if status.is_server_error() {
-        return Err(classify(status, &Value::Null));
-    }
-    let bytes = bounded_body(response, JSON_LIMIT).await?;
-    let parsed = serde_json::from_slice::<Value>(&bytes);
-    if !status.is_success() {
-        return Err(classify(status, &parsed.unwrap_or_default()));
-    }
-    let value = parsed
-        .map_err(|_| QobuzError::invalid_response("Qobuz returned an unreadable API response."))?;
-    if value.get("status").and_then(Value::as_str) == Some("error") {
-        let status = value
-            .get("code")
-            .and_then(u32_value)
-            .and_then(|code| u16::try_from(code).ok())
-            .and_then(|code| StatusCode::from_u16(code).ok())
-            .unwrap_or(StatusCode::BAD_REQUEST);
-        return Err(classify(status, &value));
-    }
-    Ok(value)
-}
-
-async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>, QobuzError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| network_failure(&error))?
-    {
-        if chunk.len() > limit - body.len() {
-            return Err(QobuzError::invalid_response(
-                "The service response was too large.",
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-fn identity_rejection(status: StatusCode, body: &Value) -> Option<QobuzError> {
-    if !matches!(
-        status,
-        StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
-        return None;
-    }
-    #[cfg(target_os = "macos")]
-    let message = body
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| body.pointer("/error/message").and_then(Value::as_str));
-    #[cfg(not(target_os = "macos"))]
-    let message = body
-        .get("message")
-        .or_else(|| body.pointer("/error/message"))
-        .and_then(Value::as_str);
-    let reason = message.unwrap_or_default().to_ascii_lowercase();
-    let app_id = ["app id", "app_id", "application id"]
-        .iter()
-        .any(|part| reason.contains(part));
-    let token = reason.contains("token")
-        && ["invalid", "expired", "missing", "revoked", "rejected"]
-            .iter()
-            .any(|part| reason.contains(part));
-    let blocked = ["blocked", "suspended", "captcha", "access denied"]
-        .iter()
-        .any(|part| reason.contains(part));
-    let (code, message) = if blocked || (status == StatusCode::FORBIDDEN && !app_id && !token) {
-        ("provider_blocked", "Qobuz blocked account verification.")
-    } else if token && !app_id {
-        ("invalid_token", "Qobuz rejected the account token.")
-    } else if app_id && !reason.contains("token") {
-        ("invalid_app_id", "Qobuz rejected the App ID.")
-    } else {
-        (
-            "account_rejected",
-            "Qobuz did not identify the rejected credential.",
-        )
-    };
-    Some(QobuzError::new(code, message, false))
-}
-
-fn api_failure(status: StatusCode, body: &Value, credentials: &Credentials) -> ApiError {
-    let upstream = body
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| body.pointer("/error/message").and_then(Value::as_str));
-    let message = upstream.and_then(|reason| safe_reason(reason, Some(credentials)));
-    let reason = upstream.unwrap_or_default().to_ascii_lowercase();
-    let (code, default_message, retryable) = classify_api_failure(status, &reason);
-    let detail = match (code, message) {
-        ("qobuz_request" | "resource_unavailable" | "quality_unavailable", Some(message)) => {
-            format!("{default_message} Qobuz reported: {message}")
-        }
-        ("qobuz_request", None) => format!("{default_message} HTTP {}.", status.as_u16()),
-        _ => default_message.to_owned(),
-    };
-    ApiError {
-        error: QobuzError::new(code, detail, retryable),
-        status: Some(status),
-    }
-}
-
-fn classify_api_failure(status: StatusCode, reason: &str) -> (&'static str, &'static str, bool) {
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        (
-            "rate_limit",
-            "Qobuz is limiting requests. Try again shortly.",
-            true,
-        )
-    } else if status.is_server_error() {
-        (
-            "network",
-            "Qobuz could not complete the request. Try again shortly.",
-            true,
-        )
-    } else if [
-        "app id",
-        "app_id",
-        "app secret",
-        "request signature",
-        "invalid signature",
-        "request_sig",
-    ]
-    .iter()
-    .any(|part| reason.contains(part))
-    {
-        (
-            "invalid_app_pair",
-            "Qobuz rejected the application ID or secret.",
-            false,
-        )
-    } else if status == StatusCode::UNAUTHORIZED
-        || (reason.contains("token")
-            && ["invalid", "expired", "missing"]
-                .iter()
-                .any(|detail| reason.contains(detail)))
-    {
-        ("invalid_token", "Qobuz rejected the account token.", false)
-    } else if [
-        "subscription",
-        "entitlement",
-        "eligible",
-        "not authorized to stream",
-    ]
-    .iter()
-    .any(|part| reason.contains(part))
-    {
-        (
-            "missing_entitlement",
-            "This account does not have Qobuz streaming access.",
-            false,
-        )
-    } else if [
-        "formatrestricted",
-        "format availability",
-        "format not available",
-        "unavailable format",
-        "not available in this format",
-        "not available for this format",
-        "invalid format",
-        "quality not available",
-    ]
-    .iter()
-    .any(|part| reason.contains(part))
-    {
-        (
-            "quality_unavailable",
-            "Qobuz does not offer the requested audio quality.",
-            false,
-        )
-    } else if status == StatusCode::NOT_FOUND
-        || [
-            "not found",
-            "not available in your",
-            "territory",
-            "not streamable",
-            "unavailable",
-            "not available",
-            "invalid album_id",
-            "invalid track_id",
-            "invalid artist_id",
-            "invalid label_id",
-            "invalid playlist_id",
-        ]
-        .iter()
-        .any(|part| reason.contains(part))
-    {
-        (
-            "resource_unavailable",
-            "Qobuz could not find or provide this resource for the current account.",
-            false,
-        )
-    } else {
-        ("qobuz_request", "Qobuz rejected this request.", false)
-    }
-}
-
-fn safe_reason(value: &str, credentials: Option<&Credentials>) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    if value.contains("://")
-        || value.contains('@')
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("signature")
-        || lower.contains("request_sig")
-        || credentials.is_some_and(|credentials| {
-            [
-                &credentials.token,
-                &credentials.app_id,
-                &credentials.app_secret,
-            ]
-            .into_iter()
-            .any(|secret| !secret.is_empty() && value.contains(secret))
-        })
-    {
-        return None;
-    }
-    let reason: String = value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(240)
-        .collect();
-    (!reason.is_empty()).then_some(reason)
-}
-
-fn clean_metadata(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            fields.retain(|name, _| {
-                !matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "user_auth_token"
-                        | "auth_token"
-                        | "access_token"
-                        | "token"
-                        | "app_secret"
-                        | "app_id"
-                        | "request_sig"
-                        | "request_ts"
-                        | "credential"
-                        | "lyrics_url"
-                        | "stream_url"
-                )
-            });
-            for value in fields.values_mut() {
-                clean_metadata(value);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(clean_metadata),
-        Value::String(text) if !text.contains("://") => {
-            *text = text.replace("...", "…").nfc().collect();
-        }
-        _ => {}
-    }
-}
-
-fn u32_value(value: &Value) -> Option<u32> {
-    value
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .or_else(|| value.as_str()?.parse().ok())
-}
-
-fn f64_value(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
-}
-
-fn nonempty(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-}
-
-fn media_url(value: &Value) -> Option<Url> {
-    nonempty(value).and_then(crate::net_url::parse_https_url)
-}
-
 pub(super) fn zeroize_replace(dst: &mut String, src: &str) {
     use zeroize::Zeroize;
     dst.zeroize();
     dst.push_str(src);
-}
-
-pub(super) fn parse_positive_id(value: &Value) -> Option<String> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .filter(|id| *id > 0)
-        .map(|id| id.to_string())
 }
 
 fn signed_params(signature_base: &str, secret: &str) -> Params {
@@ -585,7 +316,28 @@ fn signed_params(signature_base: &str, secret: &str) -> Params {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use response::{api_failure, identity_rejection};
     use serde_json::json;
+
+    #[test]
+    fn client_construction_is_lazy_and_shares_pool_across_clones() {
+        let client = QobuzClient::new().unwrap();
+        assert!(!client.is_api_client_initialized());
+        assert!(!client.is_public_client_initialized());
+
+        let cloned = client.clone();
+        assert!(!cloned.is_api_client_initialized());
+        assert!(!cloned.is_public_client_initialized());
+
+        let _ = client.api_client().unwrap();
+        assert!(client.is_api_client_initialized());
+        assert!(cloned.is_api_client_initialized());
+        assert!(!client.is_public_client_initialized());
+
+        let _ = cloned.http_client();
+        assert!(client.is_public_client_initialized());
+        assert!(cloned.is_public_client_initialized());
+    }
 
     #[test]
     fn identity_errors_distinguish_explicit_rejection_and_blocking() {

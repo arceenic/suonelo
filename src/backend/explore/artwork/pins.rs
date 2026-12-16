@@ -35,17 +35,20 @@ pub async fn pin_viewport(app: &Arc<App>, request: ArtworkPinRequest) -> Result<
         storage.with_db(|db| {
             let tx = db.transaction().map_err(AppError::database)?;
             let category = super::super::cache::category_key(request.category);
-            tx.execute(
+            tx.prepare_cached(
                 "DELETE FROM explore_artwork_pins WHERE account_fp=?1 AND category=?2",
-                rusqlite::params![account, category],
             )
+            .map_err(AppError::database)?
+            .execute(rusqlite::params![account, category])
             .map_err(AppError::database)?;
-            for target in targets {
-                tx.execute(
-                    "INSERT OR IGNORE INTO explore_artwork_pins VALUES (?1,?2,?3)",
-                    rusqlite::params![account, category, target.source()],
-                )
-                .map_err(AppError::database)?;
+            {
+                let mut stmt = tx
+                    .prepare_cached("INSERT OR IGNORE INTO explore_artwork_pins VALUES (?1,?2,?3)")
+                    .map_err(AppError::database)?;
+                for target in targets {
+                    stmt.execute(rusqlite::params![account, category, target.source()])
+                        .map_err(AppError::database)?;
+                }
             }
             tx.commit().map_err(AppError::database)
         })

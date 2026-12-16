@@ -40,73 +40,125 @@ pub(super) async fn linux_account_change(
     prepare: impl FnOnce(&mut AppState) -> Result<LinuxAccountChange>,
 ) -> Result<ValidationResult> {
     let _operation = app.vault_operations.lock().await;
-    let (change, update, fingerprint, cancel, epoch) = {
-        let mut state = app.state();
-        state.ensure_open()?;
-        let change = prepare(&mut state)?;
-        if let LinuxAccountChange::Confirmation(result) = change {
-            return Ok(result);
-        }
-        let (update, fingerprint, attempt, cancel) = match &change {
-            LinuxAccountChange::Reset => (
-                state.vault.linux_reset()?,
-                None,
-                None,
-                app.stop.child_token(),
-            ),
-            LinuxAccountChange::Commit {
-                candidate, attempt, ..
-            } => {
-                let (fingerprint, update) = state
-                    .vault
-                    .linux_save(candidate.credentials.clone(), candidate.id.clone())?;
-                let (id, cancel) = attempt.as_ref().map_or_else(
-                    || (None, state.account_cancel.child_token()),
-                    |attempt| (Some(attempt.id.clone()), attempt.cancel.clone()),
-                );
-                (update, Some(fingerprint), id, cancel)
-            }
-            LinuxAccountChange::Confirmation(_) => unreachable!(),
-        };
-        state.vault_write = Some(LinuxVaultWrite {
-            attempt,
-            cancel: cancel.clone(),
-            authorized: false,
-        });
-        (change, update, fingerprint, cancel, state.account_epoch)
+    let PreparedLinuxChange {
+        change,
+        update,
+        fingerprint,
+        cancel,
+        epoch,
+    } = match prepare_linux_update(&app, prepare)? {
+        LinuxPrepOutcome::Immediate(result) => return Ok(result),
+        LinuxPrepOutcome::Pending(pending) => pending,
     };
     let persisted = update
         .commit(&cancel, || {
-            let mut state = app.state();
-            state.ensure_open()?;
-            if state.account_epoch != epoch || cancel.is_cancelled() {
-                return Err(account_changed());
-            }
-            if let LinuxAccountChange::Commit {
-                candidate,
-                confirmed,
-                attempt,
-            } = &change
-            {
-                if attempt
-                    .as_ref()
-                    .is_some_and(|attempt| Instant::now() >= attempt.expires)
-                {
-                    return Err(account_changed());
-                }
-                let required = confirmation(&state, candidate);
-                if required.is_some() && required != *confirmed {
-                    return Err(account_changed());
-                }
-            }
-            state
-                .vault_write
-                .as_mut()
-                .ok_or_else(account_changed)?
-                .authorized = true;
-            Ok(())
+            authorize_linux_commit(&app, &change, &cancel, epoch)
         })
         .await;
+    apply_linux_change_result(&app, change, persisted, fingerprint, &cancel)
+}
+
+struct PreparedLinuxChange {
+    change: LinuxAccountChange,
+    update: crate::vault::linux::Update,
+    fingerprint: Option<String>,
+    cancel: CancellationToken,
+    epoch: u64,
+}
+
+enum LinuxPrepOutcome {
+    Immediate(ValidationResult),
+    Pending(PreparedLinuxChange),
+}
+
+fn prepare_linux_update(
+    app: &Arc<App>,
+    prepare: impl FnOnce(&mut AppState) -> Result<LinuxAccountChange>,
+) -> Result<LinuxPrepOutcome> {
+    let mut state = app.state();
+    state.ensure_open()?;
+    let change = prepare(&mut state)?;
+    if let LinuxAccountChange::Confirmation(result) = change {
+        return Ok(LinuxPrepOutcome::Immediate(result));
+    }
+    let (update, fingerprint, attempt, cancel) = match &change {
+        LinuxAccountChange::Reset => (
+            state.vault.linux_reset()?,
+            None,
+            None,
+            app.stop.child_token(),
+        ),
+        LinuxAccountChange::Commit {
+            candidate, attempt, ..
+        } => {
+            let (fingerprint, update) = state
+                .vault
+                .linux_save(candidate.credentials.clone(), candidate.id.clone())?;
+            let (id, cancel) = attempt.as_ref().map_or_else(
+                || (None, state.account_cancel.child_token()),
+                |attempt| (Some(attempt.id.clone()), attempt.cancel.clone()),
+            );
+            (update, Some(fingerprint), id, cancel)
+        }
+        LinuxAccountChange::Confirmation(_) => unreachable!(),
+    };
+    state.vault_write = Some(LinuxVaultWrite {
+        attempt,
+        cancel: cancel.clone(),
+        authorized: false,
+    });
+    Ok(LinuxPrepOutcome::Pending(PreparedLinuxChange {
+        change,
+        update,
+        fingerprint,
+        cancel,
+        epoch: state.account_epoch,
+    }))
+}
+
+fn authorize_linux_commit(
+    app: &App,
+    change: &LinuxAccountChange,
+    cancel: &CancellationToken,
+    epoch: u64,
+) -> Result<()> {
+    let mut state = app.state();
+    state.ensure_open()?;
+    if state.account_epoch != epoch || cancel.is_cancelled() {
+        return Err(account_changed());
+    }
+    if let LinuxAccountChange::Commit {
+        candidate,
+        confirmed,
+        attempt,
+    } = change
+    {
+        if attempt
+            .as_ref()
+            .is_some_and(|attempt| Instant::now() >= attempt.expires)
+        {
+            return Err(account_changed());
+        }
+        let required = confirmation(&state, candidate);
+        if required.is_some() && required != *confirmed {
+            return Err(account_changed());
+        }
+    }
+    state
+        .vault_write
+        .as_mut()
+        .ok_or_else(account_changed)?
+        .authorized = true;
+    Ok(())
+}
+
+fn apply_linux_change_result(
+    app: &Arc<App>,
+    change: LinuxAccountChange,
+    persisted: Result<crate::vault::linux::Update>,
+    fingerprint: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<ValidationResult> {
     let mut state = app.state();
     state.vault_write = None;
     cancel.cancel();
@@ -124,7 +176,7 @@ pub(super) async fn linux_account_change(
         }
     }
     let account = match change {
-        LinuxAccountChange::Reset => finish_vault_reset(&app, &mut state)?,
+        LinuxAccountChange::Reset => finish_vault_reset(app, &mut state)?,
         LinuxAccountChange::Commit {
             candidate,
             confirmed,
@@ -134,7 +186,7 @@ pub(super) async fn linux_account_change(
                 state.validating = false;
             }
             activate_candidate(
-                &app,
+                app,
                 &mut state,
                 candidate.credentials,
                 candidate.summary,

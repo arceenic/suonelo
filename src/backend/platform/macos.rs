@@ -29,6 +29,9 @@ pub fn install_quit_handler(handle: &AppHandle) -> Result<()> {
     // Tao delivers Cocoa termination only after it is committed. Add the optional
     // AppKit delegate callback without replacing any of Tao's existing methods.
     // The implementation's ABI is NSUInteger return, self, selector, NSApplication.
+    // SAFETY: Running on the main thread; `delegate_class` is the live AppKit delegate class
+    // and `application_should_terminate` matches Objective-C encoding `"Q@:@"` (`NSUInteger`,
+    // `id`, `SEL`, `NSApplication*`).
     let installed = unsafe {
         if !objc2::ffi::class_getInstanceMethod(delegate_class, selector).is_null() {
             return Err(unavailable());
@@ -60,7 +63,9 @@ extern "C-unwind" fn application_should_terminate(
     _: Sel,
     _: &NSApplication,
 ) -> NSApplicationTerminateReply {
-    if let Some(window) = APPLICATION.get().and_then(|app| app.get_webview_window("main"))
+    if let Some(window) = APPLICATION
+        .get()
+        .and_then(|app| app.get_webview_window("main"))
         && window.close().is_ok()
     {
         // Window close uses the same frontend confirmation and tracked cleanup as
