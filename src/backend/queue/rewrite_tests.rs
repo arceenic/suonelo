@@ -42,10 +42,15 @@ fn dummy_credentials() -> Credentials {
     }
 }
 
-fn setup_eligible_album_job(queue: &mut Queue, album_id: &str, track_id: &str) -> u64 {
+fn setup_eligible_album_job(
+    queue: &mut Queue,
+    settings: &Settings,
+    album_id: &str,
+    track_id: &str,
+) -> u64 {
     queue.enqueue(
         vec![normalize_link(&format!("https://play.qobuz.com/album/{album_id}")).unwrap()],
-        &Settings::default(),
+        settings,
         "Waiting",
     );
     let id = *queue.jobs.keys().max().unwrap();
@@ -92,18 +97,23 @@ async fn sequential_finish_run_generation_mismatch_and_interval_never_deadlock()
     let app = App::initialize_root(dir.path().to_owned()).unwrap();
     let creds = dummy_credentials();
 
+    let output_root = dunce::canonicalize(dir.path()).unwrap();
+    let settings = Settings {
+        output_location: Some(crate::locations::SavedLocation::Absolute(
+            output_root.clone(),
+        )),
+        ..Settings::default()
+    };
+
     let (id1, id2, epoch) = {
         let mut state = app.state();
         state.account = Some(creds.clone());
-        let id1 = setup_eligible_album_job(&mut state.queue, "101", "1001");
-        let id2 = setup_eligible_album_job(&mut state.queue, "102", "1002");
+        let id1 = setup_eligible_album_job(&mut state.queue, &settings, "101", "1001");
+        let id2 = setup_eligible_album_job(&mut state.queue, &settings, "102", "1002");
         (id1, id2, state.account_epoch)
     };
 
-    let mut valid_dirs = HashSet::from([dunce::canonicalize(dir.path()).unwrap()]);
-    if let Some(dest) = Settings::default().destination(&app.root) {
-        valid_dirs.insert(dest);
-    }
+    let valid_dirs = HashSet::from([output_root]);
     let t0 = Instant::now();
     let task1 = {
         let mut state = app.state();
@@ -213,7 +223,7 @@ async fn run_release_pinned_pipeline_completes_and_respects_cancellation() {
     let id = {
         let mut state = app.state();
         state.account = Some(creds.clone());
-        let id = setup_eligible_album_job(&mut state.queue, "901", "9001");
+        let id = setup_eligible_album_job(&mut state.queue, &Settings::default(), "901", "9001");
         let job = state.queue.jobs.get_mut(&id).unwrap();
         job.pinned.insert(
             "901".into(),
