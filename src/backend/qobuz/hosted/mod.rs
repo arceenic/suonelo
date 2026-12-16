@@ -2,7 +2,7 @@ mod window;
 
 pub use super::auth::{AuthPhase, SessionSummary};
 pub(crate) use window::focus_sign_in_window;
-#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) use window::{is_callback, provider_page};
 
 use super::{
