@@ -1,0 +1,269 @@
+/* Export debug logs modal */
+.debug-export-dialog[open] {
+  display: grid;
+  gap: 16px;
+  width: min(504px, calc(100% - 24px));
+  padding: 22px;
+}
+.debug-export-dialog p { margin: 0; }
+.debug-export-dialog > p {
+  margin-top: -10px;
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 300;
+  color: var(--dim);
+  max-width: 56ch;
+}
+
+.debug-export-close {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--dim);
+  flex: none;
+}
+.debug-export-close:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+
+.debug-export-body { display: grid; gap: 16px; min-width: 0; }
+.debug-field-group { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.debug-field-label { padding: 0; font-size: 13px; font-weight: 500; color: var(--ink); }
+
+.debug-preset-picker.mode-picker { grid-template-columns: repeat(5, minmax(0, 1fr)); max-width: none; padding: 4px; }
+.debug-preset-picker.mode-picker button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 5px 4px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.debug-date-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  margin: -8px -2px 0;
+  transition: grid-template-rows var(--motion-panel) var(--motion-soft), opacity var(--motion-control) var(--motion-out), visibility var(--motion-panel), margin-top var(--motion-panel) var(--motion-soft);
+}
+.debug-date-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  margin-top: 4px;
+}
+.debug-date-inner { min-height: 0; overflow: clip; padding: 2px; }
+
+.debug-date-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.debug-date-row .field { margin: 0; gap: 5px; font-size: 12.5px; min-width: 0; }
+.debug-date-row input[type="date"] {
+  min-height: 36px;
+  background: var(--surface);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.debug-date-row input[type="date"][aria-invalid="true"] { border-color: var(--bad); }
+.debug-date-hint { grid-column: 1 / -1; font-size: 12px; line-height: 1.45; font-weight: 300; color: var(--dim); }
+
+.debug-status-checks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.debug-status-option {
+  --status-tone: var(--info);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 7px 11px;
+  border: 1px solid var(--input-line);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--dim);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--motion-control) ease, background-color var(--motion-control) ease, color var(--motion-control) ease;
+}
+.debug-status-option[data-tone="warning"] { --status-tone: var(--warn); }
+.debug-status-option[data-tone="error"] { --status-tone: var(--bad); }
+.debug-status-option:hover:not([data-disabled="true"]) {
+  border-color: color-mix(in srgb, var(--status-tone) 45%, var(--input-line));
+  color: var(--ink);
+}
+.debug-status-option[data-checked="true"] {
+  border-color: color-mix(in srgb, var(--status-tone) 52%, var(--line));
+  background: color-mix(in srgb, var(--status-tone) 9%, var(--surface));
+  color: var(--ink);
+}
+.debug-status-option:has(input:focus-visible) { outline: 2px solid var(--highlight); outline-offset: 2px; }
+.debug-status-option[data-disabled="true"] { opacity: .55; cursor: default; }
+
+.debug-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--status-tone) 65%, var(--dim));
+  background: transparent;
+  flex: none;
+  transition: background-color var(--motion-control) ease, border-color var(--motion-control) ease;
+}
+.debug-status-option[data-checked="true"] .debug-status-dot { border-color: var(--status-tone); background: var(--status-tone); }
+.debug-status-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.debug-status-check {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--status-tone);
+  opacity: 0;
+  transform: scale(.7);
+  transition: opacity var(--motion-control) ease, transform var(--motion-control) var(--motion-out);
+}
+.debug-status-option[data-checked="true"] .debug-status-check { opacity: 1; transform: none; }
+.debug-status-check .icon { width: 13px; height: 13px; }
+
+.debug-export-summary {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.debug-export-summary[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line));
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+}
+.debug-export-summary[data-tone="error"] {
+  border-color: color-mix(in srgb, var(--bad) 42%, var(--line));
+  background: color-mix(in srgb, var(--bad) 7%, var(--surface));
+}
+
+.debug-export-summary-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 26px;
+}
+.debug-export-count {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+.debug-export-count strong { font-size: 20px; line-height: 24px; letter-spacing: -.03em; font-weight: 500; color: var(--ink); }
+
+.debug-export-status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--dim);
+  min-width: 0;
+}
+.debug-export-summary[data-tone="warn"] .debug-export-status-line { color: var(--warn); }
+.debug-export-summary[data-tone="error"] .debug-export-status-line { color: var(--bad); }
+
+.debug-export-share {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--highlight);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.debug-export-share[data-zero="true"] { color: var(--dim); }
+
+.debug-proportion-track { position: relative; height: 5px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.debug-proportion-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: var(--highlight);
+  transition: width var(--motion-panel) var(--motion-out);
+}
+.debug-proportion-track[data-loading="true"] .debug-proportion-fill {
+  width: 30%;
+  opacity: .55;
+  animation: indeterminate 1.4s ease-in-out infinite alternate;
+}
+.debug-proportion-track[data-tone="error"] .debug-proportion-fill { background: var(--bad); }
+.debug-proportion-track[data-tone="warn"] .debug-proportion-fill { background: var(--warn); }
+
+.debug-export-summary-note { font-size: 12px; line-height: 1.45; font-weight: 300; color: var(--dim); }
+.debug-export-summary-note[data-tone="warn"] { color: var(--warn); font-weight: 400; }
+
+.debug-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 8px;
+  color: var(--bad);
+  font-size: 12px;
+  flex: none;
+}
+
+.debug-export-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--bad) 40%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bad) 7%, var(--surface));
+  color: var(--bad);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.debug-export-error .icon { margin-top: 1px; }
+
+.debug-export-dialog .debug-export-actions {
+  margin-top: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.debug-export-actions .with-icon { min-height: 36px; }
+.debug-btn-spinner {
+  width: 14px;
+  height: 14px;
+  border-color: color-mix(in srgb, var(--on) 35%, transparent);
+  border-top-color: var(--on);
+}
+
+@media (max-width: 480px) {
+  .debug-preset-picker.mode-picker { display: flex; flex-wrap: wrap; }
+  .debug-preset-picker.mode-picker button { flex: 1 1 30%; min-width: 84px; }
+  .debug-date-row, .debug-status-checks { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .debug-date-collapse,
+  .debug-status-option,
+  .debug-status-dot,
+  .debug-status-check,
+  .debug-proportion-fill { transition: none; }
+  .debug-btn-spinner,
+  .debug-export-status-line .import-spinner,
+  .debug-proportion-track[data-loading="true"] .debug-proportion-fill { animation: none; }
+}

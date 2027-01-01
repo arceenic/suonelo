@@ -36,6 +36,10 @@ macro_rules! application_handler {
             crate::commands::settings::save_connection_limit,
             crate::commands::settings::migrate_theme,
             crate::commands::settings::reset_settings,
+            crate::commands::debug_log::debug_log_status,
+            crate::commands::debug_log::debug_log_count_export,
+            crate::commands::debug_log::debug_log_export,
+            crate::commands::debug_log::debug_log_clear,
             crate::commands::account::reset_vault,
             #[cfg(target_os = "linux")]
             crate::commands::account::retry_vault_access,

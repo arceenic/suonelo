@@ -114,6 +114,8 @@ impl SoftwarePlayback {
                 }),
                 signal_path: signal_path(request, SignalPathMode::Shared, None),
                 volume_control: None,
+                initial_volume: None,
+                external_volume: None,
             })
         }));
         player

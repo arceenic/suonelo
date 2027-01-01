@@ -6,14 +6,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+fn is_alsa_disconnected(errno: i32) -> bool {
+    matches!(errno, libc::ENODEV | libc::ENXIO | libc::EBADFD | libc::EIO)
+}
+
 impl AudioSink for AlsaSink {
     fn close(&mut self) -> Result<(), String> {
         if self.closed {
             return Ok(());
         }
-        self.pcm
-            .drop()
-            .map_err(|e| format!("ALSA stop/release: {e}"))?;
+        if self.pcm.state() != State::Disconnected
+            && let Err(err) = self.pcm.drop()
+            && !is_alsa_disconnected(err.errno())
+        {
+            return Err(format!("ALSA stop/release: {err}"));
+        }
         self.closed = true;
         self.paused = true;
         Ok(())
@@ -81,16 +88,19 @@ impl AudioSink for AlsaSink {
     }
 
     fn pause(&mut self) -> Result<(), String> {
-        if !self.paused && self.pcm.state() == State::Running {
+        let state = self.pcm.state();
+        if !self.paused && state == State::Running {
             if !self.can_pause {
                 return Err(
                     "ALSA endpoint cannot retain paused audio; reopen from presentation checkpoint."
                         .into(),
                 );
             }
-            self.pcm
-                .pause(true)
-                .map_err(|e| format!("ALSA pause: {e}"))?;
+            if let Err(err) = self.pcm.pause(true)
+                && !is_alsa_disconnected(err.errno())
+            {
+                return Err(format!("ALSA pause: {err}"));
+            }
         }
         self.paused = true;
         Ok(())
@@ -217,6 +227,7 @@ impl AlsaSink {
 impl Drop for AlsaSink {
     fn drop(&mut self) {
         let _ = self.pcm.drop();
+        #[cfg(debug_assertions)]
         if self.underruns > 0 {
             eprintln!("ALSA session underruns: {}", self.underruns);
         }

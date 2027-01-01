@@ -2750,8 +2750,8 @@ checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
  "bitflags 2.13.2",
  "objc2",
- "objc2-core-audio",
  "objc2-core-audio-types",
+ "objc2-core-foundation",
  "objc2-foundation",
 ]
 
@@ -4263,7 +4263,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "suonelo"
-version = "1.0.14"
+version = "1.0.15"
 dependencies = [
  "alsa",
  "base64 0.22.1",
@@ -4289,6 +4289,7 @@ dependencies = [
  "objc2-audio-toolbox",
  "objc2-core-audio",
  "objc2-core-audio-types",
+ "objc2-core-foundation",
  "objc2-foundation",
  "objc2-web-kit",
  "rand 0.8.8",

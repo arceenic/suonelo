@@ -1,12 +1,16 @@
 "use client";
 
 import { AudioLines, Disc3, Maximize2, X } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import dynamic from "next/dynamic";
+import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
 import { flushSync } from "react-dom";
 import type { AudioDeviceDto, PlayerSnapshot } from "@/lib/desktop";
-import { FullPlayer } from "./full-player";
+import { prefersReducedMotion } from "@/lib/motion";
 import { formatSignalBadge, PlayerTools, Timeline, Transport } from "./player-controls";
 import { Button } from "./ui/primitives";
+
+const FullPlayer = dynamic(() => import("./full-player").then(m => m.FullPlayer), { ssr: false });
+const preloadFullPlayer = () => { void import("./full-player"); };
 
 function measureTextWidth(el: Element | null): number {
   if (!el || !el.firstChild) return 0;
@@ -51,7 +55,7 @@ interface AudioPlayerBarProps {
   onSetOutput: (device: string | null, bitPerfect: boolean) => void; onBackToDownloads?: () => void;
 }
 
-export function AudioPlayerBar({
+export const AudioPlayerBar = memo(function AudioPlayerBar({
   snapshot, open, launchFocus, devices, refreshDevices,
   onTogglePause, onSeek, onNext, onPrevious, onStop, onSetVolume, onToggleMute, onSetOutput, onBackToDownloads,
 }: AudioPlayerBarProps) {
@@ -70,7 +74,7 @@ export function AudioPlayerBar({
   const track = active ? (active.queue[active.index] ?? null) : null;
 
   function animateView(phase: "open" | "close" | "lyrics", change: () => void) {
-    if (typeof document.startViewTransition !== "function" || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (typeof document.startViewTransition !== "function" || prefersReducedMotion()) {
       change();
       return;
     }
@@ -94,7 +98,7 @@ export function AudioPlayerBar({
   useEffect(() => {
     if (closing) {
       if (launchFocus?.isConnected) launchFocus.focus({ preventScroll: true });
-      const delay = matchMedia("(prefers-reduced-motion: reduce)").matches ? 250 : 1080;
+      const delay = prefersReducedMotion() ? 250 : 1080;
       const timer = setTimeout(() => { setLeaving(null); setCollapseVars(undefined); }, delay);
       return () => clearTimeout(timer);
     }
@@ -141,6 +145,7 @@ export function AudioPlayerBar({
               <div className="preview-now">
                 <Button className="ghost player-cover-toggle" aria-label="Open full-screen player"
                   aria-haspopup="dialog" aria-expanded={expanded} title="Open full-screen player"
+                  onMouseEnter={preloadFullPlayer} onFocus={preloadFullPlayer}
                   onClick={event => openPlayer(event.currentTarget)}>
                   {artwork ? (
                     <img className="cover" src={artwork} alt="" data-player-shared-art={!expanded || undefined}
@@ -164,9 +169,13 @@ export function AudioPlayerBar({
                 <span className="preview-badge">{formatSignalBadge(track, active.signalPath)}</span>
               </span>
               <PlayerTools host={host} devices={devices} refreshDevices={refreshDevices}
-                device={active.device} bitPerfectRequested={active.bitPerfectRequested} signalPath={active.signalPath}
+                device={active.device} deviceName={active.deviceName}
+                pinnedDeviceAbsent={active.pinnedDeviceAbsent}
+                pinnedDeviceReconnecting={active.pinnedDeviceReconnecting}
+                bitPerfectRequested={active.bitPerfectRequested} signalPath={active.signalPath}
                 volume={active.volume} setVolume={onSetVolume} toggleMute={onToggleMute} setOutput={onSetOutput} />
               <Button className="ghost preview-icon" aria-label="Lyrics" title="Lyrics" aria-haspopup="dialog"
+                onMouseEnter={preloadFullPlayer} onFocus={preloadFullPlayer}
                 onClick={event => openPlayer(event.currentTarget, true)}>
                 <AudioLines className="icon" aria-hidden />
               </Button>
@@ -181,7 +190,10 @@ export function AudioPlayerBar({
       {expanded && (
         <FullPlayer track={track} durationMs={active.durationMs} playing={playing} index={active.index}
           queueLength={active.queue.length} signalPath={active.signalPath} volume={active.volume}
-          device={active.device} bitPerfectRequested={active.bitPerfectRequested} devices={devices}
+          device={active.device} deviceName={active.deviceName}
+          pinnedDeviceAbsent={active.pinnedDeviceAbsent}
+          pinnedDeviceReconnecting={active.pinnedDeviceReconnecting}
+          bitPerfectRequested={active.bitPerfectRequested} devices={devices}
           reading={reading} setReading={value => animateView("lyrics", () => setReading(value))}
           onTogglePause={onTogglePause} onSeek={onSeek} onNext={onNext} onPrevious={onPrevious}
           onSetVolume={onSetVolume} onToggleMute={onToggleMute} onSetOutput={onSetOutput}
@@ -189,4 +201,4 @@ export function AudioPlayerBar({
       )}
     </>
   );
-}
+});

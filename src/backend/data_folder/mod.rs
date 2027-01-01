@@ -234,6 +234,8 @@ pub async fn relocate(
     .await
     .map_err(AppError::task)??;
     if let Some(next) = relocated {
+        let old_path = current_dir_for_log(&app.state().readiness);
+        let new_path = current_dir_for_log(&next.readiness);
         app.apply_relocated_storage(
             next.storage,
             next.dest_db,
@@ -241,8 +243,31 @@ pub async fn relocate(
             next.lock,
             next.readiness,
         );
+        if app
+            .debug_log
+            .allows(crate::debug_log::DebugLogVerbosity::Minimal)
+        {
+            let mut fields = serde_json::Map::new();
+            fields.insert("oldPath".to_owned(), serde_json::Value::String(old_path));
+            fields.insert("newPath".to_owned(), serde_json::Value::String(new_path));
+            app.debug_log.record(
+                crate::debug_log::LogStatus::Info,
+                crate::debug_log::LogCategory::Settings,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "Data folder relocated",
+                None,
+                Some(fields),
+            );
+        }
     }
     Ok(())
+}
+
+fn current_dir_for_log(readiness: &StorageReadiness) -> String {
+    match readiness {
+        StorageReadiness::Ready { data_dir, .. } => data_dir.to_string_lossy().into_owned(),
+        _ => "unknown".to_owned(),
+    }
 }
 
 fn busy_error() -> AppError {

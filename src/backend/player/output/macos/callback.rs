@@ -1,85 +1,81 @@
-use super::cat;
+use super::format::{ChannelLayoutMode, PcmFormatDesc};
+use super::pack::{
+    GainMode, apply_software_gain_interleaved, apply_software_gain_non_interleaved,
+    ui_volume_to_linear_gain,
+};
 use crate::player::blocks::{ByteRingConsumer, ByteRingProducer, byte_ring};
 use crate::player::control::ControlSignal;
+use crate::player::output::load_volume;
 use crate::player::output::measurement::ContentTimeline;
-use crate::player::output::processing::RenderProcessor;
-use crate::player::output::{AudioFrames, PcmTarget, load_volume};
-use objc2_audio_toolbox as at;
+use objc2_core_audio as ca;
+use objc2_core_audio_types as cat;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// Maximum HAL channel count supported on the stack inside the real-time render callback
+/// (matches `output/processing.rs::MAX_TRACKED_CHANNELS`).
+pub(super) const MAX_HAL_CHANNELS: usize = 32;
+/// Maximum interleaved frame size in bytes (up to 64-bit samples across `MAX_HAL_CHANNELS`).
+pub(super) const MAX_HAL_FRAME_BYTES: usize = MAX_HAL_CHANNELS * 8;
+
 pub(super) struct CallbackState {
-    pub(super) consumer: UnsafeCell<ByteRingConsumer>,
-    pub(super) ring_stride: usize,
-    pub(super) channels: usize,
-    pub(super) target: PcmTarget,
-    pub(super) preserve: bool,
-    pub(super) max_frames: usize,
-    pub(super) period: u32,
-    pub(super) latency: u32,
-    pub(super) scratch: UnsafeCell<Vec<f32>>,
-    pub(super) processor: UnsafeCell<RenderProcessor>,
-    pub(super) timeline: UnsafeCell<ContentTimeline>,
-    pub(super) gain: Arc<AtomicU32>,
-    pub(super) control: Option<Arc<ControlSignal>>,
-    pub(super) submitted: AtomicU64,
-    pub(super) presented: AtomicU64,
-    pub(super) device_position: AtomicU64,
-    pub(super) underruns: AtomicU64,
-    pub(super) active: AtomicBool,
-    pub(super) fault: AtomicBool,
-    pub(super) property_dirty: AtomicBool,
-    pub(super) fade_out: AtomicBool,
-    pub(super) faded_at: AtomicU64,
+    pub consumer: UnsafeCell<ByteRingConsumer>,
+    pub io_format: PcmFormatDesc,
+    pub interleaved_bpf: usize,
+    pub gain_mode: GainMode,
+    pub period: u32,
+    pub latency: u32,
+    pub timeline: UnsafeCell<ContentTimeline>,
+    pub current_gain: UnsafeCell<f32>,
+    pub gain: Arc<AtomicU32>,
+    pub control: Option<Arc<ControlSignal>>,
+    pub submitted: AtomicU64,
+    pub presented: AtomicU64,
+    pub device_position: AtomicU64,
+    pub underruns: AtomicU64,
+    pub active: AtomicBool,
+    pub paused: AtomicBool,
+    pub stop_requested: AtomicBool,
+    pub fault: AtomicBool,
+    pub fade_out: AtomicBool,
+    pub faded_at: AtomicU64,
 }
 
-// SAFETY: `CallbackState` owns the SPSC consumer and render-thread-only scratch/processor/timeline;
-// CoreAudio invokes the render callback serially while running, and owner accesses them only while stopped.
+// SAFETY: `CallbackState` owns the SPSC consumer and render-thread-only `timeline`/`current_gain`;
+// Core Audio invokes the IOProc serially while running, and the owner touches them only when stopped.
 unsafe impl Send for CallbackState {}
-// SAFETY: Shared atomics coordinate owner/callback reads, and mutable state is exclusively owned by
-// the single active CoreAudio callback thread while callbacks are running.
+// SAFETY: Shared atomics synchronize owner/callback reads, and mutable state is exclusively owned
+// by the single active Core Audio IOProc callback thread while callbacks are running.
 unsafe impl Sync for CallbackState {}
 
 impl CallbackState {
     pub(super) fn new(
-        rate: u32,
-        channels: u16,
-        target: PcmTarget,
-        preserve: bool,
+        io_format: PcmFormatDesc,
+        gain_mode: GainMode,
         period: u32,
-        max_frames: u32,
         latency: u32,
     ) -> (Self, ByteRingProducer) {
-        let channels = usize::from(channels);
-        let samples = max_frames as usize * channels;
-        let ring_stride = channels
-            * if preserve {
-                target.bytes_per_sample()
-            } else {
-                4
-            };
-        let (producer, consumer) = byte_ring((period as usize).saturating_mul(2), ring_stride);
-        let mut processor = RenderProcessor::new(rate, samples, target != PcmTarget::F32Le);
-        if !preserve {
-            processor.discontinuity();
-        }
+        let interleaved_bpf = io_format.interleaved_bytes_per_frame().max(1);
+        let ring_frames = (period as usize).saturating_mul(8).clamp(8_192, 32_768);
+        let (producer, consumer) = byte_ring(ring_frames, interleaved_bpf);
+        let timeline_cap = ((latency / period.max(1)) as usize)
+            .saturating_add(ring_frames / period.max(1) as usize)
+            .saturating_add(64);
         let state = Self {
             consumer: UnsafeCell::new(consumer),
-            ring_stride,
-            channels,
-            target,
-            preserve,
-            max_frames: max_frames as usize,
+            io_format,
+            interleaved_bpf,
+            gain_mode,
             period,
             latency,
-            scratch: UnsafeCell::new(vec![0.0; samples]),
-            processor: UnsafeCell::new(processor),
-            timeline: UnsafeCell::new(ContentTimeline::new(
-                ((latency / period.max(1)) as usize).saturating_add(8),
-            )),
+            timeline: UnsafeCell::new(ContentTimeline::new(timeline_cap)),
+            current_gain: UnsafeCell::new(match gain_mode {
+                GainMode::UnityPreserve => 1.0,
+                GainMode::SoftwareShared => 0.0,
+            }),
             gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             control: None,
             submitted: AtomicU64::new(0),
@@ -87,8 +83,9 @@ impl CallbackState {
             device_position: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             active: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
             fault: AtomicBool::new(false),
-            property_dirty: AtomicBool::new(false),
             fade_out: AtomicBool::new(false),
             faded_at: AtomicU64::new(u64::MAX),
         };
@@ -96,111 +93,91 @@ impl CallbackState {
     }
 }
 
+/// Core Audio real-time HAL IOProc callback.
+///
+/// Strict real-time rules: zero heap allocations, zero locks, zero Core Audio property calls.
+///
 /// # Safety
-/// `context` must be a valid non-null `*mut CallbackState` owned by the live `CoreAudioSink`,
-/// `flags` must point to valid `AudioUnitRenderActionFlags`, and `data` must point to a valid
-/// CoreAudio `AudioBufferList` (or null).
-pub(super) unsafe extern "C-unwind" fn render_cb(
-    context: NonNull<c_void>,
-    flags: NonNull<at::AudioUnitRenderActionFlags>,
-    _: NonNull<cat::AudioTimeStamp>,
-    _: u32,
-    frames: u32,
-    data: *mut cat::AudioBufferList,
+/// `in_client_data` must either be null or point to a live `CallbackState` kept valid until
+/// `AudioDeviceStop` and `AudioDeviceDestroyIOProcID` have returned successfully.
+pub(super) unsafe extern "C-unwind" fn hal_io_proc(
+    _in_device: ca::AudioObjectID,
+    _in_now: NonNull<cat::AudioTimeStamp>,
+    _in_input_data: NonNull<cat::AudioBufferList>,
+    _in_input_time: NonNull<cat::AudioTimeStamp>,
+    mut out_output_data: NonNull<cat::AudioBufferList>,
+    _in_output_time: NonNull<cat::AudioTimeStamp>,
+    in_client_data: *mut c_void,
 ) -> i32 {
-    // SAFETY: `context` points to a live `CallbackState` kept valid until AudioUnit disposal completes.
-    let state = unsafe { &*context.cast::<CallbackState>().as_ptr() };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        render_cb_inner(state, flags, frames, data)
-    })) {
-        Ok(status) => status,
-        Err(_) => {
-            state.fault.store(true, Ordering::Release);
-            -50
-        }
-    }
-}
-
-fn render_cb_inner(
-    state: &CallbackState,
-    flags: NonNull<at::AudioUnitRenderActionFlags>,
-    frames: u32,
-    data: *mut cat::AudioBufferList,
-) -> i32 {
-    // SAFETY: CoreAudio passes a valid `AudioBufferList` pointer or null for `data`.
-    let Some(list) = (unsafe { data.as_mut() }) else {
+    if in_client_data.is_null() {
         return 0;
-    };
-    if list.mNumberBuffers != 1 || list.mBuffers[0].mData.is_null() {
+    }
+    // SAFETY: `in_client_data` points to `CallbackState` kept valid until IOProc destruction.
+    let state = unsafe { &*in_client_data.cast::<CallbackState>() };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Core Audio passes a valid mutable `AudioBufferList` pointer for the output buffers.
+        let abl = unsafe { out_output_data.as_mut() };
+        render_hal_buffers(state, abl);
+    }));
+    if res.is_err() {
         state.fault.store(true, Ordering::Release);
-        return -50;
     }
-    // SAFETY: `mBuffers[0].mData` is non-null with `mDataByteSize` writable bytes from CoreAudio.
-    let output = unsafe {
-        std::slice::from_raw_parts_mut(
-            list.mBuffers[0].mData.cast::<u8>(),
-            list.mBuffers[0].mDataByteSize as usize,
-        )
-    };
-    let stride = state.channels * state.target.bytes_per_sample();
-    if frames as usize > state.max_frames || output.len() < frames as usize * stride {
-        output.fill(0);
-        state.fault.store(true, Ordering::Release);
-        return -50;
-    }
-    let count = if state.preserve {
-        // SAFETY: Only the active callback accesses `consumer` while running.
-        let consumer = unsafe { &mut *state.consumer.get() };
-        consumer.read(&mut output[..frames as usize * stride]) / stride
-    } else {
-        render_processed(state, output, frames, stride)
-    };
-    output[count * stride..].fill(0);
-    if count == 0 {
-        // SAFETY: `flags` is a non-null CoreAudio out-parameter.
-        unsafe {
-            *flags.as_ptr() |= at::AudioUnitRenderActionFlags::UnitRenderAction_OutputIsSilence;
-        }
-    }
-    record_callback_timeline(state, frames, count);
     0
 }
 
-fn render_processed(state: &CallbackState, output: &mut [u8], frames: u32, stride: usize) -> usize {
-    // SAFETY: `consumer`, `scratch`, and `processor` are accessed exclusively by this callback while running.
-    let (consumer, scratch, processor) = unsafe {
-        (
-            &mut *state.consumer.get(),
-            &mut *state.scratch.get(),
-            &mut *state.processor.get(),
-        )
+fn zero_buffers(buffers: &mut [cat::AudioBuffer]) {
+    for b in buffers.iter_mut() {
+        if !b.mData.is_null() && b.mDataByteSize > 0 {
+            // SAFETY: Core Audio guarantees `mData` is writable for `mDataByteSize` bytes.
+            unsafe {
+                std::ptr::write_bytes(b.mData.cast::<u8>(), 0, b.mDataByteSize as usize);
+            }
+        }
+    }
+}
+
+fn render_hal_buffers(state: &CallbackState, abl: &mut cat::AudioBufferList) {
+    let n_bufs = abl.mNumberBuffers as usize;
+    if n_bufs == 0 {
+        return;
+    }
+    // SAFETY: `AudioBufferList` has `mNumberBuffers` contiguous `AudioBuffer` descriptors.
+    let buffers = unsafe { std::slice::from_raw_parts_mut(abl.mBuffers.as_mut_ptr(), n_bufs) };
+
+    if state.stop_requested.load(Ordering::Acquire) || state.paused.load(Ordering::Acquire) {
+        zero_buffers(buffers);
+        return;
+    }
+
+    let (frames_cap, frames_played) = match state.io_format.layout {
+        ChannelLayoutMode::Interleaved => render_interleaved(state, &mut buffers[0]),
+        ChannelLayoutMode::NonInterleaved => render_non_interleaved(state, buffers),
     };
-    // SAFETY: `scratch` has `max_frames * channels` f32 elements (`>= frames * channels`), 4 bytes each.
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            scratch.as_mut_ptr().cast::<u8>(),
-            frames as usize * state.channels * 4,
-        )
-    };
-    let count = consumer.read(bytes) / (state.channels * 4);
-    processor.pack(
-        &mut output[..count * stride],
-        AudioFrames::F32 {
-            samples: &scratch[..count * state.channels],
-        },
-        state.channels,
-        state.target,
-        if state.fade_out.load(Ordering::Acquire) {
-            0.0
-        } else {
-            load_volume(&state.gain)
-        },
-    );
-    if state.fade_out.load(Ordering::Relaxed) && (count == 0 || processor.silent()) {
+
+    if frames_cap > 0 {
+        record_timeline(state, frames_cap, frames_played);
+    }
+}
+
+fn target_shared_gain(state: &CallbackState) -> f32 {
+    if state.fade_out.load(Ordering::Acquire) {
+        0.0
+    } else {
+        ui_volume_to_linear_gain(load_volume(&state.gain))
+    }
+}
+
+fn mark_fade_complete_if_silent(state: &CallbackState, frames_cap: usize, frames_played: usize) {
+    if state.gain_mode == GainMode::UnityPreserve || !state.fade_out.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `current_gain` is exclusively accessed by this active IOProc callback.
+    let current = unsafe { *state.current_gain.get() };
+    if frames_played == 0 || current <= 1e-6 {
         let target_pos = state
             .device_position
             .load(Ordering::Relaxed)
-            .saturating_add(u64::from(frames))
+            .saturating_add(frames_cap as u64)
             .saturating_add(u64::from(state.latency));
         let _ = state.faded_at.compare_exchange(
             u64::MAX,
@@ -209,30 +186,172 @@ fn render_processed(state: &CallbackState, output: &mut [u8], frames: u32, strid
             Ordering::Relaxed,
         );
     }
-    count
 }
 
-fn record_callback_timeline(state: &CallbackState, frames: u32, count: usize) {
-    if count < frames as usize && state.active.load(Ordering::Acquire) {
+fn render_interleaved(state: &CallbackState, buf: &mut cat::AudioBuffer) -> (usize, usize) {
+    if buf.mData.is_null() || buf.mDataByteSize == 0 || state.interleaved_bpf == 0 {
+        return (0, 0);
+    }
+    let cap = buf.mDataByteSize as usize;
+    let bpf = state.interleaved_bpf;
+    let frames_cap = cap / bpf;
+    // SAFETY: Core Audio guarantees `mData` is writable for `cap` bytes.
+    let out = unsafe { std::slice::from_raw_parts_mut(buf.mData.cast::<u8>(), cap) };
+
+    // SAFETY: Only the active IOProc callback accesses `consumer` while running.
+    let consumer = unsafe { &mut *state.consumer.get() };
+    let filled = consumer.read(&mut out[..frames_cap * bpf]);
+    let frames_played = filled / bpf;
+
+    // Shared mode ONLY: smooth real-time software gain.
+    // Exclusive mode (`GainMode::UnityPreserve`) NEVER touches sample bytes (bit-perfect passthrough).
+    if state.gain_mode == GainMode::SoftwareShared && filled > 0 {
+        // SAFETY: `current_gain` is exclusively accessed by this active IOProc callback.
+        let cur_gain = unsafe { &mut *state.current_gain.get() };
+        let target = target_shared_gain(state);
+        apply_software_gain_interleaved(
+            &mut out[..filled],
+            &state.io_format,
+            bpf,
+            cur_gain,
+            target,
+        );
+    }
+    if filled < cap {
+        out[filled..cap].fill(0);
+    }
+    mark_fade_complete_if_silent(state, frames_cap, frames_played);
+    (frames_cap, frames_played)
+}
+
+pub(super) fn render_non_interleaved(
+    state: &CallbackState,
+    buffers: &mut [cat::AudioBuffer],
+) -> (usize, usize) {
+    let ch_count = (state.io_format.channels as usize).min(buffers.len());
+    let sample_bytes = state.io_format.sample_bytes();
+    let bpf = sample_bytes.saturating_mul(ch_count);
+    if ch_count == 0
+        || ch_count > MAX_HAL_CHANNELS
+        || sample_bytes == 0
+        || bpf == 0
+        || bpf > MAX_HAL_FRAME_BYTES
+        || buffers[0].mData.is_null()
+    {
+        zero_buffers(buffers);
+        return (0, 0);
+    }
+    let frames_cap = (buffers[0].mDataByteSize as usize) / sample_bytes;
+    let mut frame_buf = [0_u8; MAX_HAL_FRAME_BYTES];
+    let mut written = 0_usize;
+
+    // SAFETY: Only the active IOProc callback accesses `consumer` while running.
+    let consumer = unsafe { &mut *state.consumer.get() };
+    for f in 0..frames_cap {
+        if consumer.read(&mut frame_buf[..bpf]) < bpf {
+            break;
+        }
+        for (ch, buf) in buffers.iter_mut().enumerate().take(ch_count) {
+            if !buf.mData.is_null() && (f + 1) * sample_bytes <= buf.mDataByteSize as usize {
+                // SAFETY: Bounds checked against `mDataByteSize` and `frame_buf` (`bpf <= MAX_HAL_FRAME_BYTES`).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        frame_buf.as_ptr().add(ch * sample_bytes),
+                        buf.mData.cast::<u8>().add(f * sample_bytes),
+                        sample_bytes,
+                    );
+                }
+            }
+        }
+        written += 1;
+    }
+
+    if state.gain_mode == GainMode::SoftwareShared && written > 0 {
+        scale_non_interleaved_buffers(state, buffers, ch_count, written, sample_bytes);
+    }
+
+    if written < frames_cap {
+        zero_non_interleaved_tail(buffers, ch_count, written, frames_cap, sample_bytes);
+    }
+    if ch_count < buffers.len() {
+        zero_buffers(&mut buffers[ch_count..]);
+    }
+    mark_fade_complete_if_silent(state, frames_cap, written);
+    (frames_cap, written)
+}
+
+fn scale_non_interleaved_buffers(
+    state: &CallbackState,
+    buffers: &mut [cat::AudioBuffer],
+    ch_count: usize,
+    written: usize,
+    sample_bytes: usize,
+) {
+    let target = target_shared_gain(state);
+    // SAFETY: `current_gain` is exclusively accessed by this active IOProc callback.
+    let cur_gain = unsafe { &mut *state.current_gain.get() };
+    let mut ch_slices: [&mut [u8]; MAX_HAL_CHANNELS] = std::array::from_fn(|_| &mut [][..]);
+    let mut valid_ch = 0_usize;
+    for buf in buffers.iter_mut().take(ch_count) {
+        if !buf.mData.is_null() {
+            let bytes = (written * sample_bytes).min(buf.mDataByteSize as usize);
+            // SAFETY: Core Audio owns `mData` for `mDataByteSize` bytes, non-overlapping per channel.
+            ch_slices[valid_ch] =
+                unsafe { std::slice::from_raw_parts_mut(buf.mData.cast::<u8>(), bytes) };
+            valid_ch += 1;
+        }
+    }
+    if valid_ch > 0 {
+        apply_software_gain_non_interleaved(
+            &mut ch_slices[..valid_ch],
+            written,
+            &state.io_format,
+            sample_bytes,
+            cur_gain,
+            target,
+        );
+    }
+}
+
+fn zero_non_interleaved_tail(
+    buffers: &mut [cat::AudioBuffer],
+    ch_count: usize,
+    written: usize,
+    frames_cap: usize,
+    sample_bytes: usize,
+) {
+    let rem = (frames_cap - written) * sample_bytes;
+    for buf in buffers.iter_mut().take(ch_count) {
+        if !buf.mData.is_null() && written * sample_bytes + rem <= buf.mDataByteSize as usize {
+            // SAFETY: Remaining tail `[written * sample_bytes .. frames_cap * sample_bytes]` is in-bounds.
+            unsafe {
+                std::ptr::write_bytes(buf.mData.cast::<u8>().add(written * sample_bytes), 0, rem);
+            }
+        }
+    }
+}
+
+fn record_timeline(state: &CallbackState, frames_cap: usize, frames_played: usize) {
+    if frames_played < frames_cap && state.active.load(Ordering::Acquire) {
         state.underruns.fetch_add(1, Ordering::Relaxed);
     }
     let position = state.device_position.load(Ordering::Relaxed);
-    // SAFETY: `timeline` is accessed exclusively by this callback while running.
+    let next_position = position.saturating_add(frames_cap as u64);
+    // SAFETY: `timeline` is accessed exclusively by this active IOProc callback.
     let timeline = unsafe { &mut *state.timeline.get() };
     if !timeline.submit(
-        position,
+        next_position,
         position.saturating_add(u64::from(state.latency)),
-        count as u64,
+        frames_played as u64,
     ) {
         state.fault.store(true, Ordering::Release);
     }
     state
         .presented
-        .store(timeline.presented(position), Ordering::Release);
-    state.device_position.store(
-        position.saturating_add(u64::from(frames)),
-        Ordering::Release,
-    );
+        .store(timeline.presented(next_position), Ordering::Release);
+    state
+        .device_position
+        .store(next_position, Ordering::Release);
     if let Some(control) = &state.control {
         control.signal_render();
     }

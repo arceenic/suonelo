@@ -40,7 +40,6 @@ jobs:
             /Cargo.toml
             /Cargo.lock
             /scripts/build-mac.sh
-            /scripts/package-mac.sh
             /scripts/tests/scan-macos-release-privacy.py
             /src/backend/
             /src/capabilities/
@@ -102,24 +101,16 @@ jobs:
         if: ${{ inputs.package_release }}
         run: npm ci --include=optional --no-audit
 
-      - name: Build and test native macOS arm64 bundle
+      - name: Build, test, and package native macOS arm64 DMG
         if: ${{ inputs.package_release }}
-        run: bash scripts/build-mac.sh --app --cpu arm64 --skip-frontend-setup --release-tests
+        run: bash scripts/build-mac.sh --cpu arm64 --skip-frontend-setup --release-tests --release-root "$RUNNER_TEMP/suonelo-release-arm64" --output-dir "$RUNNER_TEMP/suonelo-pkg-arm64" --force
 
-      - name: Build macOS x86_64 bundle (reusing host proc-macros and frontend)
+      - name: Build and package macOS x86_64 DMG (reusing host proc-macros and frontend)
         if: ${{ inputs.package_release }}
-        run: bash scripts/build-mac.sh --app --cpu x64 --skip-frontend-setup --skip-tests
+        run: bash scripts/build-mac.sh --cpu x64 --skip-frontend-setup --skip-tests --release-root "$RUNNER_TEMP/suonelo-release-x64" --output-dir "$RUNNER_TEMP/suonelo-pkg-x64" --force
 
       - name: Verify lockfiles stayed unchanged
         run: git diff --exit-code HEAD -- package-lock.json Cargo.lock
-
-      - name: Package, verify, and smoke-test unsigned arm64 DMG
-        if: ${{ inputs.package_release }}
-        run: bash scripts/package-mac.sh --cpu arm64 --release-root "$RUNNER_TEMP/suonelo-release-arm64" --output-dir "$RUNNER_TEMP/suonelo-pkg-arm64" --force
-
-      - name: Package, verify, and smoke-test unsigned x86_64 DMG
-        if: ${{ inputs.package_release }}
-        run: bash scripts/package-mac.sh --cpu x64 --release-root "$RUNNER_TEMP/suonelo-release-x64" --output-dir "$RUNNER_TEMP/suonelo-pkg-x64" --force
 
       - name: Upload verified arm64 DMG and checksum
         if: ${{ inputs.package_release }}

@@ -135,6 +135,7 @@ pub(super) fn open_storage_blocking(
     Ok(MountedStorage {
         storage: startup.storage,
         settings: startup.settings,
+        repaired_settings_fields: startup.repaired_settings_fields,
         bookmarks: startup.bookmarks,
         next_bookmark: startup.next_id,
         has_pending_stages: startup.has_pending_stages,
@@ -191,6 +192,8 @@ pub(super) fn relocate_blocking(
     }
     BootstrapConfig::save(&app.local_root, config)?;
     copy_legacy_vault_if_needed(current_dir, &app.local_root);
+    app.debug_log.flush_blocking();
+    crate::debug_log::versioning::relocate_logs(current_dir, target_dir)?;
     let readiness = StorageReadiness::Ready {
         mode,
         data_dir: target_dir.to_owned(),

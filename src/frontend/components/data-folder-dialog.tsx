@@ -2,7 +2,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen } from "lucide-react";
 import { useState } from "react";
 import { desktop, errorMessage, type Bootstrap, type DataFolderInfo } from "@/lib/desktop";
-import { Modal } from "./dialogs";
+import { Modal } from "./ui/modal";
 import { MovingChoices } from "./ui/moving-choices";
 import { Button, Field } from "./ui/primitives";
 
@@ -11,9 +11,11 @@ interface FolderChoice {
   customPath?: string;
 }
 
+const REMOTE_PATH_PATTERN = /^\/(Volumes|mnt|media|net)\//i;
+
 function isRemotePath(value: string): boolean {
   const trimmed = value.trim();
-  return trimmed.startsWith("\\\\") || trimmed.startsWith("//") || /^\/(Volumes|mnt|media|net)\//i.test(trimmed);
+  return trimmed.startsWith("\\\\") || trimmed.startsWith("//") || REMOTE_PATH_PATTERN.test(trimmed);
 }
 
 export function useFolderChoice(initial?: Pick<DataFolderInfo, "mode" | "path"> | null) {

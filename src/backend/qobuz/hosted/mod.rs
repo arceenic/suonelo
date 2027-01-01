@@ -126,17 +126,49 @@ impl QobuzClient {
         if self.recovery.host_is_throttled(API_HOST) {
             return Err(throttled());
         }
-        let response = self
+        let started = std::time::Instant::now();
+        let response = match self
             .email_exchange_request(app_id, key, code, verifier)?
             .send()
             .await
-            .map_err(|error| network_failure(&error))?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        {
+            Ok(resp) => resp,
+            Err(error) => {
+                log_oauth_exchange(
+                    &self.debug_log,
+                    crate::debug_log::LogStatus::Error,
+                    app_id,
+                    None,
+                    "network",
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(network_failure(&error));
+            }
+        };
+        let status = response.status();
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            log_oauth_exchange(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Warning,
+                app_id,
+                None,
+                "429",
+                duration_ms,
+            );
             self.recovery
                 .rate_limited_from_headers(API_HOST, response.headers());
             return Err(throttled());
         }
-        if !response.status().is_success() {
+        if !status.is_success() {
+            log_oauth_exchange(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Error,
+                app_id,
+                None,
+                &status.as_u16().to_string(),
+                duration_ms,
+            );
             return Err(QobuzError::new(
                 "email_exchange_rejected",
                 "Qobuz could not complete this email sign-in. Open the sign-in window again to retry.",
@@ -150,6 +182,14 @@ impl QobuzClient {
         if !valid_token(&exchanged.token) || HeaderValue::from_str(&exchanged.token).is_err() {
             return Err(invalid_callback());
         }
+        log_oauth_exchange(
+            &self.debug_log,
+            crate::debug_log::LogStatus::Info,
+            app_id,
+            Some(&exchanged.token),
+            &status.as_u16().to_string(),
+            duration_ms,
+        );
         Ok((
             Credentials {
                 token: std::mem::take(&mut exchanged.token),
@@ -171,6 +211,51 @@ fn timed_out() -> QobuzError {
         "Qobuz sign-in timed out. Open the sign-in window to try again.",
         true,
     )
+}
+
+fn log_oauth_exchange(
+    log: &crate::debug_log::DebugLog,
+    status: crate::debug_log::LogStatus,
+    app_id: &str,
+    session_token: Option<&str>,
+    status_code: &str,
+    duration_ms: u64,
+) {
+    use crate::debug_log::{DebugLogVerbosity, LogCategory, redact};
+    if !log.allows(DebugLogVerbosity::Minimal) {
+        return;
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "endpoint".to_owned(),
+        serde_json::Value::String("oauth/callback".to_owned()),
+    );
+    fields.insert(
+        "statusCode".to_owned(),
+        serde_json::Value::String(status_code.to_owned()),
+    );
+    fields.insert(
+        "durationMs".to_owned(),
+        serde_json::Value::from(duration_ms),
+    );
+    fields.insert(
+        "appId".to_owned(),
+        serde_json::Value::String(redact::mask_preview(app_id)),
+    );
+    if let Some(token) = session_token {
+        fields.insert(
+            "token".to_owned(),
+            serde_json::Value::String(redact::mask_preview(token)),
+        );
+    }
+    log.record(
+        status,
+        LogCategory::Login,
+        DebugLogVerbosity::Minimal,
+        "Qobuz OAuth POST /oauth/callback",
+        None,
+        Some(fields),
+    );
 }
 
 fn automatic_setup_failed() -> QobuzError {

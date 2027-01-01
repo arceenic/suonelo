@@ -1,5 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
-import { motionOut } from "@/lib/motion";
+import { motionOut, prefersReducedMotion } from "@/lib/motion";
 
 export function usePopupStagger(list: RefObject<HTMLElement | null>, selector: string, open: boolean) {
   const lastClose = useRef(-Infinity);
@@ -9,7 +9,7 @@ export function usePopupStagger(list: RefObject<HTMLElement | null>, selector: s
       lastClose.current = performance.now();
       return;
     }
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (prefersReducedMotion()) return;
     if (played.current && performance.now() - lastClose.current < 220) return;
     const frame = requestAnimationFrame(() => {
       const element = list.current;

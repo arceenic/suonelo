@@ -8,14 +8,22 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 mod flac;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+mod macos_validate;
 mod mp3;
 
 pub use flac::FlacTrack;
+#[cfg(target_os = "macos")]
+pub use macos::ExtAudioTrack;
 pub use mp3::Mp3Track;
 
 pub enum PlayerDecoder {
     Flac(Box<FlacTrack>),
     Mp3(Box<Mp3Track>),
+    #[cfg(target_os = "macos")]
+    ExtAudio(Box<ExtAudioTrack>),
 }
 
 impl PlayerDecoder {
@@ -26,23 +34,40 @@ impl PlayerDecoder {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        #[cfg(target_os = "macos")]
+        if ext == "wav" || ext == "m4a" {
+            return Ok(Self::ExtAudio(Box::new(ExtAudioTrack::open(path, &ext)?)));
+        }
         if ext == "mp3" {
             return Ok(Self::Mp3(Box::new(Mp3Track::open(file, path)?)));
         }
-        if ext == "flac" || looks_like_flac(&mut file)? {
+        if ext == "flac" || (ext.is_empty() && looks_like_flac(&mut file)?) {
             return Ok(Self::Flac(Box::new(FlacTrack::open(file, file_len)?)));
+        }
+        if !ext.is_empty() {
+            return Err(format!(
+                "Unsupported audio file extension '.{ext}' for '{}'.",
+                path.display()
+            ));
         }
         Ok(Self::Mp3(Box::new(Mp3Track::open(file, path)?)))
     }
 
     pub fn is_lossless(&self) -> bool {
-        matches!(self, Self::Flac(_))
+        match self {
+            Self::Flac(_) => true,
+            Self::Mp3(_) => false,
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.is_lossless(),
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
         match self {
             Self::Flac(f) => f.meta.info.spec.sample_rate,
             Self::Mp3(m) => m.sample_rate,
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.sample_rate,
         }
     }
 
@@ -50,6 +75,8 @@ impl PlayerDecoder {
         match self {
             Self::Flac(f) => f.meta.info.spec.channels,
             Self::Mp3(m) => m.channels,
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.channels,
         }
     }
 
@@ -57,6 +84,8 @@ impl PlayerDecoder {
         match self {
             Self::Flac(f) => f.meta.info.bits_per_sample,
             Self::Mp3(_) => 16,
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.bits_per_sample,
         }
     }
 
@@ -64,6 +93,8 @@ impl PlayerDecoder {
         match self {
             Self::Flac(f) => f.meta.info.total_samples.unwrap_or(0),
             Self::Mp3(m) => m.total_samples,
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.total_samples,
         }
     }
 
@@ -71,6 +102,8 @@ impl PlayerDecoder {
         let total = match self {
             Self::Flac(f) => f.meta.info.total_samples,
             Self::Mp3(m) => m.exact_total_samples,
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.exact_total_samples,
         };
         total.filter(|&frames| frames != 0)
     }
@@ -79,6 +112,8 @@ impl PlayerDecoder {
         match self {
             Self::Flac(f) => f.current_sample,
             Self::Mp3(m) => m.current_sample,
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.current_sample,
         }
     }
 
@@ -86,6 +121,8 @@ impl PlayerDecoder {
         match self {
             Self::Flac(f) => f.seek_to_sample(sample_index),
             Self::Mp3(m) => m.seek_to_sample(sample_index),
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.seek_to_sample(sample_index),
         }
     }
 
@@ -93,6 +130,8 @@ impl PlayerDecoder {
         match self {
             Self::Flac(f) => f.next_chunk(max_frames),
             Self::Mp3(m) => m.next_chunk(max_frames),
+            #[cfg(target_os = "macos")]
+            Self::ExtAudio(e) => e.next_chunk(max_frames),
         }
     }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import type { DataFolderInfo, MetadataField } from "./desktop";
+import { desktop, type DataFolderInfo, type DebugLogStatusDto, type MetadataField } from "./desktop";
 import type { Filter } from "@/components/library";
 import type { LyricsModalTarget } from "@/components/lyrics-modal";
 import type { Section } from "@/components/settings";
@@ -24,6 +24,8 @@ export function useApp() {
   const [folderFlow, setFolderFlow] = useState<"offline" | "move" | "blocked" | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [lyricsTarget, setLyricsTarget] = useState<LyricsModalTarget | null>(null);
+  const [debugExportOpen, setDebugExportOpen] = useState(false);
+  const [debugLogStatus, setDebugLogStatus] = useState<DebugLogStatusDto | null>(null);
   const [systemMode, setSystemMode] = useState<"light" | "dark">("light");
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -44,6 +46,9 @@ export function useApp() {
   }, []);
 
   const dismiss = useCallback(() => setPrompt(null), []);
+  const refreshDebugLogStatus = useCallback(() => {
+    void desktop.debugLogStatus().then(setDebugLogStatus).catch(() => undefined);
+  }, []);
   const accountSettings = useCallback(() => {
     setSection("Account");
     setView("Settings");
@@ -79,7 +84,7 @@ export function useApp() {
   const requestClose = useSessionClose(flush, notify, setPrompt);
   const plan = queue.confirmations.find(item => !deciding.includes(`${item.id}:${item.planRevision}`));
   const exitConfirmation = prompt?.kind === "confirm" && prompt.label === "Stop & Exit";
-  const modalOpen = Boolean(prompt || plan || searchOpen || wizardOpen || folderFlow || lyricsTarget);
+  const modalOpen = Boolean(prompt || plan || searchOpen || wizardOpen || folderFlow || lyricsTarget || debugExportOpen);
   const hasSettings = settings != null;
   useAppNavigation({ hasSettings, modalOpen, player, view, section, addLinkLauncher, searchLauncher,
     setPrompt, setSearchOpen, validation, cancelValidation });
@@ -94,7 +99,9 @@ export function useApp() {
     : view === "Bookmarks" ? "Saved releases and links" : saveStatus;
   return { ...settingsApi, ...queueApi, ...accountApi, ...actions, player, effectiveTheme, applyBootstrap,
     view, setView, filter, setFilter, section, setSection, pauseBusy, setPauseBusy, metadata, dataFolder,
-    folderFlow, setFolderFlow, wizardOpen, setWizardOpen, lyricsTarget, setLyricsTarget, prompt, setPrompt,
+    folderFlow, setFolderFlow, wizardOpen, setWizardOpen, lyricsTarget, setLyricsTarget,
+    debugExportOpen, setDebugExportOpen, debugLogStatus, setDebugLogStatus, refreshDebugLogStatus,
+    prompt, setPrompt,
     searchOpen, setSearchOpen, toast, setToast, startupError, appRoot, mainRef, searchLauncher, addLinkLauncher,
     toastTimer, notify, dismiss, requestClose, closeSearch, plan, exitConfirmation, modalOpen, effectiveMode, ready, activeTrack, subtitle };
 }

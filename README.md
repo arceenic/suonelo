@@ -62,7 +62,7 @@ These are practical starting points for running the app. RAM, free space, and do
 | **Free storage** | 1 GB | 10 GB or more for your music |
 | **Download speed** | Around 5 Mbps | 25 Mbps or faster for hi-res batches |
 
-On Linux, install the x86-64 `.deb` from GitHub Releases with `sudo apt install ./suonelo-1.0.14-linux-x64.deb`. The package declares the desktop runtime dependencies and recommends GNOME Keyring. Other Secret Service providers can work with an encrypted session and a persistent default collection. If access is interrupted, unlock or start the keyring and choose **Retry keyring access**.
+On Linux, install the x86-64 `.deb` from GitHub Releases with `sudo apt install ./suonelo-1.0.15-linux-x64.deb`. The package declares the desktop runtime dependencies and recommends GNOME Keyring. Other Secret Service providers can work with an encrypted session and a persistent default collection. If access is interrupted, unlock or start the keyring and choose **Retry keyring access**.
 
 Linux stores the profile in `$XDG_DATA_HOME/com.suonelo.desktop`, normally `~/.local/share/com.suonelo.desktop`. A persistent Secret Service collection holds the credentials for that profile. Launch with `--qa-profile=NAME` to use a separate profile and keyring item. Existing experimental Linux data beside a previously built executable stays in its original location. Package removal leaves the profile and keyring item available for reinstall.
 
@@ -101,11 +101,10 @@ rustup target add x86_64-apple-darwin
 Run only the target command for your Mac, then build and package the app:
 
 ```sh
-bash scripts/build-mac.sh --app
-bash scripts/package-mac.sh --cpu arm64   # or --cpu x64
+bash scripts/build-mac.sh
 ```
 
-`build-mac.sh` compiles with privacy path remapping enabled by default, builds adaptive Light/Dark/Tinted `Assets.car` icons when Xcode's `actool` is available, and ad-hoc signs `suonelo.app`. `package-mac.sh` stages `release/suonelo-X.Y.Z-macOS-arm64|x64/` (with `Licenses/`) and outputs the verified `.dmg` and matching `.txt` checksum in `release/packages/macOS/`.
+`build-mac.sh` compiles with privacy path remapping enabled by default, builds adaptive Light/Dark/Tinted `Assets.car` icons when Xcode's `actool` is available, ad-hoc signs `suonelo.app`, stages `release/suonelo-X.Y.Z-macOS-arm64|x64/` (with `Licenses/`), and outputs the verified `.dmg` and matching `.txt` checksum in `release/packages/macOS/`. Pass `--cpu arm64` or `--cpu x64` to target a specific architecture, or `--force` to replace an existing build for the same version.
 
 ### Linux x86-64
 

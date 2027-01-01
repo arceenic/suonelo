@@ -60,10 +60,28 @@ pub(super) async fn suspend(app: &Arc<App>, cycle: u64) {
     dispatch.flush(app);
     emit(app);
     app.wake_scheduler();
+    app.debug_log.record(
+        crate::debug_log::LogStatus::Info,
+        crate::debug_log::LogCategory::System,
+        crate::debug_log::DebugLogVerbosity::Standard,
+        "System suspending",
+        None,
+        None,
+    );
     let player = app.player.clone();
     match tokio::task::spawn_blocking(move || player.suspend()).await {
         Ok(Ok(_)) => {}
-        result => eprintln!("Sleep audio release failed: {result:?}"),
+        result => {
+            app.debug_log.record(
+                crate::debug_log::LogStatus::Warning,
+                crate::debug_log::LogCategory::System,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "Sleep audio release failed",
+                Some(format!("{result:?}")),
+                None,
+            );
+            eprintln!("Sleep audio release failed: {result:?}");
+        }
     }
     app.checkpoint_queue().await;
     app.lifecycle.suspended(cycle);
@@ -82,6 +100,14 @@ pub(super) async fn resume(app: &Arc<App>, cycle: u64) {
         return;
     }
     app.qobuz.recovery().set_suspended(false);
+    app.debug_log.record(
+        crate::debug_log::LogStatus::Info,
+        crate::debug_log::LogCategory::System,
+        crate::debug_log::DebugLogVerbosity::Standard,
+        "System resumed",
+        None,
+        None,
+    );
     app.player.wake();
     app.wake_scheduler();
     emit(app);

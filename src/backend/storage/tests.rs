@@ -352,5 +352,65 @@ fn wal_applies_performance_pragmas_and_user_version_gates_ddl_and_artwork_indexe
         .unwrap();
 }
 
+#[test]
+fn changing_pinned_audio_device_clears_stale_name_and_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let settings = Settings::default();
+    let pinned_bt = settings
+        .apply(
+            root,
+            SettingsPatch {
+                audio_output_device: Some("airpods-uid".into()),
+                audio_output_device_name: Some("AirPods Pro".into()),
+                audio_output_device_transport: Some(
+                    crate::player::dto::AudioTransportKind::Bluetooth,
+                ),
+                ..SettingsPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        pinned_bt.audio_output_device.as_deref(),
+        Some("airpods-uid")
+    );
+    assert_eq!(
+        pinned_bt.audio_output_device_name.as_deref(),
+        Some("AirPods Pro")
+    );
+    assert_eq!(
+        pinned_bt.audio_output_device_transport,
+        Some(crate::player::dto::AudioTransportKind::Bluetooth)
+    );
+
+    // Switching to another device ID without supplying a name/transport must clear stale values.
+    let switched = pinned_bt
+        .apply(
+            root,
+            SettingsPatch {
+                audio_output_device: Some("dac-uid".into()),
+                ..SettingsPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(switched.audio_output_device.as_deref(), Some("dac-uid"));
+    assert!(switched.audio_output_device_name.is_none());
+    assert!(switched.audio_output_device_transport.is_none());
+
+    // Clearing device ID clears both name and transport.
+    let cleared = pinned_bt
+        .apply(
+            root,
+            SettingsPatch {
+                audio_output_device: Some(String::new()),
+                ..SettingsPatch::default()
+            },
+        )
+        .unwrap();
+    assert!(cleared.audio_output_device.is_none());
+    assert!(cleared.audio_output_device_name.is_none());
+    assert!(cleared.audio_output_device_transport.is_none());
+}
+
 #[path = "theme_tests.rs"]
 mod suonelo_theme_tests;

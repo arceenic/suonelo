@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { prefersReducedMotion } from "@/lib/motion";
 
 export function ReleaseDetails({ id, open, children }: { id: string; open: boolean; children: ReactNode }) {
   const panel = useRef<HTMLDivElement>(null);
@@ -26,7 +27,7 @@ export function ReleaseDetails({ id, open, children }: { id: string; open: boole
     previous.current = open;
     if (open) setPresent(true);
 
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduced = prefersReducedMotion();
     const frame = getComputedStyle(element);
     const from = { height: frame.height, opacity: frame.opacity, filter: frame.filter };
     animation.current?.cancel();

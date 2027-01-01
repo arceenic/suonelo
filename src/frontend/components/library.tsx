@@ -1,8 +1,8 @@
 import { isMac } from "@/lib/platform";
 import { Tooltip } from "@base-ui/react/tooltip";
-import { ChevronRight, Download, FilePenLine, FolderOpen, Plus, RotateCw, Trash2 } from "lucide-react";
+import { ChevronRight, FilePenLine, FolderOpen, Plus, RotateCw } from "lucide-react";
 import { Fragment, memo, useId, useMemo, useRef, useState, type RefObject } from "react";
-import type { Bookmark, BookmarkScope, FileItem, Job } from "@/lib/desktop";
+import type { FileItem, Job } from "@/lib/desktop";
 import {
   DownloadActionButton, PreviewTrackActions, Release, releaseActions, ReleaseFolderButton, type ReleaseTooltip,
 } from "./library-actions";
@@ -37,9 +37,12 @@ const kindLabels: Record<Exclude<FileItem["kind"], "lyrics">, string> = {
   artwork: "Cover", booklet: "Booklet", audio: "Track", playlist: "Playlist",
 };
 
-export function AddLinkButton({ onClick, ref }: { onClick: () => void; ref?: RefObject<HTMLButtonElement | null> }) {
+export function AddLinkButton({ onClick, onMouseEnter, onFocus, ref }: {
+  onClick: () => void; onMouseEnter?: () => void; onFocus?: () => void; ref?: RefObject<HTMLButtonElement | null>;
+}) {
   return (
-    <Button ref={ref} className="primary with-icon" data-action="add" aria-keyshortcuts={isMac ? "Meta+N" : "Control+N"} onClick={onClick}>
+    <Button ref={ref} className="primary with-icon" data-action="add" aria-keyshortcuts={isMac ? "Meta+N" : "Control+N"}
+      onMouseEnter={onMouseEnter} onFocus={onFocus} onClick={onClick}>
       <Plus className="icon" aria-hidden /> Add link <kbd>{isMac ? "⌘N" : "Ctrl+N"}</kbd>
     </Button>
   );
@@ -139,9 +142,26 @@ const QueueEntry = memo(function QueueEntry({
 }) {
   const details = useId();
   const trigger = useRef<HTMLButtonElement>(null);
-  const files = primaryFiles(job);
-  const completed = files.filter(file => file.status === "completed");
-  const formats = Array.from(new Set(completed.flatMap(file => file.quality ? [file.quality] : [])));
+  const { primaryCount, completedCount, formatSummary } = useMemo(() => {
+    const kind = job.mode === "booklet" ? "booklet" : "audio";
+    let primary = 0;
+    let completed = 0;
+    let singleFormat: string | null = null;
+    let mixedFormats = false;
+    for (const file of job.files) {
+      if (file.kind !== kind) continue;
+      primary += 1;
+      if (file.status === "completed") {
+        completed += 1;
+        if (file.quality && !mixedFormats) {
+          if (singleFormat === null) singleFormat = file.quality;
+          else if (singleFormat !== file.quality) mixedFormats = true;
+        }
+      }
+    }
+    const format = job.mode === "booklet" ? "PDF" : mixedFormats ? "Mixed quality" : (singleFormat ?? "—");
+    return { primaryCount: primary, completedCount: completed, formatSummary: format };
+  }, [job.files, job.mode]);
   const downloading = job.status === "downloading" || job.status === "retrying";
   const active = downloading || job.status === "queued";
   const releaseProgress = job.progress ?? 0;
@@ -167,8 +187,8 @@ const QueueEntry = memo(function QueueEntry({
           {active && <Progress value={releaseProgress} label="Release download progress" active={downloading} paused={paused} />}
         </div>
         <div className="qcol quality">
-          {job.mode === "booklet" ? "PDF" : formats.length === 1 ? formats[0] : formats.length > 1 ? "Mixed quality" : "—"}
-          {files.length > 0 && ` · ${completed.length}/${files.length}${job.mode === "booklet" ? "" : " tracks"}`}
+          {formatSummary}
+          {primaryCount > 0 && ` · ${completedCount}/${primaryCount}${job.mode === "booklet" ? "" : " tracks"}`}
         </div>
         <div className="actions">
           <ReleaseFolderButton job={job} tooltip={tooltip} open={() => actions.openReleaseFolder(job.id)} />
@@ -193,7 +213,7 @@ const QueueEntry = memo(function QueueEntry({
   );
 });
 
-export function Downloads({
+export const Downloads = memo(function Downloads({
   jobs, filter, actions, expanded, toggle, paused, tooltipContainer, onPlayTrack, onPreviewLyrics, onRetryLyrics,
 }: {
   jobs: Job[]; filter: Filter; actions: JobActions; expanded: Set<number>; toggle: (id: number) => void; paused: boolean;
@@ -226,56 +246,4 @@ export function Downloads({
       </Tooltip.Root>
     </Tooltip.Provider>
   );
-}
-
-export function Bookmarks({
-  bookmarks, selected, toggle, deselect, download, remove, clear, retry,
-}: {
-  bookmarks: Bookmark[]; selected: Set<number>; toggle: (id: number) => void; deselect: () => void;
-  download: (scope: BookmarkScope) => void; remove: (ids: number[]) => void; clear: () => void; retry: (id: number) => void;
-}) {
-  return (
-    <section className="panel" aria-label="Saved links" data-motion-surface>
-      <div className="toolbar">
-        <Button className="with-icon" disabled={!selected.size} onClick={() => download({ kind: "selected", ids: [...selected] })}>
-          <Download className="icon" aria-hidden /> Download selected
-        </Button>
-        <Button className="with-icon" disabled={!selected.size} onClick={() => remove([...selected])}>
-          <Trash2 className="icon" aria-hidden /> Remove selected
-        </Button>
-        <Button className="with-icon" disabled={!bookmarks.length} onClick={() => download({ kind: "all" })}>
-          <Download className="icon" aria-hidden /> Download all
-        </Button>
-        <Button className="ghost" disabled={!selected.size} onClick={deselect}>Deselect all</Button>
-        <Button className="danger with-icon" disabled={!bookmarks.length} onClick={clear}>
-          <Trash2 className="icon" aria-hidden /> Clear all
-        </Button>
-      </div>
-      {bookmarks.map(bookmark => {
-        const name = bookmark.albumName || bookmark.title || bookmark.url;
-        const depth = bookmark.bitDepth ? `${bookmark.bitDepth}-bit` : "";
-        const rate = bookmark.samplingRate ? `${bookmark.samplingRate >= 1000 ? bookmark.samplingRate / 1000 : bookmark.samplingRate} kHz` : "";
-        return (
-          <article className="bookmark" key={bookmark.id} onClick={event => { if (!interactiveTarget(event.target)) toggle(bookmark.id); }}>
-            <input type="checkbox" aria-label={`Select ${name}`} checked={selected.has(bookmark.id)} onChange={() => toggle(bookmark.id)} />
-            <div className="release">
-              <Release title={name} subtitle={[bookmark.albumArtist, bookmark.url].filter(Boolean).join(" · ")} url={bookmark.url}
-                thumbnail={bookmark.thumbnail} resourceKind={bookmark.resourceKind} />
-            </div>
-            <span className="quality">{[depth, rate].filter(Boolean).join(" / ") || "—"}</span>
-            <Button className="with-icon" onClick={() => download({ kind: "single", id: bookmark.id })}>
-              <Download className="icon" aria-hidden /> Download
-            </Button>
-            {bookmark.reason && (
-              <div className="bookmark-warning notice">
-                <span>{bookmark.reason}</span>
-                <Button className="with-icon" onClick={() => retry(bookmark.id)}><RotateCw className="icon" aria-hidden /> Retry</Button>
-              </div>
-            )}
-          </article>
-        );
-      })}
-      {!bookmarks.length && <p className="empty">No saved links.</p>}
-    </section>
-  );
-}
+});

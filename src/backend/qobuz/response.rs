@@ -85,11 +85,25 @@ async fn read_ok_bytes(
     Ok(bytes)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum CaptureMode {
+    None,
+    Value,
+}
+
+pub(super) struct DecodedResponse<T> {
+    pub value: T,
+    pub status: StatusCode,
+    pub raw: Option<Value>,
+}
+
 pub(super) async fn api_response(
     response: Response,
     credentials: &Credentials,
     endpoint: &'static str,
-) -> Result<Value, ApiError> {
+    capture: CaptureMode,
+) -> Result<DecodedResponse<Value>, ApiError> {
+    let status = response.status();
     let bytes = read_ok_bytes(response, credentials, endpoint).await?;
     let value = serde_json::from_slice::<Value>(&bytes)
         .map_err(|_| QobuzError::invalid_response("Qobuz returned an unreadable API response."))?;
@@ -102,7 +116,8 @@ pub(super) async fn api_response(
             endpoint,
         ));
     }
-    Ok(value)
+    let raw = (capture == CaptureMode::Value).then(|| value.clone());
+    Ok(DecodedResponse { value, status, raw })
 }
 
 #[derive(Deserialize)]
@@ -115,7 +130,9 @@ pub(super) async fn api_response_typed<T: DeserializeOwned>(
     response: Response,
     credentials: &Credentials,
     endpoint: &'static str,
-) -> Result<T, ApiError> {
+    capture: CaptureMode,
+) -> Result<DecodedResponse<T>, ApiError> {
+    let status = response.status();
     let bytes = read_ok_bytes(response, credentials, endpoint).await?;
     if bytes.windows(7).any(|w| w == b"\"error\"")
         && serde_json::from_slice::<StatusProbe<'_>>(&bytes)
@@ -132,14 +149,18 @@ pub(super) async fn api_response_typed<T: DeserializeOwned>(
             endpoint,
         ));
     }
-    serde_json::from_slice::<T>(&bytes).map_err(|_| {
+    let value = serde_json::from_slice::<T>(&bytes).map_err(|_| {
         let message = if serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| !v.is_object()) {
             "Qobuz did not return a catalog record."
         } else {
             "Qobuz returned an unreadable API response."
         };
         ApiError::from(QobuzError::invalid_response(message))
-    })
+    })?;
+    let raw = (capture == CaptureMode::Value)
+        .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+        .flatten();
+    Ok(DecodedResponse { value, status, raw })
 }
 
 pub(super) async fn bounded_body(

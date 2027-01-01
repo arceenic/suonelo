@@ -134,12 +134,13 @@ async fn fetch_feed_batch(
     genres: &[u32],
     start_offset: usize,
     account: &Credentials,
+    source: Option<&'static str>,
 ) -> Result<(Vec<ExploreItem>, Option<usize>, usize, bool)> {
     let mut offset = start_offset;
     for _ in 0..=MAX_EMPTY_PAGE_SKIPS {
         let page = with_timeout(
             app.qobuz
-                .fetch_explore_page(category, genres, offset, account),
+                .fetch_explore_page_tagged(category, genres, offset, account, source),
             "Explore request timed out. Try again.",
         )
         .await?;

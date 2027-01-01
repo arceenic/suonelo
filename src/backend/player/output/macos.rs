@@ -1,26 +1,27 @@
-use super::{
-    EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput, OutputRequest, PcmTarget,
-    signal_path,
+use super::{EXCLUSIVE_FALLBACK_REASON, OpenedOutput, OutputRequest, signal_path};
+use crate::player::dto::{
+    AudioDeviceDto, FormatEvidence, OutputAccess, SessionOutcome, SignalPathMode,
 };
-use crate::player::dto::{AudioDeviceDto, FormatEvidence, SignalPathMode};
-use objc2::rc::Retained;
 use objc2_core_audio as ca;
-use objc2_core_audio_types as cat;
-use objc2_foundation::NSString;
+use objc2_core_foundation::{CFRetained, CFString};
 use std::ffi::c_void;
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::mem::{MaybeUninit, size_of};
 use std::ptr::{NonNull, null};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Once};
 
 mod callback;
-mod formats;
+mod device;
+mod format;
 mod layout;
 mod lease;
-mod render;
-mod session;
+#[cfg(test)]
+mod live_tests;
+mod pack;
 mod sink;
-mod unit;
+#[cfg(test)]
+mod tests;
+mod volume;
 mod watch;
 
 const SYS: ca::AudioObjectID = ca::kAudioObjectSystemObject as ca::AudioObjectID;
@@ -31,11 +32,36 @@ fn addr(
     sel: ca::AudioObjectPropertySelector,
     scope: ca::AudioObjectPropertyScope,
 ) -> ca::AudioObjectPropertyAddress {
+    addr_elem(sel, scope, ca::kAudioObjectPropertyElementMain)
+}
+
+fn addr_elem(
+    sel: ca::AudioObjectPropertySelector,
+    scope: ca::AudioObjectPropertyScope,
+    elem: ca::AudioObjectPropertyElement,
+) -> ca::AudioObjectPropertyAddress {
     ca::AudioObjectPropertyAddress {
         mSelector: sel,
         mScope: scope,
-        mElement: ca::kAudioObjectPropertyElementMain,
+        mElement: elem,
     }
+}
+
+fn has_prop(obj: ca::AudioObjectID, a: ca::AudioObjectPropertyAddress) -> bool {
+    // SAFETY: `a` is a valid stack-allocated Core Audio property address descriptor.
+    unsafe { ca::AudioObjectHasProperty(obj, NonNull::from(&a)) }
+}
+
+fn is_prop_settable(obj: ca::AudioObjectID, a: ca::AudioObjectPropertyAddress) -> bool {
+    if !has_prop(obj, a) {
+        return false;
+    }
+    let mut settable = 0_u8;
+    // SAFETY: `a` and `settable` are valid stack pointers for the synchronous Core Audio query.
+    let status = unsafe {
+        ca::AudioObjectIsPropertySettable(obj, NonNull::from(&a), NonNull::from(&mut settable))
+    };
+    status == 0 && settable != 0
 }
 
 fn get_prop<T: Copy>(
@@ -45,7 +71,7 @@ fn get_prop<T: Copy>(
     let mut size = size_of::<T>() as u32;
     let mut val = MaybeUninit::<T>::uninit();
     // SAFETY: `a` and `size` point to stack storage and `val` has `size_of::<T>()` writable bytes.
-    let s = unsafe {
+    let status = unsafe {
         ca::AudioObjectGetPropertyData(
             obj,
             NonNull::from(&a),
@@ -55,16 +81,16 @@ fn get_prop<T: Copy>(
             NonNull::from(&mut val).cast(),
         )
     };
-    if s == 0 && size as usize == size_of::<T>() {
+    if status == 0 && size as usize == size_of::<T>() {
         // SAFETY: `AudioObjectGetPropertyData` succeeded and wrote exactly `size_of::<T>()` bytes.
         Ok(unsafe { val.assume_init() })
     } else {
-        Err(format!("CoreAudio property error {s}"))
+        Err(format!("Core Audio property error {status}"))
     }
 }
 
 fn set_prop<T: Copy>(obj: ca::AudioObjectID, a: ca::AudioObjectPropertyAddress, val: &T) -> i32 {
-    // SAFETY: `a` and `val` are valid for `size_of::<T>()` readable bytes during the synchronous call.
+    // SAFETY: `a` and `val` are valid for `size_of::<T>()` readable bytes during the call.
     unsafe {
         ca::AudioObjectSetPropertyData(
             obj,
@@ -85,8 +111,8 @@ fn get_prop_vec<T: Copy>(
         return Ok(Vec::new());
     }
     let mut size = 0_u32;
-    // SAFETY: `a` and `size` are valid stack pointers for querying CoreAudio property size.
-    let s = unsafe {
+    // SAFETY: `a` and `size` are valid stack pointers for querying Core Audio property byte size.
+    let status = unsafe {
         ca::AudioObjectGetPropertyDataSize(
             obj,
             NonNull::from(&a),
@@ -95,8 +121,8 @@ fn get_prop_vec<T: Copy>(
             NonNull::from(&mut size),
         )
     };
-    if s != 0 {
-        return Err(format!("CoreAudio size error {s}"));
+    if status != 0 {
+        return Err(format!("Core Audio property size error {status}"));
     }
     let count = (size as usize) / size_of::<T>();
     if count == 0 {
@@ -119,10 +145,10 @@ fn get_prop_vec<T: Copy>(
         )
     };
     if status != 0 {
-        return Err(format!("CoreAudio vec error {status}"));
+        return Err(format!("Core Audio property array error {status}"));
     }
     let written = ((actual_bytes as usize) / size_of::<T>()).min(count);
-    // SAFETY: CoreAudio initialized the first `written * size_of::<T>()` bytes (`written <= count`).
+    // SAFETY: Core Audio initialized the first `written * size_of::<T>()` bytes (`written <= count`).
     Ok(buf
         .into_iter()
         .take(written)
@@ -131,222 +157,227 @@ fn get_prop_vec<T: Copy>(
 }
 
 fn cf_str(obj: ca::AudioObjectID, sel: ca::AudioObjectPropertySelector) -> Option<String> {
-    let ptr: *mut c_void = get_prop(obj, addr(sel, GLOBAL)).ok()?;
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: CoreAudio CFString property read returns a +1 retained CFString/NSString pointer.
-    Some(unsafe { Retained::<NSString>::from_raw(ptr.cast()) }?.to_string())
+    let raw: *const CFString = get_prop(obj, addr(sel, GLOBAL)).ok()?;
+    let nn = NonNull::new(raw.cast_mut())?;
+    // SAFETY: Core Foundation Create Rule — Core Audio returns a +1 retained CFStringRef.
+    let retained = unsafe { CFRetained::from_raw(nn) };
+    Some(retained.to_string())
 }
 
-fn buffer_list_has_channels(raw: &[u8], header_size: usize) -> bool {
-    if raw.len() < header_size {
-        return false;
-    }
-    let num_buffers = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    let buf_size = size_of::<cat::AudioBuffer>();
-    let max_buffers = (raw.len() - header_size) / buf_size;
-    for i in 0..(num_buffers as usize).min(max_buffers) {
-        // SAFETY: `header_size + (i + 1) * buf_size <= raw.len()` is verified above.
-        let buf = unsafe {
-            raw.as_ptr()
-                .add(header_size + i * buf_size)
-                .cast::<cat::AudioBuffer>()
-                .read_unaligned()
-        };
-        if buf.mNumberChannels > 0 {
-            return true;
+/// Instruct Core Audio to dispatch HAL property notifications on its own internal thread
+/// regardless of which worker thread touches Core Audio first.
+pub(super) fn ensure_hal_detached_run_loop() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let run_loop_addr = addr(ca::kAudioHardwarePropertyRunLoop, GLOBAL);
+        let null_run_loop: *const c_void = null();
+        // SAFETY: Passing a NULL CFRunLoopRef detaches Core Audio HAL notifications from the
+        // calling thread's run loop per Apple's Core Audio documentation.
+        unsafe {
+            let _ = ca::AudioObjectSetPropertyData(
+                SYS,
+                NonNull::from(&run_loop_addr),
+                0,
+                null(),
+                size_of::<*const c_void>() as u32,
+                NonNull::from(&null_run_loop).cast(),
+            );
         }
-    }
-    false
-}
-
-fn has_output_channels(dev: ca::AudioObjectID) -> bool {
-    let a = addr(ca::kAudioDevicePropertyStreamConfiguration, OUTPUT);
-    let mut size = 0_u32;
-    // SAFETY: `a` and `size` are valid stack pointers for CoreAudio property size query.
-    let s = unsafe {
-        ca::AudioObjectGetPropertyDataSize(
-            dev,
-            NonNull::from(&a),
-            0,
-            null(),
-            NonNull::from(&mut size),
-        )
-    };
-    let header_size = offset_of!(cat::AudioBufferList, mBuffers);
-    if s != 0 || (size as usize) < header_size {
-        return false;
-    }
-    let elem_size = size_of::<cat::AudioBufferList>();
-    let elems = (size as usize).div_ceil(elem_size).max(1);
-    let mut storage = vec![MaybeUninit::<cat::AudioBufferList>::uninit(); elems];
-    let cap_bytes = elems * elem_size;
-    let mut actual_bytes = (size as usize).min(cap_bytes) as u32;
-    let Some(ptr) = NonNull::new(storage.as_mut_ptr().cast::<c_void>()) else {
-        return false;
-    };
-    // SAFETY: `storage` is aligned for `AudioBufferList` and `actual_bytes <= cap_bytes`.
-    let status = unsafe {
-        ca::AudioObjectGetPropertyData(
-            dev,
-            NonNull::from(&a),
-            0,
-            null(),
-            NonNull::from(&mut actual_bytes),
-            ptr,
-        )
-    };
-    if status != 0 {
-        return false;
-    }
-    let len = (actual_bytes as usize).min(cap_bytes);
-    // SAFETY: `storage` has at least `len` initialized bytes returned by CoreAudio.
-    let raw = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), len) };
-    buffer_list_has_channels(raw, header_size)
-}
-
-fn hog_scope(dev: ca::AudioObjectID) -> Option<ca::AudioObjectPropertyScope> {
-    [OUTPUT, GLOBAL].into_iter().find(|&scope| {
-        let (a, mut settable) = (addr(ca::kAudioDevicePropertyHogMode, scope), 0_u8);
-        // SAFETY: `a` is a valid stack address descriptor.
-        let has_prop = unsafe { ca::AudioObjectHasProperty(dev, NonNull::from(&a)) };
-        has_prop
-            // SAFETY: `a` and `settable` are valid stack pointers.
-            && unsafe {
-                ca::AudioObjectIsPropertySettable(
-                    dev,
-                    NonNull::from(&a),
-                    NonNull::from(&mut settable),
-                )
-            } == 0
-            && settable != 0
-    })
+    });
 }
 
 pub fn list_audio_devices() -> Result<Vec<AudioDeviceDto>, String> {
-    let def: ca::AudioObjectID = get_prop(
-        SYS,
-        addr(ca::kAudioHardwarePropertyDefaultOutputDevice, GLOBAL),
-    )
-    .unwrap_or(0);
-    let ids: Vec<ca::AudioObjectID> =
-        get_prop_vec(SYS, addr(ca::kAudioHardwarePropertyDevices, GLOBAL)).unwrap_or_default();
-    Ok(ids
+    ensure_hal_detached_run_loop();
+    let live_ids: Vec<ca::AudioObjectID> = device::all_devices()?
         .into_iter()
-        .filter(|&d| has_output_channels(d))
+        .filter(|&d| device::is_device_alive(d) && device::output_channel_count(d) > 0)
+        .collect();
+    let default_id = device::effective_default_output_device(&live_ids);
+    Ok(live_ids
+        .into_iter()
         .map(|dev| {
-            let id =
-                cf_str(dev, ca::kAudioDevicePropertyDeviceUID).unwrap_or_else(|| dev.to_string());
-            let name = cf_str(dev, ca::kAudioObjectPropertyName).unwrap_or_else(|| id.clone());
+            let cap = device::device_capability(dev);
             AudioDeviceDto {
-                id,
-                name,
-                is_default: dev == def,
-                supports_exclusive: hog_scope(dev).is_some(),
+                id: device::device_uid(dev),
+                name: device::device_name(dev),
+                is_default: default_id == Some(dev),
+                supports_exclusive: cap.supports_exclusive,
+                transport_kind: cap.transport_kind,
+                bluetooth_codec: cap.bluetooth_codec,
+                exclusive_unavailable_reason: cap.exclusive_unavailable_reason,
             }
         })
         .collect())
 }
 
-fn resolve_device(device_id: Option<&str>) -> Result<ca::AudioObjectID, String> {
-    match device_id {
-        None => get_prop(
-            SYS,
-            addr(ca::kAudioHardwarePropertyDefaultOutputDevice, GLOBAL),
-        ),
-        Some(target) => get_prop_vec(SYS, addr(ca::kAudioHardwarePropertyDevices, GLOBAL))?
-            .into_iter()
-            .find(|&d| {
-                has_output_channels(d)
-                    && cf_str(d, ca::kAudioDevicePropertyDeviceUID).as_deref() == Some(target)
-            })
-            .ok_or_else(|| "Selected audio device not found.".into()),
-    }
-}
-
 pub fn open_output(req: &OutputRequest) -> Result<OpenedOutput, String> {
-    let dev = resolve_device(req.device_id.as_deref())?;
-    if req.bit_perfect && req.is_lossless {
-        let callbacks_stopped = Arc::new(AtomicBool::new(true));
-        let error = match session::open_exclusive(dev, req, callbacks_stopped.clone()) {
-            Ok(output) => return Ok(output),
-            Err(error) if !callbacks_stopped.load(Ordering::Acquire) => {
-                return Err(format!(
-                    "{error}; shared fallback suppressed because CoreAudio callback stop is unconfirmed."
-                ));
-            }
-            Err(error) => error,
-        };
-        return open_shared(
-            dev,
+    ensure_hal_detached_run_loop();
+    if !req.bit_perfect {
+        return open_shared_with_mode(req, SignalPathMode::Shared, None);
+    }
+    let dev = device::resolve_device(req.device_id.as_deref(), false)?;
+    let cap = device::device_capability(dev.id);
+    if !cap.supports_exclusive {
+        // Non-exclusive transports (Bluetooth, AirPlay, Virtual, non-hoggable) skip hog mode.
+        return open_shared_with_mode(
             req,
             SignalPathMode::FallbackShared,
-            Some(format!("{EXCLUSIVE_FALLBACK_REASON} {error}")),
-        )
-        .map_err(|shared| format!("Exclusive: {error}; shared: {shared}"));
+            cap.exclusive_unavailable_reason,
+        );
     }
-    let (mode, reason) = if req.bit_perfect && !req.is_lossless {
-        (
-            SignalPathMode::FallbackShared,
-            Some(LOSSY_SHARED_REASON.into()),
-        )
-    } else {
-        (SignalPathMode::Shared, None)
+    let err = match open_exclusive(req) {
+        Ok(opened) => return Ok(opened),
+        Err(err) => err,
     };
-    open_shared(dev, req, mode, reason)
+    open_shared_with_mode(
+        req,
+        SignalPathMode::FallbackShared,
+        Some(format!("{EXCLUSIVE_FALLBACK_REASON} {err}")),
+    )
+    .map_err(|shared| format!("Exclusive: {err}; shared: {shared}"))
 }
 
-fn open_shared(
-    dev: ca::AudioObjectID,
+fn open_exclusive(req: &OutputRequest) -> Result<OpenedOutput, String> {
+    let dev = device::resolve_device(req.device_id.as_deref(), true)?;
+    let callbacks_stopped = Arc::new(AtomicBool::new(true));
+    let lease = lease::HalLease::acquire(&dev, req, callbacks_stopped.clone())?;
+    let period = lease::buffer_frame_size(dev.id);
+    let latency = lease::downstream_latency(dev.id, lease.stream_id);
+    let virt_desc = lease.verified_virtual;
+    let phys_desc = lease.verified_physical;
+
+    let session_open = Arc::new(AtomicBool::new(true));
+    let volume_dirty = Arc::new(AtomicBool::new(false));
+    let hw_vol = volume::build_hardware_volume_binding(
+        dev.id,
+        dev.output_channels,
+        volume_dirty.clone(),
+        session_open.clone(),
+    );
+
+    let sink = sink::CoreAudioSink::new(sink::CoreAudioSinkConfig {
+        device_id: dev.id,
+        stream_id: lease.stream_id,
+        io_format: virt_desc,
+        src_channels: req.channels,
+        gain_mode: pack::GainMode::UnityPreserve,
+        period,
+        latency,
+        callbacks_stopped,
+        session_open,
+        volume_dirty,
+        watch_volume: hw_vol.hardware_volume_control,
+        lease: Some(lease),
+    })?;
+
+    let accepted_dto = format::pcm_desc_to_dto(dev.id, &virt_desc);
+    let physical_dto = format::pcm_desc_to_dto(dev.id, &phys_desc);
+    let mut path = signal_path(req, SignalPathMode::BitPerfect, None);
+    super::negotiation::accepted(&mut path, req, dev.uid, accepted_dto);
+    if let Some(session) = path.session.as_mut() {
+        session.physical_format = Some(physical_dto);
+        session.shared_engine_format = None;
+        session.hardware_volume_control = hw_vol.hardware_volume_control;
+        // Exclusive mode ALWAYS preserves 0 dBFS digital unity gain; volume is controlled at DAC.
+        session.unity_gain = true;
+        if !req.is_lossless {
+            // Direct native-rate exclusive stream for lossy codecs (zero resampling, zero SW gain).
+            session.outcome = SessionOutcome::Exact;
+            session.processing.clear();
+            path.mode = SignalPathMode::ExclusiveUnverified;
+        }
+    }
+
+    Ok(OpenedOutput {
+        sink: Box::new(sink),
+        signal_path: path,
+        volume_control: hw_vol.control,
+        initial_volume: hw_vol.initial_volume,
+        external_volume: hw_vol.poller,
+    })
+}
+
+fn open_shared_with_mode(
     req: &OutputRequest,
     mode: SignalPathMode,
-    reason: Option<String>,
+    fallback_reason: Option<String>,
 ) -> Result<OpenedOutput, String> {
-    let ch = u32::from(req.channels);
-    let nominal_rate: f64 = get_prop(dev, addr(ca::kAudioDevicePropertyNominalSampleRate, GLOBAL))?;
-    let native = OutputRequest {
-        sample_rate: nominal_rate.round() as u32,
-        ..req.clone()
-    };
-    let asbd = cat::AudioStreamBasicDescription {
-        mSampleRate: nominal_rate,
-        mFormatID: cat::kAudioFormatLinearPCM,
-        mFormatFlags: cat::kAudioFormatFlagIsFloat | cat::kAudioFormatFlagIsPacked,
-        mBytesPerPacket: ch * 4,
-        mFramesPerPacket: 1,
-        mBytesPerFrame: ch * 4,
-        mChannelsPerFrame: ch,
-        mBitsPerChannel: 32,
-        mReserved: 0,
-    };
-    let mut sink = unit::build(dev, asbd, PcmTarget::F32Le, &native, false, None)?;
-    sink.install_listeners(None, None);
-    let mut path = signal_path(req, mode, reason);
-    let mut format = unit::describe_client(dev, &sink.client_format)?;
-    if !sink.client_layout_verified {
-        format.channel_layout = None;
-        format.layout_evidence = FormatEvidence::Unknown;
+    let source = format::SourceFormatSpec::from(req);
+    source.validate_channels()?;
+    let dev = device::resolve_device(req.device_id.as_deref(), false)?;
+    let streams = lease::output_streams(dev.id)?;
+    let stream_id = streams[0];
+    let cur_rate = lease::nominal_sample_rate(dev.id)?;
+    let cur_phys = lease::stream_asbd(stream_id, ca::kAudioStreamPropertyPhysicalFormat)?;
+    let cur_virt = lease::stream_asbd(stream_id, ca::kAudioStreamPropertyVirtualFormat)?;
+
+    let phys_desc = format::asbd_to_pcm_desc(&cur_phys)
+        .ok_or_else(|| "Shared output physical format is not Linear PCM.".to_string())?;
+    let mut virt_desc = format::asbd_to_pcm_desc(&cur_virt)
+        .ok_or_else(|| "Shared output virtual format is not Linear PCM.".to_string())?;
+    if virt_desc.sample_rate <= 0.0 {
+        virt_desc.sample_rate = cur_rate;
     }
-    super::negotiation::accepted(
-        &mut path,
-        req,
-        cf_str(dev, ca::kAudioDevicePropertyDeviceUID)
-            .ok_or("CoreAudio device UID readback failed")?,
-        format,
-    );
+    sink::validate_hal_io_format(&virt_desc)?;
+
+    let native_rate = virt_desc.sample_rate.round().max(1.0) as u32;
+    let period = lease::buffer_frame_size(dev.id);
+    let latency = lease::downstream_latency(dev.id, stream_id);
+    let callbacks_stopped = Arc::new(AtomicBool::new(true));
+    let session_open = Arc::new(AtomicBool::new(true));
+    let volume_dirty = Arc::new(AtomicBool::new(false));
+
+    let sink = sink::CoreAudioSink::new(sink::CoreAudioSinkConfig {
+        device_id: dev.id,
+        stream_id,
+        io_format: virt_desc,
+        src_channels: req.channels,
+        gain_mode: pack::GainMode::SoftwareShared,
+        period,
+        latency,
+        callbacks_stopped,
+        session_open,
+        volume_dirty,
+        watch_volume: false,
+        lease: None,
+    })?;
+
+    let accepted_dto = format::pcm_desc_to_dto(dev.id, &virt_desc);
+    let physical_dto = format::pcm_desc_to_dto(dev.id, &phys_desc);
+    let mut path = signal_path(req, mode, fallback_reason);
+    super::negotiation::accepted(&mut path, req, dev.uid, accepted_dto.clone());
+    if let Some(session) = path.session.as_mut() {
+        session.access = OutputAccess::Shared;
+        session.outcome = SessionOutcome::Shared;
+        session.shared_engine_format = Some(accepted_dto);
+        session.physical_format = Some(physical_dto);
+        session.format_evidence = FormatEvidence::Observed;
+        session.hardware_volume_control = false;
+        if native_rate != req.sample_rate
+            && !session
+                .processing
+                .iter()
+                .any(|p| p == "sample_rate_conversion")
+        {
+            session.processing.push("sample_rate_conversion".into());
+        }
+    }
+
     let mut boxed: Box<dyn super::AudioSink> = Box::new(sink);
-    if native.sample_rate != req.sample_rate {
+    if native_rate != req.sample_rate {
         boxed = super::conversion::ConvertedSink::wrap(
             boxed,
             req.sample_rate,
-            native.sample_rate,
+            native_rate,
             req.channels,
         )?;
     }
+
     Ok(OpenedOutput {
         sink: boxed,
         signal_path: path,
         volume_control: None,
+        initial_volume: None,
+        external_volume: None,
     })
 }

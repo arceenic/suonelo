@@ -28,11 +28,12 @@ function GenreBadges({
   open: boolean;
 }) {
   const list = useRef<HTMLDivElement>(null);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
   usePopupStagger(list, "button", open);
   return (
     <div ref={list} className="search-genre-badges" role="group" aria-label="Genres">
       {genres.map(genre => {
-        const pressed = selected.includes(genre.id);
+        const pressed = selectedSet.has(genre.id);
         return (
           <Button key={genre.id} aria-pressed={pressed}
             title={(genre.storefrontPath ?? genre.path).slice().reverse().map(id => labels.get(id)).filter(Boolean).join(" › ")}
@@ -89,7 +90,7 @@ export function GenreFilter({
               <Button onClick={() => change(genres.map(genre => genre.id))}>Select all</Button>
               <Button onClick={() => change([])}>Deselect all</Button>
             </div>
-            <GenreBadges open={open} genres={visible} labels={labels} selected={selected} change={change} />
+            {open && <GenreBadges open={open} genres={visible} labels={labels} selected={selected} change={change} />}
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>

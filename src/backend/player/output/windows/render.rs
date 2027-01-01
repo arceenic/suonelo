@@ -10,7 +10,14 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::WaitForSingleObject;
 
 pub(super) use buffer::SinkMode;
-use buffer::{RenderBuffer, pack_pcm_span};
+use buffer::{PackSpan, RenderBuffer, pack_pcm_span};
+
+fn is_device_gone_or_uninitialized(err: &windows::core::Error) -> bool {
+    let code = err.code();
+    code == wa::AUDCLNT_E_DEVICE_INVALIDATED
+        || code == wa::AUDCLNT_E_SERVICE_NOT_RUNNING
+        || code == wa::AUDCLNT_E_NOT_INITIALIZED
+}
 
 pub(super) struct WasapiSink {
     client: wa::IAudioClient,
@@ -133,11 +140,13 @@ impl WasapiSink {
     ) -> Result<(), String> {
         let mut buffer = RenderBuffer::acquire(&self.render, count, stride)?;
         pack_pcm_span(
-            self.preserve,
+            PackSpan {
+                preserve: self.preserve,
+                has_hw_volume: self.hw_volume.is_some(),
+                channels: self.channels,
+                target: self.target,
+            },
             &mut self.processor,
-            self.hw_volume.is_some(),
-            self.channels,
-            self.target,
             buffer.slice_mut(),
             frames,
             volume,
@@ -246,7 +255,11 @@ impl AudioSink for WasapiSink {
     fn pause(&mut self) -> Result<(), String> {
         if self.running {
             // SAFETY: `self.client` is an initialized `IAudioClient`.
-            unsafe { self.client.Stop() }.map_err(|e| e.to_string())?;
+            if let Err(err) = unsafe { self.client.Stop() }
+                && !is_device_gone_or_uninitialized(&err)
+            {
+                return Err(err.to_string());
+            }
             self.running = false;
         }
         Ok(())

@@ -61,23 +61,60 @@ impl QobuzClient {
         if self.recovery.host_is_throttled(PLAYER_HOST) {
             return Err(validation_error(QobuzError::new("rate_limit", "", true)));
         }
+        let started = std::time::Instant::now();
         // The API client uses HTTPS and refuses redirects. No auth headers or query are added here.
-        let response = self
+        let response = match self
             .api_client()
             .map_err(|_| discovery_unavailable())?
             .get(format!("{PLAYER}{path}"))
             .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await
-            .map_err(|_| discovery_unavailable())?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                log_discovery(
+                    &self.debug_log,
+                    crate::debug_log::LogStatus::Error,
+                    path,
+                    "network",
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(discovery_unavailable());
+            }
+        };
+        let status = response.status();
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            log_discovery(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Warning,
+                path,
+                "429",
+                duration_ms,
+            );
             self.recovery
                 .rate_limited_from_headers(PLAYER_HOST, response.headers());
             return Err(validation_error(QobuzError::new("rate_limit", "", true)));
         }
-        if !response.status().is_success() {
+        if !status.is_success() {
+            log_discovery(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Error,
+                path,
+                &status.as_u16().to_string(),
+                duration_ms,
+            );
             return Err(discovery_unavailable());
         }
+        log_discovery(
+            &self.debug_log,
+            crate::debug_log::LogStatus::Info,
+            path,
+            &status.as_u16().to_string(),
+            duration_ms,
+        );
+        // Never log the bundle.js body; it embeds raw signing material.
         let bytes = Zeroizing::new(
             bounded_body(response, limit)
                 .await
@@ -86,6 +123,42 @@ impl QobuzClient {
         let body = std::str::from_utf8(&bytes).map_err(|_| discovery_unavailable())?;
         Ok(Zeroizing::new(body.to_owned()))
     }
+}
+
+fn log_discovery(
+    log: &crate::debug_log::DebugLog,
+    status: crate::debug_log::LogStatus,
+    path: &str,
+    status_code: &str,
+    duration_ms: u64,
+) {
+    use crate::debug_log::{DebugLogVerbosity, LogCategory};
+    if !log.allows(DebugLogVerbosity::Minimal) {
+        return;
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "statusCode".to_owned(),
+        serde_json::Value::String(status_code.to_owned()),
+    );
+    fields.insert(
+        "durationMs".to_owned(),
+        serde_json::Value::from(duration_ms),
+    );
+    if log.allows(DebugLogVerbosity::Verbose) {
+        fields.insert(
+            "path".to_owned(),
+            serde_json::Value::String(path.to_owned()),
+        );
+    }
+    log.record(
+        status,
+        LogCategory::Login,
+        DebugLogVerbosity::Minimal,
+        "Qobuz bundle discovery GET",
+        None,
+        Some(fields),
+    );
 }
 
 pub(super) fn discovery_unavailable() -> QobuzError {

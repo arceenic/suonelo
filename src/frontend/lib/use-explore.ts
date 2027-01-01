@@ -62,19 +62,22 @@ export function useExplore({
   const emptyRef = useRef<ExploreCategory[]>([]);
   const categoryRef = useRef<ExploreCategory>(category);
   const genresRef = useRef<number[]>(selectedGenres);
-  const warmFeeds = useRef(new ExploreFeedCache());
+  const openingItemRef = useRef(false);
+  const warmFeedsRef = useRef<ExploreFeedCache | null>(null);
+  const warmFeeds = warmFeedsRef.current ??= new ExploreFeedCache();
   const warmEpoch = useRef(account?.epoch ?? 0);
   const feedEpoch = useRef<number | undefined>(undefined);
   const accountReady = account === undefined || account.state === "ready";
   const accountEpoch = account?.epoch ?? 0;
   if (warmEpoch.current !== accountEpoch || !accountReady) {
-    warmFeeds.current.clear(); warmEpoch.current = accountEpoch;
+    warmFeeds.clear(); warmEpoch.current = accountEpoch;
   }
 
   feedRef.current = feed;
   emptyRef.current = emptyCategories;
   categoryRef.current = category;
   genresRef.current = selectedGenres;
+  openingItemRef.current = Boolean(openingItem);
 
   const nextSeq = () => (seq.current = Math.max(Date.now() * 1000, seq.current + 1));
   const activity = useRequestActivity(accountEpoch, () => {
@@ -87,9 +90,9 @@ export function useExplore({
   const pendingScrollRestore = useRef<number | undefined>(restored?.scrollTop);
 
   useEffect(() => () => {
-    const scrollTop = scrollPane.current?.scrollTop ?? 0;
+    const scrollTop = openingItemRef.current ? shelfScroll.current : (scrollPane.current?.scrollTop ?? 0);
     lastExploreView = { epoch: warmEpoch.current, category: categoryRef.current, genres: genresRef.current, scrollTop };
-    warmFeeds.current.retainCategory?.(categoryRef.current);
+    warmFeeds.retainCategory?.(categoryRef.current);
     artworkState.retainCategory?.(categoryRef.current);
   }, [scrollPane]);
 
@@ -105,7 +108,7 @@ export function useExplore({
     loadingMoreRef.current = false;
     setLoadingMore(false);
     setLoadMoreError("");
-    const warm = warmFeeds.current.get(accountEpoch, cat, genreIds);
+    const warm = warmFeeds.get(accountEpoch, cat, genreIds);
     setFeed(warm?.feed);
     if (isRefresh) setRefreshing(true); else setLoading(!warm);
     const staleWarm = Boolean(warm && Date.now() - warm.at >= 600_000);
@@ -115,7 +118,7 @@ export function useExplore({
         sequence: request, category: cat, genres: genreIds, offset: 0, refresh: isRefresh || staleWarm,
       });
       if (!accept() || seq.current !== request) return;
-      warmFeeds.current.put(accountEpoch, result, warm && !staleWarm && !isRefresh ? warm.at : Date.now());
+      warmFeeds.put(accountEpoch, result, warm && !staleWarm && !isRefresh ? warm.at : Date.now());
       artworkState.keepWarm(cat, result.items.slice(0, cat === "playlists" ? 6 : 12));
       if (result.items.length === 0) {
         const nextEmpty = emptyRef.current.includes(cat) ? emptyRef.current : [...emptyRef.current, cat];
@@ -123,6 +126,7 @@ export function useExplore({
         setEmptyCategories(nextEmpty);
         const fallback = exploreCategories.find(entry => !nextEmpty.includes(entry.id));
         if (fallback && fallback.id !== cat) {
+          categoryRef.current = fallback.id;
           setCategory(fallback.id);
           setFeed(undefined);
           void fetchFeed(fallback.id, genreIds, false);
@@ -160,6 +164,7 @@ export function useExplore({
       if (merged.includes(categoryRef.current)) {
         const fallback = exploreCategories.find(entry => !merged.includes(entry.id));
         if (fallback) {
+          categoryRef.current = fallback.id;
           setCategory(fallback.id);
           setFeed(undefined);
           void fetchFeed(fallback.id, genreIds, false);
@@ -271,14 +276,14 @@ export function useExplore({
   const selectCategory = (next: ExploreCategory) => {
     categoryRef.current = next;
     setCategory(next); setGenresOpen(false); opener.current = undefined; resetDetail();
-    setFeed(warmFeeds.current.get(accountEpoch, next, selectedGenres)?.feed); setLoadMoreError(""); setLoadingMore(false);
+    setFeed(warmFeeds.get(accountEpoch, next, selectedGenres)?.feed); setLoadMoreError(""); setLoadingMore(false);
     scrollPane.current?.scrollTo({ top: 0, behavior: "instant" });
     void fetchFeed(next, selectedGenres);
   };
 
   const changeGenres = (ids: number[]) => {
     ids = canonicalExploreGenres(ids); genresRef.current = ids;
-    setSelectedGenres(ids); setFeed(warmFeeds.current.get(accountEpoch, category, ids)?.feed); setLoadMoreError(""); setLoadingMore(false);
+    setSelectedGenres(ids); setFeed(warmFeeds.get(accountEpoch, category, ids)?.feed); setLoadMoreError(""); setLoadingMore(false);
     emptySequence.current += 1;
     emptyRef.current = []; setEmptyCategories([]);
     void syncEmptyCategories(ids);
@@ -338,7 +343,8 @@ export function useExplore({
     keepWarmViewport: (ids: string[]) => {
       const current = feedRef.current;
       if (!current) return;
-      const items = current.items.slice(0, 24).filter(item => ids.includes(item.id));
+      const idSet = new Set(ids);
+      const items = current.items.slice(0, 24).filter(item => idSet.has(item.id));
       artworkState.keepWarm(category, items);
       if (!selectedGenres.length) void desktop.explorePinArtwork(category, items.map(item => item.id)).catch(() => undefined);
     },

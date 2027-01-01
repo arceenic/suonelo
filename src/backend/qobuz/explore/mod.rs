@@ -134,12 +134,25 @@ pub(crate) fn parse_album_detail(
 }
 
 impl QobuzClient {
+    #[cfg(test)]
     pub async fn fetch_explore_page(
         &self,
         category: ExploreCategory,
         genres: &[u32],
         offset: usize,
         account: &Credentials,
+    ) -> Result<ExplorePage, QobuzError> {
+        self.fetch_explore_page_tagged(category, genres, offset, account, None)
+            .await
+    }
+
+    pub async fn fetch_explore_page_tagged(
+        &self,
+        category: ExploreCategory,
+        genres: &[u32],
+        offset: usize,
+        account: &Credentials,
+        source: Option<&'static str>,
     ) -> Result<ExplorePage, QobuzError> {
         let (endpoint, params) = build_explore_params(category, genres, EXPLORE_PAGE_SIZE, offset);
         let fallback_params = || {
@@ -150,7 +163,7 @@ impl QobuzClient {
             p
         };
         match self
-            .catalog_typed::<FeaturedEnvelope>(endpoint, params, account)
+            .catalog_typed_tagged::<FeaturedEnvelope>(endpoint, source, params, account)
             .await
         {
             Ok(envelope) => {
@@ -159,7 +172,12 @@ impl QobuzClient {
                     && page.items.is_empty()
                     && offset == 0
                     && let Ok(fallback) = self
-                        .catalog_typed::<FeaturedEnvelope>(endpoint, fallback_params(), account)
+                        .catalog_typed_tagged::<FeaturedEnvelope>(
+                            endpoint,
+                            source,
+                            fallback_params(),
+                            account,
+                        )
                         .await
                 {
                     return fallback.into_page(category);
@@ -174,7 +192,12 @@ impl QobuzClient {
                     ) =>
             {
                 let fallback = self
-                    .catalog_typed::<FeaturedEnvelope>(endpoint, fallback_params(), account)
+                    .catalog_typed_tagged::<FeaturedEnvelope>(
+                        endpoint,
+                        source,
+                        fallback_params(),
+                        account,
+                    )
                     .await?;
                 fallback.into_page(category)
             }

@@ -14,7 +14,7 @@ mod devices;
 mod formats;
 mod render;
 pub use devices::list_audio_devices;
-use devices::{device_id, enumerator};
+use devices::{classify_device, device_id, enumerator, is_device_active};
 use formats::{channel_mask, describe, exclusive_candidates, init_exclusive, make_extensible};
 use render::{SinkMode, WasapiSink};
 
@@ -169,6 +169,8 @@ fn finish_exclusive_sink(
         sink: Box::new(sink),
         signal_path: path,
         volume_control,
+        initial_volume: None,
+        external_volume: None,
     })
 }
 
@@ -205,6 +207,8 @@ fn open_shared(
         sink: Box::new(sink),
         signal_path: path,
         volume_control,
+        initial_volume: None,
+        external_volume: None,
     })
 }
 
@@ -263,14 +267,29 @@ pub fn open_output(req: &OutputRequest) -> Result<OpenedOutput, String> {
     let _com = ComGuard::init()?;
     let enumerator = enumerator()?;
     let device = match req.device_id.as_deref() {
-        // SAFETY: `HSTRING::from(id)` creates a valid null-terminated WinRT string for `GetDevice`.
-        Some(id) => unsafe { enumerator.GetDevice(&HSTRING::from(id)) }
-            .map_err(|e| format!("Audio device not found: {e}"))?,
+        Some(id) => {
+            // SAFETY: `HSTRING::from(id)` creates a valid null-terminated WinRT string for `GetDevice`.
+            let dev = unsafe { enumerator.GetDevice(&HSTRING::from(id)) }
+                .map_err(|e| format!("Audio device not found: {e}"))?;
+            if !is_device_active(&dev) {
+                return Err(format!("Selected audio device '{id}' is not active."));
+            }
+            dev
+        }
         // SAFETY: `enumerator` is a valid `IMMDeviceEnumerator`.
         None => unsafe { enumerator.GetDefaultAudioEndpoint(wa::eRender, wa::eConsole) }
             .map_err(|e| format!("No default audio device: {e}"))?,
     };
     if req.bit_perfect && req.is_lossless {
+        let cap = classify_device(&enumerator, &device);
+        if !cap.supports_exclusive {
+            return open_shared(
+                &device,
+                req,
+                SignalPathMode::FallbackShared,
+                cap.exclusive_unavailable_reason,
+            );
+        }
         let reason = match open_exclusive(&device, req) {
             Ok(opened) => return Ok(opened),
             Err(error) => error,

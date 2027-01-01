@@ -233,7 +233,7 @@
 .search-badges > .search-hires { color: var(--highlight); border-color: currentColor; }
 .search-hires svg { width: 13px; height: 13px; }
 
-.catalog-search :is(.search-check, .search-bulk) input {
+:is(.catalog-search, .preview-explore-detail) :is(.search-check, .search-bulk) input {
   appearance: none;
   display: grid;
   place-items: center;
@@ -248,7 +248,7 @@
   cursor: pointer;
   transition: background-color .16s, border-color .16s;
 }
-.catalog-search :is(.search-check, .search-bulk) input::before {
+:is(.catalog-search, .preview-explore-detail) :is(.search-check, .search-bulk) input::before {
   content: "";
   width: 5px;
   height: 9px;
@@ -257,9 +257,9 @@
   transform: translateY(-1px) rotate(45deg) scale(0);
   transition: transform .17s ease;
 }
-.catalog-search :is(.search-check, .search-bulk) input:is(:checked, :indeterminate) { background: var(--accent); border-color: var(--accent); }
-.catalog-search :is(.search-check, .search-bulk) input:checked::before { transform: translateY(-1px) rotate(45deg) scale(1); }
-.catalog-search .search-bulk input:indeterminate::before { width: 8px; height: 0; border-width: 0 0 2px; transform: scale(1); }
+:is(.catalog-search, .preview-explore-detail) :is(.search-check, .search-bulk) input:is(:checked, :indeterminate) { background: var(--accent); border-color: var(--accent); }
+:is(.catalog-search, .preview-explore-detail) :is(.search-check, .search-bulk) input:checked::before { transform: translateY(-1px) rotate(45deg) scale(1); }
+:is(.catalog-search, .preview-explore-detail) .search-bulk input:indeterminate::before { width: 8px; height: 0; border-width: 0 0 2px; transform: scale(1); }
 
 .search-bulk { display: grid; place-items: center; min-width: 38px; cursor: pointer; }
 .search-bulk > * { grid-area: 1 / 1; transition: opacity .16s; }
@@ -270,7 +270,10 @@
 .search-results.cards .search-skeleton { display: grid; }
 .search-skeleton .search-copy span { width: min(72%, 220px); height: 10px; border-radius: 6px; }
 .search-skeleton .search-copy span + span { width: min(48%, 145px); }
-.search-skeleton :is(.search-art, .search-copy span) {
+.search-skeleton :is(.search-art, .search-copy span),
+.explore-cover-art[data-loading],
+.search-art[data-loading],
+.explore-skeleton-copy span {
   background: linear-gradient(105deg, var(--line) 22%, var(--hover) 48%, var(--line) 72%);
   background-size: 230% 100%;
   animation: catalog-shimmer 1.35s ease-in-out infinite;
@@ -310,11 +313,14 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .search-skeleton :is(.search-art, .search-copy span) { animation: none; }
+  .search-skeleton :is(.search-art, .search-copy span),
+  .explore-cover-art[data-loading],
+  .search-art[data-loading],
+  .explore-skeleton-copy span { animation: none; }
   .search-launcher,
   .search-results.table [data-track],
-  .catalog-search input,
-  .catalog-search input::before,
+  :is(.catalog-search, .preview-explore-detail) input,
+  :is(.catalog-search, .preview-explore-detail) input::before,
   .search-bulk span,
   .recent-badge {
     transition: none;

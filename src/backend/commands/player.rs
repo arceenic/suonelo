@@ -1,6 +1,5 @@
 use super::{Managed, blocking};
 use crate::error::Result;
-use crate::player::Player;
 use crate::player::dto::{AudioDeviceDto, PlayerEvent, PlayerGainAck, PlayerSnapshot};
 use tauri::ipc::Channel;
 
@@ -10,8 +9,9 @@ pub fn player_snapshot(app: Managed<'_>) -> PlayerSnapshot {
 }
 
 #[tauri::command]
-pub async fn player_list_devices() -> Result<Vec<AudioDeviceDto>> {
-    blocking(Player::list_devices).await
+pub async fn player_list_devices(app: Managed<'_>) -> Result<Vec<AudioDeviceDto>> {
+    let app = app.inner().clone();
+    blocking(move || app.player.devices()).await
 }
 
 #[tauri::command]
@@ -94,6 +94,10 @@ pub async fn player_set_output(
 }
 
 #[tauri::command]
-pub fn subscribe_player(app: Managed<'_>, channel: Channel<PlayerEvent>) -> Result<PlayerSnapshot> {
-    app.player.subscribe(&app, channel)
+pub async fn subscribe_player(
+    app: Managed<'_>,
+    channel: Channel<PlayerEvent>,
+) -> Result<PlayerSnapshot> {
+    let app = app.inner().clone();
+    blocking(move || app.player.subscribe(&app, channel)).await
 }

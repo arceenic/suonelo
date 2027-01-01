@@ -28,6 +28,11 @@ export function PrivacyPolicy({ notify }: { notify: Notify }) {
       <p>When lyrics lookup is enabled, Suonelo sends relevant track metadata to LRCLIB, such as the track title, artist, album, and duration when available. The local profile and ranking history are not sent to those providers.</p>
     </section>
     <section>
+      <h3>Optional debug logging</h3>
+      <p>Debug logging is off by default and can be toggled in Settings → Debug. When enabled, Suonelo writes diagnostic events strictly to <code>logs/suonelo.jsonl</code> inside your active data folder (with automatic version backups in <code>logs/backups/</code>). Debug logs are never uploaded or sent to external services.</p>
+      <p>Recorded entries include app activity such as unmasked email and account names, search queries, playback events, setting changes, and — in Verbose mode — full sanitized Qobuz API responses (including background Explore prefetches). Secrets, OAuth codes, billing and device identifiers, and signed stream URLs are always redacted. You can disable logging or clear the active debug log anytime in Settings → Debug.</p>
+    </section>
+    <section>
       <h3>Retention and your choices</h3>
       <p>Settings, bookmarks, file records, and search ranking history remain in your data folder until you remove the relevant data or delete the profile. Use Clear search ranking history in Search to reset personalization. Only new activity rebuilds it. Clearing Downloads or confirming a switch to a different Qobuz account keeps ranking history and saved media.</p>
       <p>You can remove saved credentials in Account settings, remove bookmarks in Bookmarks, and manage saved files at your chosen output location. Removing credentials keeps the last verified Qobuz account ID {isMac ? "in macOS Keychain" : isLinux ? "in your Linux keyring" : "under Windows protection"} so Suonelo can identify a later account switch. Copies you make of the data folder or output folder may retain data. Manage those copies separately. Use Qobuz’s privacy controls for information processed by Qobuz.</p>

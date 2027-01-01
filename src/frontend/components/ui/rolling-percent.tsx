@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from "react";
+import { prefersReducedMotion } from "@/lib/motion";
 
 function Digit({ digit, direction }: { digit: string; direction: 1 | -1 }) {
   const current = useRef<HTMLSpanElement>(null);
@@ -9,7 +10,7 @@ function Digit({ digit, direction }: { digit: string; direction: 1 | -1 }) {
     previous.current = digit;
     const incoming = current.current!;
     const old = outgoing.current!;
-    if (from === digit || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (from === digit || prefersReducedMotion()) return;
     const frame = getComputedStyle(incoming);
     const offset = frame.transform;
     const opacity = frame.opacity;

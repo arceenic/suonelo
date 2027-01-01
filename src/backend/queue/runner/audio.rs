@@ -140,6 +140,7 @@ async fn settle_audio_result(
         return true;
     }
     record_audio_activity(app, task, track, &result);
+    log_audio_outcome(&app.debug_log, track, &result);
     let replacement = offer_replacement_if_needed(app, task, account, &track.id, &result).await;
     let audio_size = match &result {
         Ok(output) => final_size(&output.path).await,
@@ -206,5 +207,77 @@ fn apply_audio_failure(job: &mut Job, index: usize, id: u64, error: MediaError) 
         job.retain_files(|file| file.id != lyrics_id);
         job.extras.remove(&lyrics_id);
         job.lyrics_by_track.remove(&index);
+    }
+}
+
+fn log_audio_outcome(
+    log: &crate::debug_log::DebugLog,
+    track: &crate::qobuz::ResolvedTrack,
+    result: &Result<AudioOutput, MediaError>,
+) {
+    use crate::debug_log::{DebugLogVerbosity, LogCategory, LogStatus};
+    match result {
+        Ok(output) => {
+            if let Some(warning) = &output.warning {
+                log.record(
+                    LogStatus::Warning,
+                    LogCategory::Download,
+                    DebugLogVerbosity::Minimal,
+                    "Track download warning",
+                    Some(warning.message.clone()),
+                    None,
+                );
+            }
+            if let Some(cover_warning) = &output.cover_warning {
+                log.record(
+                    LogStatus::Warning,
+                    LogCategory::Download,
+                    DebugLogVerbosity::Minimal,
+                    "Track cover art warning",
+                    Some(cover_warning.message.clone()),
+                    None,
+                );
+            }
+            if log.allows(DebugLogVerbosity::Verbose) {
+                let mut fields = serde_json::Map::new();
+                fields.insert(
+                    "trackId".to_owned(),
+                    serde_json::Value::String(track.id.clone()),
+                );
+                fields.insert("reused".to_owned(), serde_json::Value::Bool(output.reused));
+                log.record(
+                    LogStatus::Info,
+                    LogCategory::Download,
+                    DebugLogVerbosity::Verbose,
+                    "Track download completed",
+                    None,
+                    Some(fields),
+                );
+            }
+        }
+        Err(error) => {
+            let status = if error.code == "preview_unavailable" {
+                LogStatus::Warning
+            } else {
+                LogStatus::Error
+            };
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "trackId".to_owned(),
+                serde_json::Value::String(track.id.clone()),
+            );
+            fields.insert(
+                "errorCode".to_owned(),
+                serde_json::Value::String(error.code.to_owned()),
+            );
+            log.record(
+                status,
+                LogCategory::Download,
+                DebugLogVerbosity::Minimal,
+                "Track download failed",
+                Some(error.message.clone()),
+                Some(fields),
+            );
+        }
     }
 }

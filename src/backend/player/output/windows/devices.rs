@@ -1,6 +1,9 @@
 use super::ComGuard;
 use super::formats::{channel_mask, make_extensible};
-use crate::player::dto::AudioDeviceDto;
+use crate::player::dto::{AudioDeviceDto, AudioTransportKind, BluetoothCodec};
+use crate::player::output::classify::{
+    DeviceCapability, EXCLUSIVE_UNSUPPORTED_REASON, classify_windows_pnp,
+};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -9,17 +12,30 @@ use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
 use windows::Win32::System::Com as com;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Variant::VT_LPWSTR;
-use windows::core::{GUID, HRESULT, IUnknown, Interface};
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface};
 
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
+};
+const DEVPKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 24,
+};
+const DEVPKEY_DEVICE_INSTANCE_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x78c34fc8_104a_4aca_9ea4_524d52996e57),
+    pid: 256,
 };
 
 pub(super) fn enumerator() -> Result<wa::IMMDeviceEnumerator, String> {
     // SAFETY: COM is initialized via `ComGuard`; `MMDeviceEnumerator` is a standard in-proc CLSID.
     unsafe { com::CoCreateInstance(&wa::MMDeviceEnumerator, None, com::CLSCTX_ALL) }
         .map_err(|e| format!("Audio enumerator unavailable: {e}"))
+}
+
+pub(super) fn is_device_active(device: &wa::IMMDevice) -> bool {
+    // SAFETY: `device` is a valid `IMMDevice` and COM is initialized on this thread.
+    unsafe { device.GetState() }.is_ok_and(|state| state == wa::DEVICE_STATE_ACTIVE)
 }
 
 pub(super) fn device_id(device: &wa::IMMDevice) -> Result<String, String> {
@@ -32,7 +48,7 @@ pub(super) fn device_id(device: &wa::IMMDevice) -> Result<String, String> {
     Ok(id)
 }
 
-fn friendly_name(device: &wa::IMMDevice) -> Option<String> {
+fn read_string_property(device: &wa::IMMDevice, key: &PROPERTYKEY) -> Option<String> {
     #[repr(C)]
     struct DevVtbl {
         _base: [usize; 4],
@@ -59,12 +75,78 @@ fn friendly_name(device: &wa::IMMDevice) -> Option<String> {
         let _guard = IUnknown::from_raw(store_ptr);
         let store_vtbl = *(store_ptr as *const *const StoreVtbl);
         let mut pv = PROPVARIANT::default();
-        let hr = ((*store_vtbl).get_value)(store_ptr, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
-        let name = (hr.is_ok() && pv.Anonymous.Anonymous.vt == VT_LPWSTR)
+        let hr = ((*store_vtbl).get_value)(store_ptr, key, &mut pv);
+        let value = (hr.is_ok() && pv.Anonymous.Anonymous.vt == VT_LPWSTR)
             .then(|| pv.Anonymous.Anonymous.Anonymous.pwszVal.to_string().ok())
             .flatten();
         let _ = PropVariantClear(&mut pv);
-        name
+        value
+    }
+}
+
+fn friendly_name(device: &wa::IMMDevice) -> Option<String> {
+    read_string_property(device, &PKEY_DEVICE_FRIENDLY_NAME)
+}
+
+fn connected_topology_device_id(device: &wa::IMMDevice) -> Option<String> {
+    // SAFETY: `device` is a valid `IMMDevice` and COM is initialized on this thread.
+    let topology: wa::IDeviceTopology = unsafe { device.Activate(com::CLSCTX_ALL, None) }.ok()?;
+    // SAFETY: `topology` is valid; endpoint topologies expose connector 0 facing the adapter.
+    let connector = unsafe { topology.GetConnector(0) }.ok()?;
+    // SAFETY: `connector` is valid; `GetDeviceIdConnectedTo` allocates a CoTaskMem UTF-16 string.
+    let raw = unsafe { connector.GetDeviceIdConnectedTo() }.ok()?;
+    // SAFETY: `raw` is a null-terminated UTF-16 string returned by `GetDeviceIdConnectedTo`.
+    let id = unsafe { raw.to_string() }.ok();
+    // SAFETY: `raw` was allocated by `CoTaskMemAlloc` inside `GetDeviceIdConnectedTo`.
+    unsafe { com::CoTaskMemFree(Some(raw.0.cast())) };
+    id.filter(|s| !s.is_empty())
+}
+
+fn transport_kind(
+    enumerator: &wa::IMMDeviceEnumerator,
+    device: &wa::IMMDevice,
+) -> AudioTransportKind {
+    let endpoint_instance = read_string_property(device, &DEVPKEY_DEVICE_INSTANCE_ID);
+    let connected_id = connected_topology_device_id(device);
+    let (parent_enum, parent_instance) = connected_id
+        .as_deref()
+        .and_then(|id| {
+            // SAFETY: `enumerator` is valid and `HSTRING::from(id)` is null-terminated.
+            unsafe { enumerator.GetDevice(&HSTRING::from(id)) }.ok()
+        })
+        .map(|parent| {
+            (
+                read_string_property(&parent, &DEVPKEY_DEVICE_ENUMERATOR_NAME),
+                read_string_property(&parent, &DEVPKEY_DEVICE_INSTANCE_ID),
+            )
+        })
+        .unwrap_or((None, None));
+    let mut ids = Vec::with_capacity(3);
+    if let Some(id) = connected_id.as_deref() {
+        ids.push(id);
+    }
+    if let Some(id) = parent_instance.as_deref() {
+        ids.push(id);
+    }
+    if let Some(id) = endpoint_instance.as_deref() {
+        ids.push(id);
+    }
+    classify_windows_pnp(parent_enum.as_deref(), &ids)
+}
+
+pub(super) fn classify_device(
+    enumerator: &wa::IMMDeviceEnumerator,
+    device: &wa::IMMDevice,
+) -> DeviceCapability {
+    let kind = transport_kind(enumerator, device);
+    if kind == AudioTransportKind::Bluetooth {
+        // Standard WASAPI does not expose the active A2DP codec; fail safe to Shared Mode.
+        return DeviceCapability::bluetooth_shared(BluetoothCodec::Unknown);
+    }
+    if probe_exclusive(device) {
+        DeviceCapability::exclusive(kind)
+    } else {
+        DeviceCapability::shared(kind, EXCLUSIVE_UNSUPPORTED_REASON)
     }
 }
 
@@ -74,13 +156,18 @@ fn probe_exclusive(device: &wa::IMMDevice) -> bool {
         return false;
     };
     // SAFETY: `GetMixFormat` returns a CoTaskMem-allocated `WAVEFORMATEX` pointer.
-    let Ok(mix) = (unsafe { client.GetMixFormat() }) else {
-        return false;
+    let (rate, ch) = match unsafe { client.GetMixFormat() } {
+        Ok(mix) => {
+            // SAFETY: `mix` is a non-null `WAVEFORMATEX` returned by `GetMixFormat` and freed immediately after.
+            let wave = unsafe { mix.read_unaligned() };
+            let pair = (wave.nSamplesPerSec, wave.nChannels.max(1));
+            // SAFETY: `mix` was allocated by `GetMixFormat` via `CoTaskMemAlloc`.
+            unsafe { com::CoTaskMemFree(Some(mix.cast())) };
+            pair
+        }
+        Err(err) if err.code() == wa::AUDCLNT_E_DEVICE_IN_USE => (48_000, 2),
+        Err(_) => return false,
     };
-    // SAFETY: `mix` is a non-null `WAVEFORMATEX` returned by `GetMixFormat` and freed immediately after.
-    let (rate, ch) = unsafe { ((*mix).nSamplesPerSec, (*mix).nChannels.max(1)) };
-    // SAFETY: `mix` was allocated by `GetMixFormat` via `CoTaskMemAlloc`.
-    unsafe { com::CoTaskMemFree(Some(mix.cast())) };
     let fmt = make_extensible(rate, ch, 16, 16, KSDATAFORMAT_SUBTYPE_PCM, channel_mask(ch));
     // SAFETY: `fmt` is a stack-allocated `WAVEFORMATEXTENSIBLE` valid for `IsFormatSupported`.
     let hr = unsafe {
@@ -104,7 +191,8 @@ pub fn list_audio_devices() -> Result<Vec<AudioDeviceDto>, String> {
     let list = unsafe { enumerator.EnumAudioEndpoints(wa::eRender, wa::DEVICE_STATE_ACTIVE) }
         .map_err(|e| format!("EnumAudioEndpoints failed: {e}"))?;
     // SAFETY: `list` is a valid `IMMDeviceCollection`.
-    let count = unsafe { list.GetCount() }.unwrap_or(0);
+    let count = unsafe { list.GetCount() }
+        .map_err(|e| format!("IMMDeviceCollection::GetCount failed: {e}"))?;
     let mut out = Vec::with_capacity(count as usize);
     for idx in 0..count {
         // SAFETY: `idx < count` on a valid `IMMDeviceCollection`.
@@ -113,9 +201,13 @@ pub fn list_audio_devices() -> Result<Vec<AudioDeviceDto>, String> {
         };
         let Ok(id) = device_id(&dev) else { continue };
         let name = friendly_name(&dev).unwrap_or_else(|| id.clone());
+        let cap = classify_device(&enumerator, &dev);
         out.push(AudioDeviceDto {
             is_default: default_id.as_deref() == Some(id.as_str()),
-            supports_exclusive: probe_exclusive(&dev),
+            supports_exclusive: cap.supports_exclusive,
+            transport_kind: cap.transport_kind,
+            bluetooth_codec: cap.bluetooth_codec,
+            exclusive_unavailable_reason: cap.exclusive_unavailable_reason,
             id,
             name,
         });

@@ -1,20 +1,32 @@
 use super::seek::{seek_cmd, step_cmd};
-use super::session::{OpenTarget, SourceOrigin};
+use super::session::{OpenNoticePolicy, OpenTarget, SourceOrigin};
+use super::topology::TopologyState;
 use super::{
     Active, advance_generation, clear_active, open_and_set, set_error, set_idle, set_output_cmd,
     track_identity, update_checkpoint,
 };
 use crate::player::dto::{
-    LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot, PresentationClockDto,
+    AudioTransportKind, LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot,
+    PresentationClockDto,
 };
 use crate::player::{Cmd, Shared, emit_event};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+struct LoadRequest {
+    queue: Vec<LocalTrackEntry>,
+    index: usize,
+    device: Option<String>,
+    device_name: Option<String>,
+    device_transport: Option<AudioTransportKind>,
+    bit_perfect: bool,
+}
+
 pub(super) fn handle_cmd(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     cmd: Cmd,
     last_tick: &mut Instant,
 ) {
@@ -33,43 +45,96 @@ pub(super) fn handle_cmd(
     }
     match cmd {
         Cmd::Suspend { reply } => {
+            topo.cancel_grace_and_reset_disconnected_bluetooth(shared);
             super::sleep::suspend(shared, owner, active);
             reply_snapshot(shared, reply);
         }
-        Cmd::Shutdown => {}
+        Cmd::Shutdown | Cmd::DevicesChanged => {}
         Cmd::Load {
             queue,
             index,
             device,
+            device_name,
+            device_transport,
             bit_perfect,
             reply,
         } => {
-            load_cmd(shared, owner, active, queue, index, device, bit_perfect);
+            topo.cancel_grace(shared);
+            topo.recovery.reset();
+            load_cmd(
+                shared,
+                owner,
+                active,
+                topo,
+                LoadRequest {
+                    queue,
+                    index,
+                    device,
+                    device_name,
+                    device_transport,
+                    bit_perfect,
+                },
+            );
             reply_snapshot(shared, reply);
         }
         Cmd::TogglePause { reply } => {
-            toggle_pause_cmd(shared, owner, active, last_tick);
+            topo.cancel_grace(shared);
+            toggle_pause_cmd(shared, owner, active, topo, last_tick);
             reply_snapshot(shared, reply);
         }
         Cmd::Seek { position_ms, reply } => {
-            seek_cmd(shared, owner, active, position_ms);
+            topo.cancel_grace_and_reset_disconnected_bluetooth(shared);
+            seek_cmd(shared, owner, active, topo, position_ms);
             reply_snapshot(shared, reply);
         }
         Cmd::Step { delta, reply } => {
-            step_cmd(shared, owner, active, delta);
+            topo.cancel_grace_and_reset_disconnected_bluetooth(shared);
+            step_cmd(shared, owner, active, topo, delta);
             reply_snapshot(shared, reply);
         }
         Cmd::Stop { reply } => {
+            topo.cancel_grace_and_reset_disconnected_bluetooth(shared);
+            topo.recovery.reset();
+            let current_track = {
+                let g = shared
+                    .snapshot
+                    .lock()
+                    .expect("player snapshot mutex poisoned");
+                g.track.and_then(|_| g.queue.get(g.index).cloned())
+            };
             clear_active(shared, active);
+            if current_track.is_some() {
+                super::log::log_track_ended(
+                    &shared.debug_log,
+                    current_track.as_ref(),
+                    "Track playback stopped",
+                );
+            }
             set_idle(shared);
             reply_snapshot(shared, reply);
         }
         Cmd::SetOutput {
             device,
+            device_name,
+            device_transport,
             bit_perfect,
             reply,
         } => {
-            set_output_cmd(shared, owner, active, device, bit_perfect);
+            topo.cancel_grace(shared);
+            topo.recovery.reset();
+            topo.notices.reset_pinned_fallback();
+            set_output_cmd(
+                shared,
+                owner,
+                active,
+                topo,
+                crate::player::library::PinnedOutput {
+                    device,
+                    device_name,
+                    device_transport,
+                    bit_perfect,
+                },
+            );
             reply_snapshot(shared, reply);
         }
     }
@@ -79,11 +144,17 @@ fn load_cmd(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
-    queue: Vec<LocalTrackEntry>,
-    index: usize,
-    device: Option<String>,
-    bit_perfect: bool,
+    topo: &mut TopologyState,
+    req: LoadRequest,
 ) {
+    let LoadRequest {
+        queue,
+        index,
+        device,
+        device_name,
+        device_transport,
+        bit_perfect,
+    } = req;
     shared.queue_revision.fetch_add(1, Ordering::Release);
     clear_active(shared, active);
     let loading = {
@@ -100,6 +171,10 @@ fn load_cmd(
         g.position_ms = 0;
         g.duration_ms = 0;
         g.device = device.clone();
+        g.device_name = device_name;
+        g.pinned_device_transport = device_transport;
+        g.pinned_device_absent = false;
+        g.pinned_device_reconnecting = false;
         g.bit_perfect_requested = bit_perfect;
         g.error = None;
         g.publish()
@@ -110,7 +185,9 @@ fn load_cmd(
             shared,
             owner,
             active,
+            topo,
             OpenTarget::fresh(track, index, device, bit_perfect),
+            OpenNoticePolicy::Standard,
         );
     } else {
         set_error(shared, "Track index out of range.".into());
@@ -162,6 +239,7 @@ fn resume_or_reopen(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     last_tick: &mut Instant,
 ) {
     if let Some(cur) = active.as_mut() {
@@ -203,6 +281,7 @@ fn resume_or_reopen(
             shared,
             owner,
             active,
+            topo,
             OpenTarget {
                 track,
                 index: idx,
@@ -210,7 +289,9 @@ fn resume_or_reopen(
                 bit_perfect: bp,
                 origin: SourceOrigin::checkpoint(&checkpoint),
                 playing: true,
+                is_fresh_start: false,
             },
+            OpenNoticePolicy::Standard,
         );
     }
 }
@@ -219,6 +300,7 @@ pub(super) fn toggle_pause_cmd(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     last_tick: &mut Instant,
 ) {
     let cur_state = shared
@@ -240,6 +322,6 @@ pub(super) fn toggle_pause_cmd(
         };
         emit_event(shared, PlayerEvent::Snapshot(Box::new(snap)));
     } else {
-        resume_or_reopen(shared, owner, active, last_tick);
+        resume_or_reopen(shared, owner, active, topo, last_tick);
     }
 }

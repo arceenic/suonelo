@@ -1,7 +1,9 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { memo, useLayoutEffect, useRef, useState } from "react";
-import { DarkVeil } from "./dark-veil";
+
+const DarkVeil = dynamic(() => import("./dark-veil").then(m => m.DarkVeil), { ssr: false });
 
 type Surface = { color: string; lightMode: boolean; reducedMotion: boolean; dpr: number };
 

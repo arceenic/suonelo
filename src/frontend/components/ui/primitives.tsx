@@ -30,19 +30,19 @@ export function Field({ label, children }: { label: string; children: ReactNode 
   );
 }
 
-export function SettingSwitch({ name, label, description, checked, change }: {
-  name: string; label: string; description: string; checked: boolean; change: (checked: boolean) => void;
+export function SettingSwitch({ name, label, description, checked, disabled, change }: {
+  name: string; label: string; description: string; checked: boolean; disabled?: boolean; change: (checked: boolean) => void;
 }) {
   const descriptionId = useId();
   return (
-    <label className="switch-row">
+    <label className="switch-row" data-disabled={disabled || undefined}>
       <span className="switch-copy">
         <span>{label}</span>
         <small id={descriptionId}>{description}</small>
       </span>
       <span className="switch-control">
-        <input type="checkbox" role="switch" data-setting={name} checked={checked}
-          aria-label={label} aria-describedby={descriptionId} onChange={event => change(event.target.checked)} />
+        <input type="checkbox" role="switch" data-setting={name} checked={checked} disabled={disabled}
+          aria-label={label} aria-describedby={descriptionId} onChange={event => { if (!disabled) change(event.target.checked); }} />
         <span className="switch-track" aria-hidden />
       </span>
     </label>

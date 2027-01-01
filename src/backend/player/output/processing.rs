@@ -4,6 +4,7 @@ use super::{AudioFrames, PcmTarget};
 const MAX_TRACKED_CHANNELS: usize = 32;
 const INV_TWO_POW_53: f64 = 1.0 / ((1_u64 << 53) as f64);
 
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub(super) struct GainRamp {
     current: f32,
     target: f32,
@@ -12,6 +13,7 @@ pub(super) struct GainRamp {
     length: u32,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl GainRamp {
     pub fn new(rate: u32, gain: f32) -> Self {
         Self {
@@ -73,6 +75,7 @@ fn encode_int_word<const N: usize>(word: &mut [u8], val: i32, shift: u32) {
 }
 
 /// One final single-pass gain/dither/quantization owner with zero heap scratch.
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub(super) struct RenderProcessor {
     ramp: GainRamp,
     last_frame: [f64; MAX_TRACKED_CHANNELS],
@@ -81,6 +84,7 @@ pub(super) struct RenderProcessor {
     dither: bool,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl RenderProcessor {
     pub fn new(rate: u32, _capacity_samples: usize, dither: bool) -> Self {
         Self {

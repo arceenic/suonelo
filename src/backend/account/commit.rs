@@ -41,6 +41,14 @@ pub(crate) fn finish_vault_reset(app: &App, state: &mut AppState) -> Result<Acco
     }
     let status = state.account_status();
     app.emit_account(status.clone());
+    app.debug_log.record(
+        crate::debug_log::LogStatus::Info,
+        crate::debug_log::LogCategory::Login,
+        crate::debug_log::DebugLogVerbosity::Minimal,
+        "Account signed out",
+        None,
+        None,
+    );
     app.storage.save_bookmarks(state.bookmarks.values())?;
     crate::explore::clear_cached_feeds(&app.storage);
     Ok(status)
@@ -126,6 +134,18 @@ async fn finish_saved_validation(
             Err(error) => {
                 let mut state = app.state();
                 if state.account_epoch == epoch && !state.closing {
+                    app.debug_log.record(
+                        if error.retryable {
+                            crate::debug_log::LogStatus::Warning
+                        } else {
+                            crate::debug_log::LogStatus::Error
+                        },
+                        crate::debug_log::LogCategory::Login,
+                        crate::debug_log::DebugLogVerbosity::Minimal,
+                        "Saved account validation failed",
+                        Some(error.message.clone()),
+                        None,
+                    );
                     state.validating = false;
                     state.account_error = Some(error.clone());
                     account_waiting(&mut state, false);
@@ -151,6 +171,18 @@ async fn finish_saved_validation(
             commit_candidate(&app, &mut state, candidate, None)
         });
         if let Err(error) = &result {
+            app.debug_log.record(
+                if error.retryable {
+                    crate::debug_log::LogStatus::Warning
+                } else {
+                    crate::debug_log::LogStatus::Error
+                },
+                crate::debug_log::LogCategory::Login,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "Saved account validation failed",
+                Some(error.message.clone()),
+                None,
+            );
             state.account_error = Some(error.clone());
             account_waiting(&mut state, false);
             app.emit_account(state.account_status());
@@ -233,6 +265,36 @@ pub(crate) fn activate_candidate(
         spawn_queue_restore(app, state, fingerprint);
     }
     let status = state.account_status();
+    if app
+        .debug_log
+        .allows(crate::debug_log::DebugLogVerbosity::Minimal)
+    {
+        let mut fields = serde_json::Map::new();
+        if let Some(method) = state.account_summary.as_ref().and_then(|s| s.auth_method) {
+            fields.insert(
+                "authMethod".to_owned(),
+                serde_json::Value::String(method.to_owned()),
+            );
+        }
+        if let Some(tier) = state
+            .account_summary
+            .as_ref()
+            .and_then(|s| s.tier_label.as_ref())
+        {
+            fields.insert(
+                "tierLabel".to_owned(),
+                serde_json::Value::String(tier.clone()),
+            );
+        }
+        app.debug_log.record(
+            crate::debug_log::LogStatus::Info,
+            crate::debug_log::LogCategory::Login,
+            crate::debug_log::DebugLogVerbosity::Minimal,
+            "Account sign-in succeeded",
+            None,
+            Some(fields),
+        );
+    }
     app.emit_account(status.clone());
     app.wake_scheduler();
     crate::explore::spawn_prefetch(app.clone(), state);

@@ -21,6 +21,7 @@ pub(super) fn suspend(shared: &Shared, owner: &Owners, active: &mut Option<Activ
         if snapshot.track.is_some() {
             snapshot.state = PlayerPlaybackState::Paused;
         }
+        snapshot.pinned_device_reconnecting = false;
         snapshot.error = quiesce_error
             .or(release_error)
             .or(barrier_error)

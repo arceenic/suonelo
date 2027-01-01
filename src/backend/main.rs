@@ -8,6 +8,7 @@ mod account;
 mod app;
 mod commands;
 mod data_folder;
+mod debug_log;
 mod diagnostics;
 mod error;
 mod explore;

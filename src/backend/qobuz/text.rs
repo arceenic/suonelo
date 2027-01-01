@@ -225,7 +225,7 @@ pub(super) fn clean_metadata(value: &mut Value) {
     }
 }
 
-fn is_stripped_metadata_key(name: &str) -> bool {
+pub(crate) fn is_stripped_metadata_key(name: &str) -> bool {
     [
         "user_auth_token",
         "auth_token",

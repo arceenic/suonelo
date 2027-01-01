@@ -57,20 +57,38 @@ pub(super) fn install_live_volume(shared: &Shared, opened: &AcceptedOutput) {
     let binding = crate::player::ActiveGain {
         session_id: session.map(|s| s.id),
         unity_gain: session.is_some_and(|s| s.unity_gain),
+        hardware_volume_control: session.is_some_and(|s| s.hardware_volume_control),
         control: opened.volume_control.clone(),
     };
-    let mut live = shared
-        .live_volume
-        .lock()
-        .expect("player live volume mutex poisoned");
-    if let Some(apply) = &binding.control {
-        apply(if binding.unity_gain {
-            1.0
+    let next_ui_volume = {
+        let mut live = shared
+            .live_volume
+            .lock()
+            .expect("player live volume mutex poisoned");
+        let ui_volume = if binding.hardware_volume_control {
+            // Never overwrite or spike DAC hardware volume on open; reflect the DAC's current level.
+            opened.initial_volume.map(|v| v.clamp(0.0, 1.0))
         } else {
-            load_volume(&shared.volume_bits)
-        });
+            let software_vol = load_volume(&shared.volume_bits);
+            if let Some(apply) = &binding.control {
+                apply(if binding.unity_gain {
+                    1.0
+                } else {
+                    software_vol
+                });
+            }
+            (!binding.unity_gain).then_some(software_vol)
+        };
+        *live = Some(binding);
+        ui_volume
+    };
+    if let Some(vol) = next_ui_volume {
+        shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned")
+            .volume = vol;
     }
-    *live = Some(binding);
 }
 
 pub(super) fn update_checkpoint(shared: &Shared, active: Option<&mut Active>) {
@@ -78,6 +96,11 @@ pub(super) fn update_checkpoint(shared: &Shared, active: Option<&mut Active>) {
         return;
     };
     let measurement = cur.opened.sink.measurement();
+    if measurement.underruns > cur.last_logged_underruns {
+        let delta = measurement.underruns - cur.last_logged_underruns;
+        cur.last_logged_underruns = measurement.underruns;
+        super::log::log_underrun(&shared.debug_log, delta, measurement.underruns);
+    }
     let device_rate = cur
         .opened
         .signal_path
@@ -86,7 +109,7 @@ pub(super) fn update_checkpoint(shared: &Shared, active: Option<&mut Active>) {
         .and_then(|s| s.accepted_format.as_ref())
         .map_or(cur.dec.sample_rate(), |f| f.sample_rate);
     let (segment, clock) = cur.ledger.project(measurement, device_rate);
-    let changed = {
+    let (changed, gapless_log) = {
         let mut g = shared
             .snapshot
             .lock()
@@ -94,7 +117,16 @@ pub(super) fn update_checkpoint(shared: &Shared, active: Option<&mut Active>) {
         if g.generation > segment.generation {
             return;
         }
-        let changed = g.generation != segment.generation || g.track != Some(segment.track);
+        let prev_track = g.track;
+        let changed = g.generation != segment.generation || prev_track != Some(segment.track);
+        let gapless_track = (changed && prev_track.is_some() && prev_track != Some(segment.track))
+            .then(|| {
+                (
+                    g.queue.get(segment.index).cloned(),
+                    g.device_name.clone(),
+                    segment.signal_path.clone(),
+                )
+            });
         if changed {
             g.generation = segment.generation;
             g.track = Some(segment.track);
@@ -108,10 +140,19 @@ pub(super) fn update_checkpoint(shared: &Shared, active: Option<&mut Active>) {
             g.remember_origin(frame, segment.rate);
         }
         shared.position_ms.store(g.position_ms, Ordering::Relaxed);
-        changed.then(|| g.publish())
+        (changed.then(|| g.publish()), gapless_track)
     };
     let generation = segment.generation;
     cur.ledger.retire_before(generation);
+    if let Some((Some(track), dev_name, signal_path)) = gapless_log {
+        super::log::log_track_started(
+            &shared.debug_log,
+            &track,
+            &signal_path,
+            dev_name.as_deref(),
+            true,
+        );
+    }
     if let Some(snapshot) = changed {
         emit_event(shared, PlayerEvent::Snapshot(Box::new(snapshot)));
     }
@@ -222,31 +263,33 @@ pub(super) fn begin_loading(shared: &Shared, index: usize, duration_ms: u64) -> 
 
 pub(super) fn commit_opened(
     shared: &Shared,
-    index: usize,
-    frame: u64,
-    rate: u32,
-    duration_ms: u64,
-    signal_path: SignalPathDto,
+    cur: &Active,
     state: PlayerPlaybackState,
+    pinned_absent: Option<bool>,
 ) -> PlayerSnapshot {
-    let position_ms = sample_to_ms(frame, rate);
+    let segment = cur.ledger.latest();
+    let rate = cur.dec.rate;
+    let position_ms = sample_to_ms(segment.origin, rate);
     shared.position_ms.store(position_ms, Ordering::Relaxed);
     let mut snapshot = shared
         .snapshot
         .lock()
         .expect("player snapshot mutex poisoned");
     snapshot.state = state;
-    snapshot.index = index;
-    snapshot.track = snapshot.queue.get(index).map(track_identity);
+    snapshot.index = segment.index;
+    snapshot.track = snapshot.queue.get(segment.index).map(track_identity);
     snapshot.position_ms = position_ms;
-    snapshot.duration_ms = duration_ms;
-    snapshot.signal_path = signal_path;
+    snapshot.duration_ms = cur.duration_ms;
+    snapshot.signal_path = cur.opened.signal_path.clone();
     snapshot.clock = PresentationClockDto {
-        source_frame: Some(frame),
+        source_frame: Some(segment.origin),
         source_sample_rate: Some(rate),
         ..Default::default()
     };
-    snapshot.remember_origin(frame, rate);
+    if let Some(absent) = pinned_absent {
+        snapshot.pinned_device_absent = absent;
+    }
+    snapshot.remember_origin(segment.origin, rate);
     snapshot.error = None;
     snapshot.publish()
 }
@@ -263,6 +306,7 @@ pub(super) fn set_idle(shared: &Shared) {
         g.state = PlayerPlaybackState::Idle;
         g.track = None;
         g.position_ms = 0;
+        g.pinned_device_reconnecting = false;
         g.signal_path = SignalPathDto::default();
         g.clock = PresentationClockDto::default();
         g.publish()
@@ -314,7 +358,7 @@ pub(super) fn primed_active(
         ledger,
         prepared: None,
         track_start: 0,
-        recovery_attempted: false,
+        last_logged_underruns: 0,
         preparation_attempted: false,
         prepare_error: None,
     }

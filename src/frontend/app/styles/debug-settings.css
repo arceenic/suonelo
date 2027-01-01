@@ -1,0 +1,197 @@
+/* Settings -> Debug tab */
+.debug-settings { display: grid; gap: 18px; }
+
+.debug-ledger {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+  overflow: clip;
+}
+
+.debug-ledger-head {
+  padding: 12px 16px;
+  background: var(--side);
+  border-bottom: 1px solid var(--line);
+}
+.debug-ledger-head .switch-row { min-height: 0; padding: 0; border-top: 0; }
+.debug-ledger-head .switch-copy { margin-top: 0; }
+
+.debug-ledger-stats {
+  display: grid;
+  grid-template-columns: minmax(112px, 1.15fr) repeat(2, minmax(84px, 1fr)) auto;
+  align-items: center;
+  gap: 10px 18px;
+  padding: 13px 16px;
+}
+
+.debug-stat { display: grid; gap: 3px; min-width: 0; }
+.debug-stat-label { font-size: 12px; color: var(--dim); font-weight: 400; }
+.debug-stat-value {
+  font-size: 18px;
+  line-height: 24px;
+  letter-spacing: -.025em;
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.debug-live-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  line-height: 24px;
+  font-weight: 500;
+  color: var(--dim);
+}
+.debug-live-state::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--dim);
+  background: transparent;
+  flex: none;
+}
+.debug-live-state[data-state="recording"] { color: var(--good); }
+.debug-live-state[data-state="recording"]::before { border-color: var(--good); background: var(--good); }
+.debug-live-state[data-state="error"] { color: var(--bad); }
+.debug-live-state[data-state="error"]::before { border-color: var(--bad); background: var(--bad); }
+
+.debug-refresh-btn {
+  display: inline-grid;
+  place-items: center;
+  justify-self: end;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  color: var(--dim);
+}
+.debug-refresh-btn:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+
+.debug-ledger-note {
+  margin: 0;
+  padding: 8px 16px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 55%, var(--surface));
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.debug-ledger-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 16px;
+  border-top: 1px solid color-mix(in srgb, var(--bad) 28%, var(--line));
+  background: color-mix(in srgb, var(--bad) 7%, var(--surface));
+  color: var(--bad);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.debug-ledger-alert .icon { margin-top: 1px; }
+
+.debug-ledger-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+.debug-ledger-actions .with-icon { min-height: 36px; }
+.debug-clear-btn:hover:not(:disabled) {
+  color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 9%, var(--surface));
+}
+
+.debug-section {
+  display: grid;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.debug-section-head { display: grid; gap: 3px; }
+.debug-section-head h3 { font-size: 15px; line-height: 20px; font-weight: 500; color: var(--ink); }
+.debug-section-head p { font-size: 13px; color: var(--dim); font-weight: 300; max-width: 66ch; }
+
+.debug-verbosity-picker.mode-picker { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 390px; }
+.debug-verbosity-picker.mode-picker button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.debug-scope-list { list-style: none; margin: 2px 0 0; padding: 0; display: grid; }
+.debug-scope-item {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  color: var(--dim);
+  transition: color var(--motion-control) ease;
+}
+.debug-scope-item:first-child { border-top: 0; padding-top: 2px; }
+
+.debug-scope-mark {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  color: transparent;
+  transition: background-color var(--motion-control) ease, border-color var(--motion-control) ease, color var(--motion-control) ease;
+}
+.debug-scope-mark .icon { width: 11px; height: 11px; }
+.debug-scope-item[data-included="true"] .debug-scope-mark {
+  border-color: color-mix(in srgb, var(--highlight) 55%, var(--line));
+  background: color-mix(in srgb, var(--highlight) 12%, var(--surface));
+  color: var(--highlight);
+}
+.debug-scope-item[data-included="true"] .debug-scope-name { color: var(--ink); }
+
+.debug-scope-copy { display: grid; gap: 2px; min-width: 0; }
+.debug-scope-name { font-size: 13px; font-weight: 500; line-height: 18px; }
+.debug-scope-desc { font-size: 12.5px; line-height: 1.42; font-weight: 300; color: var(--dim); max-width: 68ch; }
+
+.debug-privacy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.debug-privacy-col {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+}
+.debug-privacy-col[data-tone="redacted"] { border-left-color: color-mix(in srgb, var(--good) 60%, var(--line)); }
+.debug-privacy-col strong { font-size: 13px; font-weight: 500; color: var(--ink); }
+.debug-privacy-col p { font-size: 12.5px; line-height: 1.45; font-weight: 300; color: var(--dim); max-width: 48ch; }
+
+@media (max-width: 640px) {
+  .debug-ledger-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+  .debug-stat:first-child { grid-row: 1; grid-column: 1; }
+  .debug-refresh-btn { grid-row: 1; grid-column: 2; justify-self: end; align-self: center; }
+  .debug-stat:nth-child(2) { grid-row: 2; grid-column: 1; }
+  .debug-stat:nth-child(3) { grid-row: 2; grid-column: 2; }
+  .debug-privacy-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .debug-scope-item, .debug-scope-mark { transition: none; }
+}

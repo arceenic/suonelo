@@ -1,5 +1,6 @@
 pub(crate) mod account;
 pub(crate) mod bookmarks;
+pub(crate) mod debug_log;
 pub(crate) mod explore;
 mod handler;
 pub(crate) mod lyrics;
@@ -7,6 +8,7 @@ pub(crate) mod player;
 pub(crate) mod queue;
 pub(crate) mod search;
 pub(crate) mod settings;
+mod settings_log;
 pub(crate) mod system;
 
 pub(crate) use handler::application_handler;

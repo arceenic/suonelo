@@ -52,6 +52,7 @@ pub struct Media {
     fields: Mutex<BTreeMap<String, MetadataField>>,
     thumbnails: thumbnail::ThumbnailCache,
     next_transfer_attempt: AtomicU64,
+    pub(super) debug_log: Arc<crate::debug_log::DebugLog>,
 }
 
 fn build_media_client() -> Result<Client, MediaError> {
@@ -81,6 +82,11 @@ impl Media {
         Self::with_client_cell(OnceLock::new(), db_path, portable_root)
     }
 
+    pub(crate) fn with_debug_log(mut self, debug_log: Arc<crate::debug_log::DebugLog>) -> Self {
+        self.debug_log = debug_log;
+        self
+    }
+
     fn with_client_cell(
         client: OnceLock<std::result::Result<Client, ()>>,
         db_path: PathBuf,
@@ -97,6 +103,7 @@ impl Media {
             fields: Mutex::new(BTreeMap::new()),
             thumbnails: thumbnail::ThumbnailCache::default(),
             next_transfer_attempt: AtomicU64::new(1),
+            debug_log: crate::debug_log::DebugLog::inert(),
         }
     }
 

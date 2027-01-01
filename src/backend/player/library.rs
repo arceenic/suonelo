@@ -1,6 +1,8 @@
 use super::artwork::read_embedded_artwork;
 use super::decoder::probe_audio_summary;
-use super::dto::{LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot};
+use super::dto::{
+    AudioTransportKind, LocalTrackEntry, PlayerEvent, PlayerPlaybackState, PlayerSnapshot,
+};
 use super::error::PlayerError;
 use super::{Cmd, Player};
 use crate::app::App;
@@ -10,38 +12,95 @@ use crate::queue::{FileKind, JobDto, Status};
 use std::sync::atomic::Ordering;
 use tauri::ipc::Channel;
 
+#[derive(Default)]
+pub(super) struct PinnedOutput {
+    pub device: Option<String>,
+    pub device_name: Option<String>,
+    pub device_transport: Option<AudioTransportKind>,
+    pub bit_perfect: bool,
+}
+
 impl Player {
-    pub fn subscribe(&self, app: &App, channel: Channel<PlayerEvent>) -> Result<PlayerSnapshot> {
-        let settings = {
+    fn hydrate_idle_settings(&self, app: &App) -> (PlayerSnapshot, bool) {
+        let (mut device, mut device_name, mut device_transport, bit_perfect, volume) = {
             let s = app.state();
             (
                 s.settings.audio_output_device.clone(),
+                s.settings.audio_output_device_name.clone(),
+                s.settings.audio_output_device_transport,
                 s.settings.bit_perfect_mode,
-                s.settings.player_volume,
+                s.settings.player_volume.clamp(0.0, 1.0),
             )
         };
-        let snap = {
-            let mut g = self
-                .shared
-                .snapshot
-                .lock()
-                .expect("player snapshot mutex poisoned");
-            if g.state == PlayerPlaybackState::Idle && g.queue.is_empty() {
-                g.device = settings.0;
-                g.bit_perfect_requested = settings.1;
-                g.volume = settings.2.clamp(0.0, 1.0);
-                self.shared
-                    .volume_bits
-                    .store(g.volume.to_bits(), Ordering::Relaxed);
+        let mut pinned_absent = false;
+        if let Some(pinned_id) = device.clone()
+            && self.shared.backend.reports_device_topology()
+            && let Ok(devices) = self.shared.backend.list_devices()
+        {
+            if let Some(found) = devices.iter().find(|d| d.id == pinned_id) {
+                let resolved_name = Some(found.name.clone());
+                let resolved_transport = Some(found.transport_kind);
+                if device_name != resolved_name || device_transport != resolved_transport {
+                    let _ = super::controls::sync_persisted_pinned_metadata(
+                        app,
+                        &found.id,
+                        &found.name,
+                        found.transport_kind,
+                    );
+                }
+                device_name = resolved_name;
+                device_transport = resolved_transport;
+            } else if super::transport::should_reset_pin_on_disconnect(device_transport) {
+                let _ = super::controls::clear_persisted_pinned_device(app, &pinned_id);
+                device = None;
+                device_name = None;
+                device_transport = None;
+            } else {
+                pinned_absent = true;
             }
-            g.publish()
-        };
+        }
+        let mut g = self
+            .shared
+            .snapshot
+            .lock()
+            .expect("player snapshot mutex poisoned");
+        let mut changed = false;
+        if g.state == PlayerPlaybackState::Idle && g.queue.is_empty() {
+            changed = g.device != device
+                || g.device_name != device_name
+                || g.pinned_device_transport != device_transport
+                || g.pinned_device_absent != pinned_absent
+                || g.bit_perfect_requested != bit_perfect
+                || (g.volume - volume).abs() > f32::EPSILON;
+            g.device = device;
+            g.device_name = device_name;
+            g.pinned_device_transport = device_transport;
+            g.pinned_device_absent = pinned_absent;
+            g.bit_perfect_requested = bit_perfect;
+            g.volume = volume;
+            self.shared
+                .volume_bits
+                .store(g.volume.to_bits(), Ordering::Relaxed);
+        }
+        (g.publish(), changed)
+    }
+
+    pub(crate) fn sync_mounted_settings(&self, app: &App) {
+        let (snap, changed) = self.hydrate_idle_settings(app);
+        if changed {
+            super::emit_event(&self.shared, PlayerEvent::Snapshot(Box::new(snap)));
+        }
+    }
+
+    pub fn subscribe(&self, app: &App, channel: Channel<PlayerEvent>) -> Result<PlayerSnapshot> {
+        let (snap, _) = self.hydrate_idle_settings(app);
         let _ = channel.send(PlayerEvent::Snapshot(Box::new(snap.clone())));
         self.shared
             .channels
             .lock()
             .expect("player channels mutex poisoned")
             .push(channel);
+        super::ensure_watcher(&self.shared);
         Ok(snap)
     }
 
@@ -51,27 +110,38 @@ impl Player {
         job_id: u64,
         file_id: u64,
     ) -> Result<PlayerSnapshot> {
-        let (job, device, bit_perfect, volume) = {
+        let (job, device, device_name, device_transport, bit_perfect, volume) = {
             let state = app.state();
             state.ensure_open()?;
             let job = state.queue.job_for_player(job_id);
             (
                 job,
                 state.settings.audio_output_device.clone(),
+                state.settings.audio_output_device_name.clone(),
+                state.settings.audio_output_device_transport,
                 state.settings.bit_perfect_mode,
                 state.settings.player_volume,
             )
         };
         let job = job.ok_or(PlayerError::Invalid("Release not found in queue."))?;
-        self.play_release_job(&job, file_id, device, bit_perfect, volume)
+        self.play_release_job(
+            &job,
+            file_id,
+            PinnedOutput {
+                device,
+                device_name,
+                device_transport,
+                bit_perfect,
+            },
+            volume,
+        )
     }
 
     pub(super) fn play_release_job(
         &self,
         job: &JobDto,
         file_id: u64,
-        device: Option<String>,
-        bit_perfect: bool,
+        output: PinnedOutput,
         volume: f32,
     ) -> Result<PlayerSnapshot> {
         let (tracks, index) = build_release_tracks(job, file_id)?;
@@ -87,8 +157,10 @@ impl Player {
         self.dispatch(|reply| Cmd::Load {
             queue: tracks,
             index,
-            device,
-            bit_perfect,
+            device: output.device,
+            device_name: output.device_name,
+            device_transport: output.device_transport,
+            bit_perfect: output.bit_perfect,
             reply,
         })
     }
@@ -210,8 +282,30 @@ mod test_api {
     use crate::error::Result;
     use crate::player::dto::{LocalTrackEntry, PlayerSnapshot};
     use crate::player::error::PlayerError;
+    use std::sync::{Arc, Mutex};
+    use tauri::ipc::{Channel, InvokeResponseBody};
 
     impl Player {
+        pub(in crate::player) fn subscribe_raw_events(&self) -> Arc<Mutex<Vec<serde_json::Value>>> {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let ch = Channel::new(move |body: InvokeResponseBody| {
+                if let InvokeResponseBody::Json(raw) = body
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                {
+                    sink.lock().expect("test events mutex poisoned").push(val);
+                }
+                Ok(())
+            });
+            self.shared
+                .channels
+                .lock()
+                .expect("player channels mutex poisoned")
+                .push(ch);
+            super::super::ensure_watcher(&self.shared);
+            events
+        }
+
         pub fn play_queue(
             &self,
             queue: Vec<LocalTrackEntry>,
@@ -220,18 +314,25 @@ mod test_api {
             if queue.is_empty() || index >= queue.len() {
                 return Err(PlayerError::Invalid("Track index out of range.").into());
             }
-            let (device, bit_perfect) = {
+            let (device, device_name, device_transport, bit_perfect) = {
                 let g = self
                     .shared
                     .snapshot
                     .lock()
                     .expect("player snapshot mutex poisoned");
-                (g.device.clone(), g.bit_perfect_requested)
+                (
+                    g.device.clone(),
+                    g.device_name.clone(),
+                    g.pinned_device_transport,
+                    g.bit_perfect_requested,
+                )
             };
             self.dispatch(|reply| Cmd::Load {
                 queue,
                 index,
                 device,
+                device_name,
+                device_transport,
                 bit_perfect,
                 reply,
             })

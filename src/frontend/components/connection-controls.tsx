@@ -1,6 +1,6 @@
 import { Popover } from "@base-ui/react/popover";
 import { CircleGauge, Minus, TriangleAlert } from "lucide-react";
-import { useId, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { memo, useId, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import type { ConnectionLimit, QueueSnapshot } from "@/lib/desktop";
 import { ConnectionWave } from "./connection-wave";
 import { Button } from "./ui/primitives";
@@ -64,7 +64,7 @@ export function ConnectionSlider({ label, value, change, disabled }: {
   );
 }
 
-export function SpeedControl({ queue, saved, save, disabled, subscribeSpeed, getSpeed }: {
+export const SpeedControl = memo(function SpeedControl({ queue, saved, save, disabled, subscribeSpeed, getSpeed }: {
   queue: QueueSnapshot;
   saved: ConnectionLimit;
   save: (value: ConnectionLimit) => Promise<void>;
@@ -120,4 +120,4 @@ export function SpeedControl({ queue, saved, save, disabled, subscribeSpeed, get
       </Popover.Portal>
     </Popover.Root>
   </div>;
-}
+});

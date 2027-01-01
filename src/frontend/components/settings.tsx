@@ -1,22 +1,25 @@
 import { CircleCheck, Monitor, Moon, Sun, UserRound } from "lucide-react";
-import { useId, useState, type ReactNode } from "react";
-import {
-  type Account, type AuthPhase, type Credentials, type MetadataField, type Mode,
-  type Settings, type SettingsPatch, type Theme,
+import dynamic from "next/dynamic";
+import { memo, useId, useState, type ReactNode } from "react";
+import { accountLabels } from "@/lib/app-types";
+import { animateAppearance } from "@/lib/appearance";
+import type {
+  Account, AuthPhase, Credentials, MetadataField, Mode, Settings, SettingsPatch, Theme,
 } from "@/lib/desktop";
-import { OutputSettings } from "./output-settings";
+import { About } from "./about";
+import { AccountConnectForm } from "./account-connect-form";
+import { ArtworkMetadataSettings } from "./artwork-metadata-settings";
+import { ConnectionSlider } from "./connection-controls";
+import { PrivacyPolicy } from "./privacy-policy";
 import type { Notify } from "./toast";
-import { Button, Field, SettingSwitch } from "./ui/primitives";
 import { AnimatedSelect } from "./ui/animated-select";
 import { MovingChoices } from "./ui/moving-choices";
-import { ConnectionSlider } from "./connection-controls";
-import { AccountConnectForm } from "./account-connect-form";
-import { About } from "./about";
-import { PrivacyPolicy } from "./privacy-policy";
-import { AdvancedMetadata } from "./advanced-metadata";
-import { animateAppearance } from "@/lib/appearance";
+import { Button, Field, SettingSwitch } from "./ui/primitives";
 
-const sections = ["General", "Account", "Download", "Output", "Artwork & Metadata", "Appearance", "About", "Privacy"] as const;
+const OutputSettings = dynamic(() => import("./output-settings").then(m => m.OutputSettings), { ssr: false });
+const preloadOutputSettings = () => { void import("./output-settings"); };
+
+const sections = ["General", "Account", "Download", "Output", "Artwork & Metadata", "Appearance", "About", "Privacy", "Debug"] as const;
 export type Section = typeof sections[number];
 type Edit = (changes: SettingsPatch) => void;
 
@@ -24,6 +27,7 @@ const descriptions: Partial<Record<Section, string>> = {
   Download: "Choose the audio format and how quickly links start.",
   Output: "Click a badge to insert it into the focused field, or drag it into either template.",
   Appearance: "Follow the system appearance or choose a mode and theme.",
+  Debug: "Record diagnostic activity locally in your data folder and export readable reports for troubleshooting.",
 };
 
 const qualityOptions = [
@@ -34,16 +38,14 @@ const lyricsOptions = [
   { value: "off", label: "Do not save" }, { value: "embed", label: "Embed in file" },
   { value: "external", label: "Save as external file" },
 ] as const;
-const artworkOptions = [
-  { value: "original", label: "Original" }, { value: "1200", label: "1200 px" },
-  { value: "600", label: "600 px" }, { value: "300", label: "300 px" },
-] as const;
 
 const themes: Record<Theme, string> = {
   Suonelo: "suonelo",
   Vercel: "I don't like colors", Spotify: "Avocado",
   "Material Design": "Prune", Claymorphism: "Papaya", Violet: "Ube",
 };
+
+const themeEntries = Object.entries(themes) as [Theme, string][];
 
 const modes = [
   { id: "system", label: "Match system", Icon: Monitor },
@@ -92,78 +94,6 @@ function DownloadSettings({ settings, patch, pending, apply, modePending }: {
     </>
   );
 }
-
-function invalidCoverFilename(text: string) {
-  const value = text.trim();
-  return new TextEncoder().encode(value).length > 220 || /[<>:"/\\|?*\u0000-\u001f\u007f-\u009f]/.test(value) || value.endsWith(".")
-    || /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(\.|$)/i.test(value)
-    || /\.(avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp)$/i.test(value);
-}
-
-function ArtworkMetadata({ settings, patch, metadata }: { settings: Settings; patch: Edit; metadata: MetadataField[] }) {
-  const [filename, setFilename] = useState(settings.coverFilename);
-  const invalid = invalidCoverFilename(filename);
-  const eligible = metadata.filter(field => field.eligible !== false);
-  const raw = eligible.filter(field => field.rawPath || /^(album|track)\//.test(field.id));
-  const rawIds = new Set(raw.map(field => field.id));
-  const standard = eligible.filter(field => !rawIds.has(field.id));
-  return (
-    <>
-      <section className="settings-group" aria-labelledby="artwork-heading">
-        <h3 id="artwork-heading">Artwork</h3>
-        <p>Save the best available cover up to the chosen size beside the audio.</p>
-        <SettingSwitch name="downloadCover" label="Download cover art" checked={settings.downloadCoverArt}
-          description="Save a separate image beside the audio and enable artwork options."
-          change={downloadCoverArt => {
-            if (!downloadCoverArt && invalid) setFilename(settings.coverFilename);
-            patch({ downloadCoverArt });
-          }} />
-        <fieldset className="artwork-options" aria-label="Artwork options" disabled={!settings.downloadCoverArt}>
-          <SettingSwitch name="embedArt" label="Embed cover art" checked={settings.embedCoverArt}
-            description="Put the cover image inside each downloaded audio file. When artwork is too large for a FLAC file, suonelo fits a smaller copy inside it. The separate cover image keeps its selected size."
-            change={embedCoverArt => patch({ embedCoverArt })} />
-          <AnimatedSelect label="Artwork resolution" value={settings.artwork} items={artworkOptions}
-            disabled={!settings.downloadCoverArt} change={artwork => patch({ artwork })} />
-          <Field label="Cover art filename">
-            <input value={filename} placeholder="cover" aria-invalid={invalid}
-              aria-describedby="cover-name-help cover-name-error" onChange={event => {
-                const value = event.target.value;
-                setFilename(value);
-                if (!invalidCoverFilename(value)) patch({ coverFilename: value.trim() });
-              }} />
-            <small id="cover-name-help">Enter a name without an extension. Leave it blank to use cover.</small>
-            <span id="cover-name-error" className="field-error" aria-live="polite">
-              {invalid ? "Use a valid filename without an image extension." : ""}
-            </span>
-          </Field>
-        </fieldset>
-      </section>
-      <section className="settings-group" aria-labelledby="metadata-heading">
-        <h3 id="metadata-heading">Metadata</h3>
-        <p>Disabled fields leave source tags intact. Additional fields are opt-in.</p>
-        <div className="meta-grid">
-          {standard.map(field => (
-            <label key={field.id} className="check" title={field.description}>
-              <input type="checkbox" checked={settings.tags[field.id] ?? field.defaultEnabled}
-                onChange={event => patch({ tags: { ...settings.tags, [field.id]: event.target.checked } })} />
-              {field.label}
-            </label>
-          ))}
-          {!metadata.length && <span className="dim">The metadata catalog is unavailable.</span>}
-        </div>
-        <AdvancedMetadata fields={raw} settings={settings} patch={patch} />
-      </section>
-    </>
-  );
-}
-
-export const accountLabels: Record<Account["state"], string> = {
-  missing: "Credentials are missing",
-  validating: "Validating credentials",
-  unvalidated: "Credentials need validation",
-  ready: "Signed in",
-  rejected: "Qobuz rejected the saved token",
-};
 
 function AccountSettings({ account, ...actions }: AccountActions & { account: Account }) {
   const [switchingAccount, setSwitchingAccount] = useState<Account | null>(null);
@@ -236,18 +166,26 @@ interface AccountActions {
   commitRevision: number;
 }
 
-export function SettingsPage({
-  section, select, settings, patch, theme, retryTheme, metadata, account, accountActions, pending, apply, notify, modePending, general,
+export const SettingsPage = memo(function SettingsPage({
+  section, select, settings, patch, theme, retryTheme, metadata, account, accountActions, pending, apply, notify, modePending, general, debug,
 }: {
   section: Section; select: (section: Section) => void; settings: Settings; patch: Edit; theme: Theme; retryTheme?: () => void;
   metadata: MetadataField[]; account: Account;
   accountActions: AccountActions; pending: boolean; apply: () => void; notify: Notify; modePending: boolean;
   general?: ReactNode;
+  debug?: ReactNode;
 }) {
   return (
     <div className="settings">
       <nav aria-label="Settings sections">
-        {sections.map(name => <Button key={name} aria-current={section === name} onClick={() => select(name)}>{name}</Button>)}
+        {sections.map(name => (
+          <Button key={name} aria-current={section === name}
+            onMouseEnter={name === "Output" ? preloadOutputSettings : undefined}
+            onFocus={name === "Output" ? preloadOutputSettings : undefined}
+            onClick={() => select(name)}>
+            {name}
+          </Button>
+        ))}
       </nav>
       <section key={section} data-motion-surface className={section === "Privacy" ? "config panel privacy-panel" : "config panel"} aria-labelledby="section-title">
         <h2 id="section-title">{section === "Privacy" ? "Privacy Policy" : section}</h2>
@@ -257,7 +195,7 @@ export function SettingsPage({
         {section === "Download" && <DownloadSettings settings={settings} patch={patch} pending={pending} apply={apply} modePending={modePending} />}
         {section === "Output" && <OutputSettings settings={settings} patch={patch} notify={notify} />}
         {section === "Artwork & Metadata" && (
-          <ArtworkMetadata settings={settings} patch={patch} metadata={metadata} />
+          <ArtworkMetadataSettings settings={settings} patch={patch} metadata={metadata} />
         )}
         {section === "Account" && <AccountSettings account={account} {...accountActions} />}
         {section === "Appearance" && (
@@ -272,7 +210,7 @@ export function SettingsPage({
             </MovingChoices>
             <p className="field-title" id="theme-list">Themes</p>
             <div className="themes" role="group" aria-labelledby="theme-list">
-              {(Object.entries(themes) as [Theme, string][]).map(([id, label]) => (
+              {themeEntries.map(([id, label]) => (
                 <Button key={id} className="theme" aria-pressed={theme === id}
                   onClick={() => animateAppearance(() => patch({ theme: id }))}>
                   <span className="swatch" data-theme={id} aria-hidden />{label}
@@ -283,7 +221,8 @@ export function SettingsPage({
           </>
         )}
         {section === "About" && <About notify={notify} />}
+        {section === "Debug" && debug}
       </section>
     </div>
   );
-}
+});

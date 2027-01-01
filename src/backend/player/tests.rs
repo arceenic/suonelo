@@ -95,6 +95,8 @@ fn mock_opener(rig: Arc<MockRig>) -> SinkOpener {
             }),
             signal_path: signal_path(req, mode, reason),
             volume_control: None,
+            initial_volume: None,
+            external_volume: None,
         })
     })
 }
@@ -150,7 +152,7 @@ fn file_dto(
 
 #[test]
 fn list_devices_and_bit_perfect_zero_dbfs_invariant() {
-    assert!(Player::list_devices().is_ok());
+    assert!(Player::new().devices().is_ok());
     let samples = [0x0012_3456_i32, -0x0023_4567_i32];
     let frames = AudioFrames::I32 {
         samples: &samples,
@@ -399,8 +401,14 @@ async fn play_release_job_transport_and_previous_threshold() {
         ],
     };
 
-    assert!(player.play_release_job(&job, 11, None, false, 0.7).is_err());
-    let snap = player.play_release_job(&job, 13, None, false, 0.7).unwrap();
+    assert!(
+        player
+            .play_release_job(&job, 11, super::library::PinnedOutput::default(), 0.7)
+            .is_err()
+    );
+    let snap = player
+        .play_release_job(&job, 13, super::library::PinnedOutput::default(), 0.7)
+        .unwrap();
     assert_eq!(snap.queue.len(), 2);
     assert_eq!(snap.queue[0].file_id, 12);
     assert_eq!(snap.queue[1].file_id, 13);

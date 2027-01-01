@@ -80,34 +80,42 @@ impl Drop for RenderBuffer<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct PackSpan {
+    pub preserve: bool,
+    pub has_hw_volume: bool,
+    pub channels: u16,
+    pub target: PcmTarget,
+}
+
 pub(super) fn pack_pcm_span(
-    preserve: bool,
+    span: PackSpan,
     processor: &mut RenderProcessor,
-    has_hw_volume: bool,
-    channels: u16,
-    target: PcmTarget,
     destination: &mut [u8],
     frames: AudioFrames<'_>,
     volume: &AtomicU32,
 ) {
-    if preserve {
+    let channels = usize::from(span.channels);
+    let stride = span.target.bytes_per_sample().saturating_mul(channels);
+    if stride == 0 {
+        return;
+    }
+    if span.preserve {
         write_pcm_bytes(
             destination,
             frames,
             0,
-            destination.len() / (target.bytes_per_sample() * usize::from(channels)),
-            usize::from(channels),
-            target,
+            destination.len() / stride,
+            channels,
+            span.target,
             GainPolicy::Preserve.with_target(volume),
         );
     } else {
         processor.pack(
             destination,
             frames,
-            usize::from(channels),
-            target,
-            if has_hw_volume {
+            channels,
+            span.target,
+            if span.has_hw_volume {
                 1.0
             } else {
                 load_volume(volume)

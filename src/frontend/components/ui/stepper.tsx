@@ -3,6 +3,7 @@ import {
   Children, isValidElement, useEffect, useLayoutEffect, useRef, useState,
   type CSSProperties, type HTMLAttributes, type ReactElement, type ReactNode,
 } from "react";
+import { prefersReducedMotion } from "@/lib/motion";
 
 const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 const STEPPER_THEME_DEFAULTS = {
@@ -31,7 +32,7 @@ function StepperCheck() {
   useIsomorphicLayoutEffect(() => {
     const path = ref.current?.querySelector("path");
     if (!path || typeof path.animate !== "function") return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (prefersReducedMotion()) return;
     path.style.strokeDasharray = "24";
     path.animate([{ strokeDashoffset: 24 }, { strokeDashoffset: 0 }], { duration: 360, easing: SETTLE });
   }, []);
@@ -122,7 +123,7 @@ export function Stepper({
   useIsomorphicLayoutEffect(() => {
     if (view.id === 0) return;
     const viewport = viewportRef.current, pane = paneRef.current, leaving = leavingRef.current, id = view.id;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduced = prefersReducedMotion();
     const finish = () => setView(state => (state.id === id ? { ...state, previous: null } : state));
     if (leaving && pane && leaving.contains(document.activeElement)) pane.focus({ preventScroll: true });
     if (!viewport || typeof viewport.animate !== "function") { finish(); return; }
@@ -158,7 +159,7 @@ export function Stepper({
       glider.style.height = `${segment.offsetHeight}px`;
       glider.style.opacity = "1";
     };
-    place(placedRef.current && !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    place(placedRef.current && !prefersReducedMotion());
     placedRef.current = true;
     const observer = new ResizeObserver(() => place(false));
     observer.observe(track);

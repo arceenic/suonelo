@@ -130,8 +130,9 @@ fn statfs_probe(path: &Path, classify: impl Fn(&libc::statfs) -> FsKind) -> FsKi
         if let Ok(c_path) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) {
             let mut buf = MaybeUninit::<libc::statfs>::uninit();
             // SAFETY: `c_path` is a valid NUL-terminated path and `buf` points to writable
-            // `statfs` storage; `assume_init` is called only when `libc::statfs` returns `0`.
+            // `statfs` storage.
             if unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) } == 0 {
+                // SAFETY: `libc::statfs` returned `0`, guaranteeing `buf` was initialized by the kernel.
                 let initialized = unsafe { buf.assume_init() };
                 return classify(&initialized);
             }

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { LyricsLine } from "@/lib/desktop";
+import { prefersReducedMotion } from "@/lib/motion";
 import { formatTimeMs, usePositionSelector } from "@/lib/use-audio-player";
 import { Button, SettingSwitch } from "./ui/primitives";
 
@@ -53,7 +54,7 @@ export function LyricReader({
     const frame = requestAnimationFrame(() => {
       const box = list.current, line = box?.children[active];
       if (!box || !(line instanceof HTMLElement)) return;
-      const instant = first.current || matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const instant = first.current || prefersReducedMotion();
       first.current = false;
       box.scrollTo({ top: line.offsetTop + line.offsetHeight / 2 - box.clientHeight * focusPoint, behavior: instant ? "instant" : "smooth" });
     });

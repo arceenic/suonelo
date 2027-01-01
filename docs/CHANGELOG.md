@@ -1,5 +1,36 @@
 # suonelo changelog
 
+## [1.0.15] - 2026-12-27
+
+### Added
+
+- [win/mac/linux] Added opt-in local **Debug logging** in **Settings → Debug** (off by default) with three verbosity tiers (`Minimal`, `Standard`, `Verbose`), strict redaction of credentials, secrets, OAuth codes, billing/device IDs, and signed stream URLs, automatic version-upgrade backups with entry carryover, chronological deduplicated merging when relocating the data folder, and a filtered newest-to-oldest UTF-8 `.txt` report exporter.
+- [win/mac/linux] Added live operating-system audio device watching across CoreAudio, WASAPI, and Linux ALSA/BlueZ so newly connected, disconnected, or switched output devices update the player dropdown immediately and recover playback seamlessly across reconnects, a 3-second pinned-device grace window, and Bluetooth HFP/A2DP mode switches.
+- [mac] Added native macOS `ExtAudioFile` decoding support for WAV, ALAC, and AAC alongside FLAC and MP3, plus hardware DAC volume synchronization during Bit-Perfect Exclusive playback.
+
+### Changed
+
+- [mac] Rebuilt the macOS audio engine on a direct Core Audio HAL (`AudioDeviceIOProc`) pipeline with hog-mode ownership, exact-rate physical format negotiation that syncs macOS Audio MIDI Setup without resampling, and automatic baseline restoration on stop or close.
+- [win/mac/linux] Unified **Bit-perfect (Exclusive)** handling for Bluetooth, AirPlay, virtual, and shared-only outputs: non-exclusive devices now disable the toggle visually while preserving your saved preference, play cleanly via Shared mode with a clear notification banner, reset pinned Bluetooth devices back to **System default** when disconnected (while keeping wired DACs pinned for automatic reconnect), and fall back gracefully instead of stopping playback.
+- [win/mac/linux] Simplified the full-player audio signal strip into a clean two-column **Source / Output** layout with an inline mode badge, preferring the verified hardware format and falling back to the accepted stream format.
+- [win/mac/linux] Redesigned the **Export debug logs** dialog with a header close action, smooth exit transitions, responsive custom date pickers with calendar bounds and clear error indicators, visual status filter toggles, and a live match summary with retryable error feedback.
+
+### Fixed
+
+- [win/mac/linux] Fixed Explore tab visual glitches including burst cover-load failures on scroll or initial open, empty-state flashes before feeds finish loading, stuck shimmer placeholders and hover clipping or z-index overlap on release and playlist cards, category pill jump on mount, detail-cover reload loops on scroll, and scroll-position loss when leaving detail view.
+- [win/mac/linux] Fixed Bluetooth and non-exclusive output classification using OS transport metadata, backfilled missing saved device metadata on startup and custom data-folder mount, persisted disconnected pinned Bluetooth resets to **System default** across offline launches, grace-window interruptions (stop, seek, track step, suspend, and shutdown), and relaunches (while preserving pinned wired DACs for automatic reconnect), kept the **Bit-perfect (Exclusive)** toggle interactive during active **System default** exclusive playback, and prevented missed disconnect notices, stale saved metadata, or reconnect loops.
+- [win] Fixed Windows build feature declarations, test input compliance checks, packed audio format reads, concurrent file-handle sharing during debug log export and clearing, WASAPI exclusive-capability probing returning false when a device is already open exclusively (`AUDCLNT_E_DEVICE_IN_USE`), WASAPI pause/close errors on invalidated endpoints, inactive-endpoint opens on unplugged devices, and swallowed `IMMDeviceCollection` count errors.
+- [linux] Fixed a BlueZ audio device watcher shutdown race, `/dev/snd` inotify poll spin on error/hangup, ALSA close/pause errors on disconnected USB or Bluetooth devices, sysfs Bluetooth classification for `plughw:`/`iec958:`/`hdmi:` hardware IDs, saved-account validation failure logging parity, and platform-conditional unused code warnings.
+- [mac] Fixed multi-channel (`>2 ch`, up to 32-channel) shared macOS audio interfaces and surround outputs stalling above 8 channels, mirroring the right channel onto extra channels instead of silence, or bypassing software volume and mute on channels 3–8.
+- [mac] Fixed Core Audio **System default** exclusive playback losing default-device status and disabling the **Bit-perfect (Exclusive)** toggle when hog mode clears the reported default output ID (such as on built-in MacBook speakers), shared detached HAL RunLoop dispatch across device enumeration, output open, and the system watcher, and hardened Core Audio HAL property reads, listeners, disconnect teardown, dead-device (`DeviceIsAlive == 0`) filtering, and `ExtAudioFile` decoding/seeking against memory, aliasing, and bounds issues.
+
+### Note
+
+- These are unsigned binaries, your system may try to block it from executing. When prompted on Windows, click **Run Anyway**. On macOS go to Settings > Privacy & Security then scroll down to find **suonelo** and click **Open anyway**.
+- There is a known issue with Windows wherein RTSS may cause webview2 to crash, as a workaround open up RTSS profile editor, add the executable file and set the app detection level to *None*.
+- Each release will come with corresponding packages for Windows, macOS and Linux builds. Cross-check with SHA256SUMS.txt to verify your downloads.
+
+
 ## [1.0.14] - 2026-12-16
 
 ### Added

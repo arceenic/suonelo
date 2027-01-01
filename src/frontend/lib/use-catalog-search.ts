@@ -13,6 +13,7 @@ interface DetailFrame {
 }
 
 const emptySet = new Set<string>();
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/g;
 let cachedGenres: Promise<SearchGenre[]> | undefined;
 
 export function loadSearchGenres() {
@@ -28,7 +29,7 @@ export function isPreviewEligible(account?: Account): boolean {
 }
 
 function normalizeRecent(query: string): string {
-  return Array.from(query.replace(/[\x00-\x1f\x7f]/g, "").trim().normalize("NFC")).slice(0, 512).join("").trim();
+  return Array.from(query.replace(CONTROL_CHARS, "").trim().normalize("NFC")).slice(0, 512).join("").trim();
 }
 
 export const searchKey = ({ kind, id }: SearchId) => `${kind}:${id}`;

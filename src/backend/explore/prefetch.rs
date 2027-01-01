@@ -129,7 +129,7 @@ async fn fetch_root(
         _ = admission.cancel.cancelled() => return Vec::new(),
         _ = cancel.cancelled() => return Vec::new(),
         _ = app.stop.cancelled() => return Vec::new(),
-        result = fetch_feed_batch(app, category, &[], 0, account) => result,
+        result = fetch_feed_batch(app, category, &[], 0, account, Some("prefetch")) => result,
     };
     let Ok((items, total, next_offset, has_more)) = fetched else {
         return Vec::new();

@@ -192,6 +192,45 @@ fn serving_protocol_dispatch_works_outside_tokio_runtime() {
     assert_eq!(app.explore_artwork.serving.available_permits(), 8);
 }
 
+#[test]
+fn serving_protocol_queues_burst_above_permit_limit_without_429() {
+    let (_directory, app, source) = app();
+    let generated = set(60);
+    assert!(publish(&app, &source, &generated, 1, true));
+    let session = app.state().explore.artwork_session();
+    let descriptor = serving::descriptor(
+        &session,
+        0,
+        &source,
+        artwork_store::load(&app.storage, "account-a", &source).unwrap(),
+    );
+    let url = descriptor.variants[0].url.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..16 {
+        let tx = tx.clone();
+        serving::dispatch(
+            app.clone(),
+            Request::get(&url).body(vec![]).unwrap(),
+            move |response| {
+                let _ = tx.send(response.status());
+            },
+        );
+    }
+    drop(tx);
+    let statuses: Vec<_> = (0..16)
+        .map(|_| {
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("burst artwork response")
+        })
+        .collect();
+    assert!(
+        statuses.iter().all(|&status| status == StatusCode::OK),
+        "expected all 16 concurrent cover requests to succeed, got {statuses:?}"
+    );
+    tauri::async_runtime::block_on(app.shutdown());
+    assert_eq!(app.explore_artwork.serving.available_permits(), 8);
+}
+
 #[tokio::test]
 async fn publication_storage_failure_preserves_prior_set() {
     let (_directory, app, source) = app();

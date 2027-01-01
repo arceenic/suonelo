@@ -2,7 +2,8 @@ import { subscribeOwned } from "./desktop-subscription";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   Account, ApplicationLifecycle, AudioDeviceDto, AuthPhase, Bookmark, BookmarkScope, BookmarkSnapshot, Bootstrap,
-  CloseDecision, ConnectionLimit, Credentials, DataFolderMode, Destination, ExploreCategory,
+  CloseDecision, ConnectionLimit, Credentials, DataFolderMode, DebugLogExportCountDto, DebugLogExportFilter,
+  DebugLogExportResultDto, DebugLogStatusDto, Destination, ExploreCategory,
   ExploreArtwork, ExploreDetail, ExploreDetailRequest, ExploreFeed, ExploreFeedRequest, ExploreItemKind,
   ExploreSubmissionReport, ExploreSubmissionRequest, LargePlan, LinkFileInspection, LyricsPreview,
   MetadataField, PlayerEvent, PlayerGainAck, PlayerSnapshot, QueueEvent, QueueSnapshot, RecentSearch, SearchDetail,
@@ -106,6 +107,12 @@ export const desktop = {
   migrateTheme: (expectedRevision: number, legacyDark: boolean) =>
     invoke<Settings>("migrate_theme", { expectedRevision, legacyDark }),
   resetSettings: (expectedRevision: number) => invoke<Settings>("reset_settings", { expectedRevision }),
+  debugLogStatus: () => invoke<DebugLogStatusDto>("debug_log_status"),
+  countDebugLogExport: (filter: DebugLogExportFilter) =>
+    invoke<DebugLogExportCountDto>("debug_log_count_export", { filter }),
+  exportDebugLogs: (filter: DebugLogExportFilter, destinationPath: string) =>
+    invoke<DebugLogExportResultDto>("debug_log_export", { filter, destinationPath }),
+  clearDebugLogs: () => invoke<DebugLogStatusDto>("debug_log_clear"),
   metadataCatalog: () => invoke<MetadataField[]>("metadata_catalog"),
   previewOutput: (folder: string, filename: string, quality: number, safeMode?: boolean) =>
     invoke<{ path: string }>("preview_output", { template: { folder, filename }, quality, safeMode }),

@@ -30,6 +30,7 @@ pub(super) struct OpenTarget<'a> {
     pub bit_perfect: bool,
     pub origin: SourceOrigin,
     pub playing: bool,
+    pub is_fresh_start: bool,
 }
 impl<'a> OpenTarget<'a> {
     pub fn fresh(
@@ -45,6 +46,7 @@ impl<'a> OpenTarget<'a> {
             bit_perfect,
             origin: SourceOrigin::Frame(0),
             playing: true,
+            is_fresh_start: true,
         }
     }
 }

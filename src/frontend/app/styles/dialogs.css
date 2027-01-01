@@ -85,9 +85,8 @@ textarea {
   border: 2px solid var(--line);
   border-top-color: var(--highlight);
   border-radius: 50%;
-  animation: import-spin .8s linear infinite;
+  animation: suonelo-spin .8s linear infinite;
 }
-@keyframes import-spin { to { transform: rotate(360deg); } }
 .import-attached { padding: 14px; }
 .attachment-card {
   display: flex;

@@ -62,6 +62,7 @@ pub const SCHEMA_VERSION: u32 = 8;
 pub(crate) struct StartupStorage {
     pub(crate) storage: Storage,
     pub(crate) settings: Settings,
+    pub(crate) repaired_settings_fields: Vec<String>,
     pub(crate) bookmarks: BTreeMap<u64, Bookmark>,
     pub(crate) next_id: u64,
     pub(crate) has_pending_stages: bool,
@@ -136,7 +137,7 @@ impl Storage {
         let effective_policy = apply_journal_policy(&db, journal_policy)?;
         let fresh_db = ensure_schema(&mut db)?;
         crate::search::activity::load_clock(&db).map_err(AppError::database)?;
-        let settings = repair::load_and_repair_settings(&db)?;
+        let (settings, repaired_settings_fields) = repair::load_and_repair_settings(&db)?;
         let bookmarks = load_bookmarks(&db)?;
         let next_id = bookmarks.keys().next_back().map_or(1, |id| id + 1);
         let has_pending_stages = if fresh_db {
@@ -155,6 +156,7 @@ impl Storage {
         Ok(StartupStorage {
             storage,
             settings,
+            repaired_settings_fields,
             bookmarks,
             next_id,
             has_pending_stages,

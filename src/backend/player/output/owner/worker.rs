@@ -205,6 +205,8 @@ fn open(
         let accepted = AcceptedOutput {
             signal_path: opened.signal_path.clone(),
             volume_control: opened.volume_control.clone(),
+            initial_volume: opened.initial_volume,
+            external_volume: opened.external_volume.clone(),
             sink: OutputHandle {
                 tx: context.tx.clone(),
                 thread: thread::current(),

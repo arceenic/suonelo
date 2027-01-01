@@ -1,6 +1,7 @@
 use super::{AudioFrames, GainPolicy, PcmGain, PcmTarget, int_sample_to_f32, load_volume};
 use crate::player::dto::{PcmAlignment, PcmFormatDto, PcmRepresentation};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn target_for_format(format: &PcmFormatDto) -> Option<PcmTarget> {
     if format.representation == PcmRepresentation::Float {
         return (format.valid_bits == 32 && format.container_bits == 32)
@@ -106,6 +107,7 @@ fn write_i32_scaled(dst: &mut [u8], src: &[i32], bits: u8, target: PcmTarget, ga
     encode_i32_monomorphized(dst, src, target, quant);
 }
 
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub fn write_pcm_bytes(
     dst: &mut [u8],
     frames: AudioFrames<'_>,

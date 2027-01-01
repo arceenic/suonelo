@@ -3,7 +3,7 @@
 import { X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { desktop, errorMessage, type LocalTrackEntry, type LyricsPreview } from "@/lib/desktop";
-import { Modal } from "./dialogs";
+import { Modal } from "./ui/modal";
 import { LyricReader } from "./lyric-reader";
 import { Button } from "./ui/primitives";
 import { VeilBackground } from "./ui/veil-background";

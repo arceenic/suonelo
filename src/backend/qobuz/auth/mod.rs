@@ -264,6 +264,7 @@ impl QobuzClient {
             .map_err(|failure| validation_error(failure.error))?;
         let id = verified_account_id(&body)?;
         let summary = parse_session_summary(&body, credentials.transport, credentials.access_mode);
+        log_identity_verified(&self.debug_log, &body, credentials, &summary);
         Ok((id, summary))
     }
 
@@ -288,6 +289,71 @@ impl QobuzClient {
             Err(_) => Ok(Vec::new()),
         }
     }
+}
+
+fn log_identity_verified(
+    log: &crate::debug_log::DebugLog,
+    body: &serde_json::Value,
+    credentials: &Credentials,
+    summary: &SessionSummary,
+) {
+    use crate::debug_log::{DebugLogVerbosity, LogCategory, LogStatus};
+    if !log.allows(DebugLogVerbosity::Minimal) {
+        return;
+    }
+    let user = body.get("user").filter(|v| v.is_object()).unwrap_or(body);
+    let mut fields = serde_json::Map::new();
+    if let Some(email) = user.get("email").and_then(serde_json::Value::as_str) {
+        fields.insert(
+            "email".to_owned(),
+            serde_json::Value::String(email.to_owned()),
+        );
+    }
+    let account_name = user
+        .get("display_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            let first = user
+                .get("firstname")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let last = user
+                .get("lastname")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let combined = format!("{first} {last}").trim().to_owned();
+            (!combined.is_empty()).then_some(combined)
+        })
+        .or_else(|| {
+            user.get("login")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    if let Some(name) = account_name {
+        fields.insert("accountName".to_owned(), serde_json::Value::String(name));
+    }
+    if let Some(tier) = &summary.tier_label {
+        fields.insert(
+            "tierLabel".to_owned(),
+            serde_json::Value::String(tier.clone()),
+        );
+    }
+    fields.insert(
+        "accessMode".to_owned(),
+        serde_json::Value::String(format!("{:?}", credentials.access_mode).to_ascii_lowercase()),
+    );
+    if log.allows(DebugLogVerbosity::Verbose) {
+        fields.insert("response".to_owned(), body.clone());
+    }
+    log.record(
+        LogStatus::Info,
+        LogCategory::Login,
+        DebugLogVerbosity::Minimal,
+        "Qobuz account identity verified",
+        None,
+        Some(fields),
+    );
 }
 
 #[cfg(test)]

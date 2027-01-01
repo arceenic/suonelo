@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tauri::Manager;
 use tauri::http::{Request, Response, StatusCode};
@@ -115,24 +115,45 @@ pub(crate) fn respond(app: &Arc<App>, request: Request<Vec<u8>>) -> Response<Vec
         .expect("static response")
 }
 
+const SERVE_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) fn dispatch(
     app: Arc<App>,
     request: Request<Vec<u8>>,
     respond_with: impl FnOnce(Response<Vec<u8>>) + Send + 'static,
 ) {
-    let Ok(permit) = app.explore_artwork.serving.clone().try_acquire_owned() else {
-        respond_with(
-            Response::builder()
-                .status(StatusCode::TOO_MANY_REQUESTS)
-                .body(Vec::new())
-                .expect("static response"),
-        );
+    let semaphore = app.explore_artwork.serving.clone();
+    if let Ok(permit) = semaphore.clone().try_acquire_owned() {
+        let task_app = app.clone();
+        app.spawn_blocking_task(move || {
+            let _permit = permit;
+            respond_with(respond(&task_app, request));
+        });
         return;
-    };
-    let task_app = app.clone();
-    app.spawn_blocking_task(move || {
-        let _permit = permit;
-        respond_with(respond(&task_app, request));
+    }
+    let queue_app = app.clone();
+    app.spawn_task(async move {
+        let permit = tokio::select! {
+            biased;
+            _ = queue_app.stop.cancelled() => None,
+            acquired = tokio::time::timeout(SERVE_QUEUE_TIMEOUT, semaphore.acquire_owned()) => {
+                acquired.ok().and_then(Result::ok)
+            }
+        };
+        let Some(permit) = permit else {
+            respond_with(
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .body(Vec::new())
+                    .expect("static response"),
+            );
+            return;
+        };
+        let task_app = queue_app.clone();
+        queue_app.spawn_blocking_task(move || {
+            let _permit = permit;
+            respond_with(respond(&task_app, request));
+        });
     });
 }
 

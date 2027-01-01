@@ -143,16 +143,30 @@ impl App {
         let schedule_wake = Arc::new(tokio::sync::Notify::new());
         let (initial_storage, _) = watch::channel(pending_startup_custom.is_none());
         let resolved = resolve_mount_or_pending(&root, &local_root, mounted, fallback_readiness);
+        let debug_log = crate::debug_log::DebugLog::new();
+        super::mount_debug_log(
+            &debug_log,
+            &resolved.readiness,
+            crate::debug_log::DebugLogConfig {
+                enabled: resolved.settings.debug_logging_enabled,
+                verbosity: resolved.settings.debug_logging_verbosity,
+            },
+            &resolved.repaired_settings_fields,
+        );
+        let qobuz = qobuz.with_debug_log(debug_log.clone());
+        let media = resolved.media.with_debug_log(debug_log.clone());
+        let player = Arc::new(crate::player::Player::new_with_debug_log(debug_log.clone()));
         meter.set_wake(schedule_wake.clone());
-        Ok(Arc::new(Self {
+        let app = Arc::new(Self {
             root,
             local_root,
             storage: resolved.storage,
-            media: resolved.media,
+            media,
             qobuz,
+            debug_log,
             lyrics_preview: crate::lyrics_preview::LyricsPreviewCache::default(),
             explore_artwork: crate::explore::artwork::ArtworkService::default(),
-            player: Arc::new(crate::player::Player::new()),
+            player,
             lifecycle: Arc::new(crate::lifecycle::Lifecycle::default()),
             power: Mutex::new(None),
             tasks: TaskTracker::new(),
@@ -178,7 +192,34 @@ impl App {
                 resolved.readiness,
                 schedule_wake,
             )),
-        }))
+        });
+        let weak = Arc::downgrade(&app);
+        app.player
+            .set_pin_cleared_handler(Arc::new(move |cleared_id| {
+                if let Some(app) = weak.upgrade()
+                    && let Err(err) =
+                        crate::player::controls::clear_persisted_pinned_device(&app, cleared_id)
+                {
+                    app.debug_log.record(
+                        crate::debug_log::LogStatus::Warning,
+                        crate::debug_log::LogCategory::Settings,
+                        crate::debug_log::DebugLogVerbosity::Minimal,
+                        "Failed persisting Bluetooth output reset",
+                        Some(err.message),
+                        None,
+                    );
+                }
+            }));
+        let weak_meta = Arc::downgrade(&app);
+        app.player
+            .set_pin_metadata_handler(Arc::new(move |device_id, name, transport| {
+                if let Some(app) = weak_meta.upgrade() {
+                    let _ = crate::player::controls::sync_persisted_pinned_metadata(
+                        &app, device_id, name, transport,
+                    );
+                }
+            }));
+        Ok(app)
     }
 }
 
@@ -186,6 +227,7 @@ struct ResolvedMount {
     storage: Storage,
     media: Media,
     settings: Settings,
+    repaired_settings_fields: Vec<String>,
     bookmarks: BTreeMap<u64, crate::storage::Bookmark>,
     next_bookmark: u64,
     has_pending_stages: bool,
@@ -204,6 +246,7 @@ fn resolve_mount_or_pending(
             storage: m.storage,
             media: Media::new_lazy(m.db_path, root.to_owned()),
             settings: m.settings,
+            repaired_settings_fields: m.repaired_settings_fields,
             bookmarks: m.bookmarks,
             next_bookmark: m.next_bookmark,
             has_pending_stages: m.has_pending_stages,
@@ -214,6 +257,7 @@ fn resolve_mount_or_pending(
             storage: Storage::pending(),
             media: Media::new_lazy(local_root.join("data/suonelo.sqlite3"), root.to_owned()),
             settings: Settings::default(),
+            repaired_settings_fields: Vec::new(),
             bookmarks: BTreeMap::new(),
             next_bookmark: 1,
             has_pending_stages: false,

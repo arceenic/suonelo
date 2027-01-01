@@ -18,7 +18,8 @@ export const CoverArt = memo(function CoverArt({
   hires?: boolean;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
-  const [near, setNear] = useState(hires);
+  const externallyManaged = explicitArtwork !== undefined || hires;
+  const [near, setNear] = useState(externallyManaged);
   const [mounted, setMounted] = useState(true);
   const key = exploreArtworkKey(item.kind, item.id, hires);
   const subscribed = useSyncExternalStore(
@@ -27,29 +28,29 @@ export const CoverArt = memo(function CoverArt({
     () => undefined,
   );
   const artwork = explicitArtwork !== undefined ? explicitArtwork : subscribed;
-  const { image, failed } = useArtworkSlot(ref, artwork, `${item.kind}:${item.id}:${hires}`, mounted || hires);
+  const { image, failed, onImageError } = useArtworkSlot(ref, artwork, `${item.kind}:${item.id}:${hires}`, mounted || hires);
 
   useEffect(() => {
+    if (externallyManaged) return;
     const node = ref.current;
     if (!node) return;
     const stopNear = nearArtworkObserver.observe(node, isNear => {
       setNear(isNear);
       loadArtwork(item.kind, item.id, hires, isNear);
     });
-    const stopMount = hires
-      ? undefined
-      : mountedArtworkObserver.observe(node, isMounted => setMounted(isMounted));
+    const stopMount = mountedArtworkObserver.observe(node, isMounted => setMounted(isMounted));
     return () => {
       stopNear();
-      stopMount?.();
+      stopMount();
       loadArtwork(item.kind, item.id, hires, false);
     };
-  }, [hires, item.id, item.kind, loadArtwork]);
+  }, [externallyManaged, hires, item.id, item.kind, loadArtwork]);
 
-  const loading = near && !image && artwork !== null && !failed;
+  const isNear = externallyManaged || near;
+  const loading = isNear && !image && artwork !== null && !failed;
   return (
     <span ref={ref} className="explore-cover-art" data-loading={loading || undefined} aria-hidden>
-      {mounted && image ? <img src={image} alt="" loading="lazy" decoding="async" /> : !loading && near ? <Disc3 /> : null}
+      {mounted && image ? <img src={image} alt="" decoding="async" onError={onImageError} /> : !loading && isNear ? <Disc3 /> : null}
     </span>
   );
 });

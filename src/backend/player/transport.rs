@@ -1,11 +1,17 @@
 mod actions;
+mod log;
 mod model;
+mod notices;
 mod open_target;
 mod playback;
 mod seek;
 mod session;
 mod sleep;
 mod state;
+mod topology;
+mod topology_model;
+
+pub(super) use topology_model::should_reset_pin_on_disconnect;
 
 use super::decoder_owner::{DecoderInfo as PlayerDecoder, DecoderOwner};
 
@@ -35,7 +41,7 @@ struct Active {
     ledger: PresentationLedger,
     prepared: Option<Prepared>,
     track_start: u64,
-    recovery_attempted: bool,
+    last_logged_underruns: u64,
     preparation_attempted: bool,
     prepare_error: Option<String>,
 }
@@ -60,7 +66,11 @@ impl Owners {
     }
 }
 
-fn next_command(shared: &Shared, active: &Option<Active>) -> Option<super::QueuedCommand> {
+fn next_command(
+    shared: &Shared,
+    active: &Option<Active>,
+    grace_deadline: Option<Instant>,
+) -> Option<super::QueuedCommand> {
     loop {
         let mut q = shared.cmds.lock().expect("player cmds mutex poisoned");
         if let Some(cmd) = q.pop_front() {
@@ -73,6 +83,16 @@ fn next_command(shared: &Shared, active: &Option<Active>) -> Option<super::Queue
             .state
             == PlayerPlaybackState::Playing;
         if active.is_some() && is_playing {
+            return None;
+        }
+        if let Some(deadline) = grace_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let _ = shared
+                .wake
+                .wait_timeout(q, deadline.saturating_duration_since(now));
             return None;
         }
         let _guard = shared
@@ -110,19 +130,36 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
         ),
     };
     let mut active: Option<Active> = None;
+    let mut topo = topology::TopologyState::new();
     let mut last_tick = Instant::now();
     loop {
-        while let Some(cmd) = next_command(&shared, &active) {
+        while let Some(cmd) = next_command(&shared, &active, topo.next_grace_deadline()) {
+            if matches!(cmd.command, Cmd::DevicesChanged) {
+                topology::reconcile_devices_changed(&shared, &owner, &mut active, &mut topo);
+                continue;
+            }
             shared
                 .snapshot
                 .lock()
                 .expect("player snapshot mutex poisoned")
                 .command_id = cmd.id;
             if matches!(cmd.command, Cmd::Shutdown) {
+                topo.cancel_grace_and_reset_disconnected_bluetooth(&shared);
                 finish_shutdown(&shared, &owner, &mut active);
                 return;
             }
-            handle_cmd(&shared, &owner, &mut active, cmd.command, &mut last_tick);
+            handle_cmd(
+                &shared,
+                &owner,
+                &mut active,
+                &mut topo,
+                cmd.command,
+                &mut last_tick,
+            );
+        }
+        if topo.grace_expired() {
+            topology::handle_grace_expired(&shared, &owner, &mut active, &mut topo);
+            continue;
         }
         {
             let queued = shared.cmds.lock().expect("player cmds mutex poisoned");
@@ -135,12 +172,15 @@ pub(super) fn worker_loop(shared: Arc<Shared>) {
         if let Some(cur) = active.as_ref() {
             cur.opened.sink.wake();
         }
-        step_audio(&shared, &owner, &mut active, &mut last_tick);
+        step_audio(&shared, &owner, &mut active, &mut topo, &mut last_tick);
         let queued = shared.cmds.lock().expect("player cmds mutex poisoned");
         if queued.is_empty() {
-            let _ = shared
-                .wake
-                .wait_timeout(queued, std::time::Duration::from_millis(25));
+            let wait = topo
+                .next_grace_deadline()
+                .map_or(std::time::Duration::from_millis(25), |d| {
+                    d.saturating_duration_since(Instant::now())
+                });
+            let _ = shared.wake.wait_timeout(queued, wait);
         }
     }
 }

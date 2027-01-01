@@ -102,24 +102,58 @@ export function PlayerVolume({ volume, setVolume, mute, locked }: {
 
 interface PlayerToolsProps {
   host: HTMLElement | null; devices: AudioDeviceDto[]; refreshDevices: () => void;
-  device: string | null; bitPerfectRequested: boolean; signalPath: SignalPathDto;
+  device: string | null; deviceName?: string | null; pinnedDeviceAbsent?: boolean; pinnedDeviceReconnecting?: boolean;
+  bitPerfectRequested: boolean; signalPath: SignalPathDto;
   volume: number; setVolume: (vol: number, persist?: boolean) => void; toggleMute: () => void;
   setOutput: (device: string | null, bitPerfect: boolean) => void;
 }
 
 export function PlayerTools({
-  host, devices, refreshDevices, device, bitPerfectRequested, signalPath, volume, setVolume, toggleMute, setOutput,
+  host, devices, refreshDevices, device, deviceName, pinnedDeviceAbsent, pinnedDeviceReconnecting,
+  bitPerfectRequested, signalPath, volume, setVolume, toggleMute, setOutput,
 }: PlayerToolsProps) {
   const unityGain = signalPath.session?.unityGain ?? false;
+  const hardwareVolume = signalPath.session?.hardwareVolumeControl ?? false;
   const exclusiveActive = signalPath.session?.access === "exclusive";
+  const activeSessionDevice = signalPath.session?.deviceId
+    ? devices.find(item => item.id === signalPath.session?.deviceId)
+    : undefined;
+  const defaultDevice = devices.find(item => item.isDefault)
+    ?? (!device || pinnedDeviceAbsent ? activeSessionDevice : undefined);
+  const resolvedDevice = !device || pinnedDeviceAbsent
+    ? defaultDevice
+    : devices.find(item => item.id === device) ?? defaultDevice;
+  const exclusiveSupported = exclusiveActive
+    ? true
+    : devices.length === 0
+      ? true
+      : (resolvedDevice?.supportsExclusive ?? false);
+  const switchDescription = exclusiveSupported
+    ? "Send music directly to the audio device. Other apps may be silent while it’s in use."
+    : (() => {
+      const base = resolvedDevice?.exclusiveUnavailableReason
+        ?? "This audio device doesn’t support bit-perfect playback. Using shared mode.";
+      return bitPerfectRequested
+        ? `${base} Exclusive Mode is saved and will turn back on automatically for a supported device.`
+        : base;
+    })();
   const items = useMemo(() => {
     const list = [{ value: SYSTEM_DEFAULT, label: "System default" }, ...devices.map(item => ({ value: item.id, label: item.name }))];
-    if (device && !devices.some(item => item.id === device)) list.push({ value: device, label: device });
+    if (device && !devices.some(item => item.id === device)) list.push({ value: device, label: deviceName || "Pinned device" });
     return list;
-  }, [devices, device]);
-  const statusDetail = signalPath.fallbackReason ?? (exclusiveActive
-    ? `${signalModeLabel(signalPath)}. ${unityGain ? "Adjust volume on your audio device." : ""}`
-    : signalPath.session ? "Sound is mixed with other apps." : "Play a track to open the output.");
+  }, [devices, device, deviceName]);
+  const statusTitle = pinnedDeviceReconnecting ? "Output reconnecting"
+    : exclusiveActive ? "Exclusive output active"
+      : signalPath.session ? "Shared output active" : "Output inactive";
+  const statusDetail = pinnedDeviceReconnecting
+    ? `Reconnecting to ${deviceName || "pinned device"}…`
+    : signalPath.fallbackReason ?? (exclusiveActive
+      ? `${signalModeLabel(signalPath)}. ${hardwareVolume ? "Hardware DAC volume active." : unityGain ? "Adjust volume on your audio device." : ""}`
+      : signalPath.session
+        ? (signalPath.session.fallbackToSystemDefault
+          ? `${deviceName || "Pinned device"} disconnected. Playing on System default.`
+          : "Sound is mixed with other apps.")
+        : (!exclusiveSupported ? "Play a track to open the output in shared mode." : "Play a track to open the output."));
 
   return (
     <>
@@ -135,11 +169,11 @@ export function PlayerTools({
                 <Popover.Title className="player-output-title">Audio output</Popover.Title>
                 <AnimatedSelect label="Output device" value={device ?? SYSTEM_DEFAULT} items={items} modal={false}
                   change={next => setOutput(next === SYSTEM_DEFAULT ? null : next, bitPerfectRequested)} />
-                <SettingSwitch name="bitPerfect" label="Bit-perfect (Exclusive)"
-                  description="Send music directly to the audio device. Other apps may be silent while it’s in use."
-                  checked={bitPerfectRequested} change={checked => setOutput(device, checked)} />
+                <SettingSwitch name="bitPerfect" label="Bit-perfect (Exclusive)" description={switchDescription}
+                  checked={exclusiveSupported ? bitPerfectRequested : false} disabled={!exclusiveSupported}
+                  change={checked => setOutput(device, checked)} />
                 <p className="player-output-status" role="status">
-                  <strong>{exclusiveActive ? "Exclusive output active" : signalPath.session ? "Shared output active" : "Output inactive"}</strong>
+                  <strong>{statusTitle}</strong>
                   <span>{statusDetail}</span>
                 </p>
               </Popover.Popup>
@@ -147,7 +181,7 @@ export function PlayerTools({
           </Popover.Portal>
         )}
       </Popover.Root>
-      <PlayerVolume volume={Math.round(volume * 100)} setVolume={(pct, persist) => setVolume(pct / 100, persist)} mute={toggleMute} locked={unityGain} />
+      <PlayerVolume volume={Math.round(volume * 100)} setVolume={(pct, persist) => setVolume(pct / 100, persist)} mute={toggleMute} locked={unityGain && !hardwareVolume} />
     </>
   );
 }
@@ -222,7 +256,9 @@ function signalModeLabel(signalPath: SignalPathDto): string {
   if (!session) return "Output unknown";
   if (session.access === "shared") return "Shared";
   if (session.outcome === "exact" && session.acceptedFormat !== null && session.formatEvidence === "observed"
-    && session.decoderExactCapable && session.unityGain && session.processing.length === 0) return "Bit-perfect";
+    && session.unityGain && session.processing.length === 0) {
+    return session.decoderExactCapable ? "Bit-perfect" : "Exclusive";
+  }
   return session.outcome === "converted" ? "Converted exclusive" : "Exclusive, format unverified";
 }
 
@@ -238,23 +274,19 @@ export function formatSignalBadge(track: LocalTrackEntry, signalPath: SignalPath
 
 export function Signal({ track, signalPath }: { track: LocalTrackEntry; signalPath: SignalPathDto }) {
   const session = signalPath.session;
-  const output = session?.acceptedFormat;
   const source = track.isPreview ? "MP3 preview" : formatPcm(signalPath.bitDepth ?? track.bitDepth, signalPath.sampleRate ?? track.sampleRate);
-  const rows: [string, string][] = [["Source", source]];
-  if (!track.isPreview && signalPath.pcmBitrateKbps !== null) {
-    rows.push(["PCM bitrate", `${new Intl.NumberFormat().format(signalPath.pcmBitrateKbps)} kbps`]);
-  }
-  rows.push(["Stream", output ? formatPcm(output.validBits, output.sampleRate) : "Unknown"]);
-  if (session?.access === "shared") {
-    const engine = session.sharedEngineFormat;
-    rows.push(["Shared engine", engine ? formatPcm(engine.validBits, engine.sampleRate) : "Unknown"]);
-  }
-  const physical = session?.physicalFormat;
-  rows.push(["Device", physical ? formatPcm(physical.validBits, physical.sampleRate) : "Unknown"],
-    ["Path", signalModeLabel(signalPath)]);
+  const outputFormat = session?.physicalFormat ?? session?.acceptedFormat;
+  const output = outputFormat ? formatPcm(outputFormat.validBits, outputFormat.sampleRate) : "Unknown";
   return (
     <dl className="player-signal" aria-label="Audio format">
-      {rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+      <div>
+        <dt>Source</dt>
+        <dd>{source}</dd>
+      </div>
+      <div>
+        <dt>Output<span className="player-signal-mode">{signalModeLabel(signalPath)}</span></dt>
+        <dd>{output}</dd>
+      </div>
     </dl>
   );
 }

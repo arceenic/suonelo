@@ -30,6 +30,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub(crate) struct MountedStorage {
     pub storage: Storage,
     pub settings: Settings,
+    pub repaired_settings_fields: Vec<String>,
     pub bookmarks: BTreeMap<u64, Bookmark>,
     pub next_bookmark: u64,
     pub has_pending_stages: bool,
@@ -39,12 +40,40 @@ pub(crate) struct MountedStorage {
     pub policy: JournalPolicy,
 }
 
+pub(super) fn mount_debug_log(
+    debug_log: &crate::debug_log::DebugLog,
+    readiness: &StorageReadiness,
+    config: crate::debug_log::DebugLogConfig,
+    repaired_fields: &[String],
+) {
+    let StorageReadiness::Ready { data_dir, .. } = readiness else {
+        return;
+    };
+    debug_log.mount(data_dir.clone(), config);
+    if config.enabled && !repaired_fields.is_empty() {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "repairedFields".to_owned(),
+            serde_json::json!(repaired_fields),
+        );
+        debug_log.record(
+            crate::debug_log::LogStatus::Warning,
+            crate::debug_log::LogCategory::Settings,
+            crate::debug_log::DebugLogVerbosity::Minimal,
+            "Settings auto-repaired on startup",
+            Some(format!("Repaired fields: {}", repaired_fields.join(", "))),
+            Some(fields),
+        );
+    }
+}
+
 pub struct App {
     pub root: PathBuf,
     pub local_root: PathBuf,
     pub storage: Storage,
     pub media: Media,
     pub qobuz: QobuzClient,
+    pub(crate) debug_log: Arc<crate::debug_log::DebugLog>,
     pub lyrics_preview: crate::lyrics_preview::LyricsPreviewCache,
     pub(crate) explore_artwork: crate::explore::artwork::ArtworkService,
     pub player: Arc<crate::player::Player>,
@@ -135,7 +164,17 @@ impl App {
                     .expect("power registration mutex poisoned") = Some(registration);
                 eprintln!("System sleep/wake notifications registered.");
             }
-            Err(error) => eprintln!("System sleep/wake notifications unavailable: {error}"),
+            Err(error) => {
+                self.debug_log.record(
+                    crate::debug_log::LogStatus::Error,
+                    crate::debug_log::LogCategory::System,
+                    crate::debug_log::DebugLogVerbosity::Minimal,
+                    "Power notification registration failed",
+                    Some(error.clone()),
+                    None,
+                );
+                eprintln!("System sleep/wake notifications unavailable: {error}");
+            }
         }
     }
 
@@ -172,6 +211,12 @@ impl App {
             .retarget_storage(mounted.db_path, self.root.clone(), mounted.policy);
         self.startup_pending_stages
             .store(mounted.has_pending_stages, Ordering::Release);
+        let readiness = mounted.readiness.clone();
+        let repaired_fields = mounted.repaired_settings_fields;
+        let debug_config = crate::debug_log::DebugLogConfig {
+            enabled: mounted.settings.debug_logging_enabled,
+            verbosity: mounted.settings.debug_logging_verbosity,
+        };
         let old_lock = {
             let mut state = self.state();
             state
@@ -187,6 +232,8 @@ impl App {
             state.session_lock.replace(mounted.lock)
         };
         drop(old_lock);
+        mount_debug_log(&self.debug_log, &readiness, debug_config, &repaired_fields);
+        self.player.sync_mounted_settings(self);
     }
 
     pub(crate) fn apply_relocated_storage(
@@ -200,12 +247,18 @@ impl App {
         self.storage.mount(storage);
         self.media
             .retarget_storage(dest_db, self.root.clone(), policy);
-        let old_lock = {
+        let readiness_for_log = readiness.clone();
+        let (old_lock, debug_config) = {
             let mut state = self.state();
             state.readiness = readiness;
-            state.session_lock.replace(lock)
+            let cfg = crate::debug_log::DebugLogConfig {
+                enabled: state.settings.debug_logging_enabled,
+                verbosity: state.settings.debug_logging_verbosity,
+            };
+            (state.session_lock.replace(lock), cfg)
         };
         drop(old_lock);
+        mount_debug_log(&self.debug_log, &readiness_for_log, debug_config, &[]);
     }
 
     pub fn state(&self) -> MutexGuard<'_, AppState> {
@@ -391,6 +444,7 @@ impl App {
         if ready {
             self.cleanup_shutdown_stages().await;
         }
+        self.debug_log.flush_and_shutdown().await;
         let session_lock = self.state().session_lock.take();
         drop(session_lock);
     }

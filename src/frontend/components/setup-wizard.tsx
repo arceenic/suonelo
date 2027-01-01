@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from
 import { desktop, errorMessage, type Account, type Bootstrap, type DataFolderInfo } from "@/lib/desktop";
 import { AccountConnectForm, emptyAccountDraft, type AccountConnectFormProps, type AccountDraft } from "./account-connect-form";
 import { FolderFields, useFolderChoice } from "./data-folder-dialog";
-import { Modal } from "./dialogs";
+import { Modal } from "./ui/modal";
 import { SuoneloLogo } from "./SuoneloLogo";
 import { Button } from "./ui/primitives";
 import { Step, Stepper } from "./ui/stepper";

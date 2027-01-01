@@ -45,7 +45,7 @@ const PlaylistCard = memo(function PlaylistCard({
       <div className="playlist-card-overlay">
         <div className="playlist-card-row">
           <div className="playlist-card-meta">
-            <strong className="playlist-card-title">{item.title}</strong>
+            <strong className="playlist-card-title" title={item.title}>{item.title}</strong>
             {(tracks || minutes) && (
               <div className="playlist-card-stats">
                 {tracks && <span>{tracks}</span>}
@@ -81,18 +81,19 @@ const ExploreCard = memo(function ExploreCard({
   }
   const count = item.trackCount == null ? "" : `${item.trackCount} ${item.trackCount === 1 ? "track" : "tracks"}`;
   const byline = [item.byline, item.date?.slice(0, 4)].filter(Boolean).join(" · ");
+  const showEdition = Boolean(item.edition && !item.title.toLowerCase().includes(item.edition.toLowerCase()));
   return (
     <article className="search-row panel preview-release">
       <CoverDownload item={item} getArtwork={getArtwork} subscribeArtwork={subscribeArtwork}
         loadArtwork={loadArtwork} disabled={submitting} onDownload={onDownload} />
       <Button className="search-result-main" aria-label={`Open ${item.title}`} onClick={() => onOpen(item)} data-feature-id={item.id}>
         <span className="search-copy">
-          <strong>{item.title}</strong>
-          {byline && <small>{byline}</small>}
+          <strong title={item.title}>{item.title}</strong>
+          {byline && <small title={byline}>{byline}</small>}
           {count && <small className="search-meta">{count}</small>}
-          {(item.edition || (award && item.award)) && (
+          {(showEdition || (award && item.award)) && (
             <span className="explore-release-tags">
-              {item.edition && <span className="preview-badge">{item.edition}</span>}
+              {showEdition && <span className="preview-badge">{item.edition}</span>}
               {award && item.award && <span className="preview-badge">{item.award}</span>}
             </span>
           )}
@@ -138,8 +139,16 @@ export const Explore = memo(function Explore({
 }) {
   const explore = useExplore({ account, scrollPane, notify, beforeQueue, initialCategory });
   const sentinelRef = useRef<HTMLDivElement>(null);
-  const actionsRef = useRef({ openItem: explore.openItem, submit: explore.submit });
-  actionsRef.current = { openItem: explore.openItem, submit: explore.submit };
+  const actionsRef = useRef({
+    openItem: explore.openItem,
+    submit: explore.submit,
+    keepWarmViewport: explore.keepWarmViewport,
+  });
+  actionsRef.current = {
+    openItem: explore.openItem,
+    submit: explore.submit,
+    keepWarmViewport: explore.keepWarmViewport,
+  };
   const handleOpenItem = useCallback((item: ExploreItem) => actionsRef.current.openItem(item), []);
   const handleDownloadItem = useCallback((item: ExploreItem) => {
     void actionsRef.current.submit(item, "downloads", undefined, true);
@@ -173,7 +182,7 @@ export const Explore = memo(function Explore({
       const top = cards[0].getBoundingClientRect().top;
       const height = Math.max(1, (scrollPane.current?.clientHeight ?? window.innerHeight) - 100);
       const ids = cards.filter(card => card.getBoundingClientRect().top - top < height).map(card => card.dataset.featureId!);
-      explore.keepWarmViewport(ids);
+      actionsRef.current.keepWarmViewport(ids);
     };
     update(true);
     const observer = new ResizeObserver(() => update(false)); observer.observe(shelf);
@@ -228,9 +237,9 @@ export const Explore = memo(function Explore({
           <GenreFilter genres={explore.genres} labels={explore.genreLabels} selected={explore.selectedGenres}
             change={explore.changeGenres} open={explore.genresOpen} setOpen={explore.setGenresOpen}
             disabled={!explore.genres.length} portal={portal} />
-          <Button className="ghost preview-icon" aria-label="Refresh featured music"
+          <Button className="ghost preview-icon" aria-label="Refresh featured music" aria-busy={explore.refreshing}
             disabled={explore.refreshing || explore.loading} onClick={explore.refresh}>
-            <RotateCw className="icon" aria-hidden />
+            <RotateCw className={explore.refreshing ? "icon spin" : "icon"} aria-hidden />
           </Button>
         </div>
       </div>
@@ -239,7 +248,7 @@ export const Explore = memo(function Explore({
           <p>{explore.error}</p>
           <Button onClick={explore.refresh}>Retry</Button>
         </div>
-      ) : explore.refreshing || (explore.loading && !explore.feed) ? (
+      ) : explore.refreshing || !explore.feed ? (
         <ExploreSkeletonGrid category={explore.category}
           label={explore.refreshing ? "Refreshing featured music…" : "Loading featured music…"} />
       ) : items.length ? (

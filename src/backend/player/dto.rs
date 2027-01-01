@@ -1,5 +1,51 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTransportKind {
+    #[default]
+    Unknown,
+    Wired,
+    Bluetooth,
+    AirPlay,
+    Virtual,
+    SystemMixer,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BluetoothCodec {
+    #[default]
+    Unknown,
+    Sbc,
+    Aac,
+    Aptx,
+    AptxHd,
+    AptxLossless,
+    Ldac,
+    Lc3,
+}
+
+impl BluetoothCodec {
+    /// Fail-safe rule: only positively confirmed lossless Bluetooth codecs unlock Exclusive Mode.
+    pub const fn supports_bit_perfect(self) -> bool {
+        matches!(self, Self::AptxLossless)
+    }
+
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => None,
+            Self::Sbc => Some("SBC"),
+            Self::Aac => Some("AAC"),
+            Self::Aptx => Some("aptX"),
+            Self::AptxHd => Some("aptX HD"),
+            Self::AptxLossless => Some("aptX Lossless"),
+            Self::Ldac => Some("LDAC"),
+            Self::Lc3 => Some("LC3"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDeviceDto {
@@ -7,6 +53,10 @@ pub struct AudioDeviceDto {
     pub name: String,
     pub is_default: bool,
     pub supports_exclusive: bool,
+    pub transport_kind: AudioTransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluetooth_codec: Option<BluetoothCodec>,
+    pub exclusive_unavailable_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,6 +155,10 @@ pub struct OutputSessionDto {
     pub processing: Vec<String>,
     pub decoder_exact_capable: bool,
     pub unity_gain: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hardware_volume_control: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_to_system_default: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -182,6 +236,14 @@ pub struct PlayerSnapshot {
     pub duration_ms: u64,
     pub volume: f32,
     pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip)]
+    pub(crate) pinned_device_transport: Option<AudioTransportKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned_device_absent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned_device_reconnecting: bool,
     pub bit_perfect_requested: bool,
     pub signal_path: SignalPathDto,
     pub error: Option<String>,
@@ -203,6 +265,10 @@ impl Default for PlayerSnapshot {
             duration_ms: 0,
             volume: 0.7,
             device: None,
+            device_name: None,
+            pinned_device_transport: None,
+            pinned_device_absent: false,
+            pinned_device_reconnecting: false,
             bit_perfect_requested: false,
             signal_path: SignalPathDto::default(),
             error: None,
@@ -241,11 +307,30 @@ pub struct PlayerCheckpoint {
     pub bit_perfect_requested: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerNoticeKind {
+    FallbackShared,
+    PinnedDisconnectedToDefault,
+    PinnedReconnected,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerNotice {
+    pub id: u64,
+    pub kind: PlayerNoticeKind,
+    pub dedupe_key: String,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum PlayerEvent {
     Snapshot(Box<PlayerSnapshot>),
     Tick(PlayerTick),
+    DevicesChanged(Vec<AudioDeviceDto>),
+    Notice(PlayerNotice),
 }
 
 impl PlayerSnapshot {

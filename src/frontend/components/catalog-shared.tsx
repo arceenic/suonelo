@@ -1,12 +1,13 @@
 import { ArrowLeft, ArrowRight, Bookmark, Disc3, Download, Music } from "lucide-react";
-import { useEffect, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from "react";
+import { memo, useEffect, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from "react";
 import { desktop, type Destination, type SearchId, type SearchRow } from "@/lib/desktop";
 import { nearArtworkObserver } from "@/lib/explore-observers";
 import { Button } from "./ui/primitives";
 
 const rowKey = ({ kind, id }: SearchId) => `${kind}:${id}`;
+const WHITESPACE = /\s+/;
 
-export function Artwork({ row, generation }: { row: SearchRow; generation: number }) {
+export const Artwork = memo(function Artwork({ row, generation }: { row: SearchRow; generation: number }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [image, setImage] = useState<string | null | undefined>(undefined);
   const [near, setNear] = useState(false);
@@ -34,13 +35,13 @@ export function Artwork({ row, generation }: { row: SearchRow; generation: numbe
   return (
     <span className="search-art" data-loading={loading || undefined} ref={ref} aria-hidden>
       {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : loading ? null : row.key.kind === "artist"
-        ? <span className="search-initials">{row.title.split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("")}</span>
+        ? <span className="search-initials">{row.title.split(WHITESPACE).slice(0, 2).map(word => Array.from(word)[0]).join("")}</span>
         : <Disc3 />}
     </span>
   );
-}
+});
 
-export function Quality({ row }: { row: SearchRow }) {
+export const Quality = memo(function Quality({ row }: { row: SearchRow }) {
   const specs = [row.bitDepth ? `${row.bitDepth}-bit` : null, row.sampleRate ? `${row.sampleRate} kHz` : null].filter(Boolean).join(" / ");
   if (!specs && !row.hires && !row.explicit) return null;
   return (
@@ -54,9 +55,9 @@ export function Quality({ row }: { row: SearchRow }) {
       )}
     </span>
   );
-}
+});
 
-export function Checkbox({ label, checked, mixed, disabled, change }: {
+function Checkbox({ label, checked, mixed, disabled, change }: {
   label: string; checked: boolean; mixed?: boolean; disabled?: boolean; change: (event: ChangeEvent<HTMLInputElement>) => void;
 }) {
   const ref = useRef<HTMLInputElement>(null);
@@ -64,7 +65,7 @@ export function Checkbox({ label, checked, mixed, disabled, change }: {
   return <input ref={ref} type="checkbox" aria-label={label} checked={checked} disabled={disabled} onChange={change} />;
 }
 
-export function ResultRow({
+export const ResultRow = memo(function ResultRow({
   row, generation, checked, disabled, numbered, genre, previewOnly, toggle, open,
 }: {
   row: SearchRow; generation: number; checked: boolean; disabled: boolean; numbered: boolean; genre?: string;
@@ -106,7 +107,7 @@ export function ResultRow({
       )}
     </li>
   );
-}
+});
 
 export function CatalogDetailHeader({
   row, generation, label, back, backDisabled, actions, trailingActions, artwork, supportingText, titleRef,

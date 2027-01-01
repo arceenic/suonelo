@@ -1,7 +1,11 @@
 use super::{
-    EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput, OutputRequest, signal_path,
+    EXCLUSIVE_FALLBACK_REASON, LOSSY_SHARED_REASON, OpenedOutput, OutputRequest,
+    classify::{DeviceCapability, bluetooth_unavailable_reason, classify_linux_shared_mixer},
+    signal_path,
 };
-use crate::player::dto::{AudioDeviceDto, PcmFormatDto, SignalPathMode};
+use crate::player::dto::{
+    AudioDeviceDto, AudioTransportKind, BluetoothCodec, PcmFormatDto, SignalPathMode,
+};
 use crate::player::output::negotiation::{RankKey, rank_with_source};
 use alsa::Direction;
 use alsa::ctl::{Ctl, DeviceIter};
@@ -9,6 +13,7 @@ use alsa::device_name::HintIter;
 use alsa::pcm::{Format, PCM};
 use std::collections::HashSet;
 
+mod bluetooth;
 mod formats;
 mod render;
 mod sink;
@@ -25,6 +30,8 @@ fn push_unique(out: &mut Vec<AudioDeviceDto>, seen: &mut HashSet<String>, dto: A
 }
 
 pub fn list_audio_devices() -> Result<Vec<AudioDeviceDto>, String> {
+    let active_bt = bluetooth::active_bluez_a2dp_codec();
+    let mixer_cap = classify_linux_shared_mixer(active_bt);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     push_unique(
@@ -34,21 +41,25 @@ pub fn list_audio_devices() -> Result<Vec<AudioDeviceDto>, String> {
             id: "default".into(),
             name: "System Default (ALSA)".into(),
             is_default: true,
-            supports_exclusive: false,
+            supports_exclusive: mixer_cap.supports_exclusive,
+            transport_kind: mixer_cap.transport_kind,
+            bluetooth_codec: mixer_cap.bluetooth_codec,
+            exclusive_unavailable_reason: mixer_cap.exclusive_unavailable_reason.clone(),
         },
     );
     append_card_devices(&mut out, &mut seen);
-    append_hint_devices(&mut out, &mut seen);
+    append_hint_devices(&mut out, &mut seen, active_bt, &mixer_cap);
     Ok(out)
 }
 
 fn append_card_devices(out: &mut Vec<AudioDeviceDto>, seen: &mut HashSet<String>) {
-    let Ok(cards) =
-        std::panic::catch_unwind(|| alsa::card::Iter::new().flatten().collect::<Vec<_>>())
-    else {
-        return;
-    };
-    for card in cards {
+    for card in alsa::card::Iter::new().flatten() {
+        let card_is_bt = bluetooth::card_is_bluetooth_sysfs(card.get_index());
+        let cap = if card_is_bt {
+            DeviceCapability::bluetooth_shared(BluetoothCodec::Unknown)
+        } else {
+            DeviceCapability::exclusive(AudioTransportKind::Wired)
+        };
         let Ok(ctl) = Ctl::from_card(&card, false) else {
             continue;
         };
@@ -83,14 +94,22 @@ fn append_card_devices(out: &mut Vec<AudioDeviceDto>, seen: &mut HashSet<String>
                     id,
                     name,
                     is_default: false,
-                    supports_exclusive: true,
+                    supports_exclusive: cap.supports_exclusive,
+                    transport_kind: cap.transport_kind,
+                    bluetooth_codec: cap.bluetooth_codec,
+                    exclusive_unavailable_reason: cap.exclusive_unavailable_reason.clone(),
                 },
             );
         }
     }
 }
 
-fn append_hint_devices(out: &mut Vec<AudioDeviceDto>, seen: &mut HashSet<String>) {
+fn append_hint_devices(
+    out: &mut Vec<AudioDeviceDto>,
+    seen: &mut HashSet<String>,
+    active_bt: Option<BluetoothCodec>,
+    mixer_cap: &DeviceCapability,
+) {
     let Ok(hints) = HintIter::new_str(None, "pcm") else {
         return;
     };
@@ -110,11 +129,25 @@ fn append_hint_devices(out: &mut Vec<AudioDeviceDto>, seen: &mut HashSet<String>
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| id.clone());
+        let cap = if id.starts_with("bluealsa:") {
+            DeviceCapability::bluetooth_shared(active_bt.unwrap_or(BluetoothCodec::Unknown))
+        } else if is_direct_hardware(&id) {
+            if bluetooth::device_id_is_bluetooth_sysfs(&id) {
+                DeviceCapability::bluetooth_shared(BluetoothCodec::Unknown)
+            } else {
+                DeviceCapability::exclusive(AudioTransportKind::Wired)
+            }
+        } else {
+            mixer_cap.clone()
+        };
         push_unique(
             out,
             seen,
             AudioDeviceDto {
-                supports_exclusive: is_direct_hardware(&id),
+                supports_exclusive: cap.supports_exclusive,
+                transport_kind: cap.transport_kind,
+                bluetooth_codec: cap.bluetooth_codec,
+                exclusive_unavailable_reason: cap.exclusive_unavailable_reason,
                 id,
                 name,
                 is_default: false,
@@ -124,7 +157,10 @@ fn append_hint_devices(out: &mut Vec<AudioDeviceDto>, seen: &mut HashSet<String>
 }
 
 fn is_allowed_hint(id: &str) -> bool {
-    id.starts_with("iec958:") || id.starts_with("hdmi:") || matches!(id, "pipewire" | "pulse")
+    id.starts_with("iec958:")
+        || id.starts_with("hdmi:")
+        || id.starts_with("bluealsa:")
+        || matches!(id, "pipewire" | "pulse")
 }
 
 fn open_candidate(
@@ -161,6 +197,8 @@ fn open_candidate(
         sink,
         signal_path: path,
         volume_control: None,
+        initial_volume: None,
+        external_volume: None,
     })
 }
 
@@ -232,14 +270,33 @@ fn open_shared(
 
 pub fn open_output(req: &OutputRequest) -> Result<OpenedOutput, String> {
     if req.bit_perfect && req.is_lossless {
-        let error = if let Some(dev) = req.device_id.as_deref().filter(|id| is_direct_hardware(id))
-        {
-            match open_exclusive(dev, req) {
-                Ok(opened) => return Ok(opened),
-                Err(error) => error,
-            }
-        } else {
-            "Select a direct ALSA hardware endpoint for exclusive access.".into()
+        let dev_id = req.device_id.as_deref().filter(|id| !id.is_empty());
+        if dev_id.is_some_and(|id| id.starts_with("bluealsa:")) {
+            let codec = bluetooth::active_bluez_a2dp_codec().unwrap_or(BluetoothCodec::Unknown);
+            return open_shared(
+                req,
+                SignalPathMode::FallbackShared,
+                Some(bluetooth_unavailable_reason(codec)),
+            );
+        }
+        let Some(dev) = dev_id.filter(|id| is_direct_hardware(id)) else {
+            let cap = classify_linux_shared_mixer(bluetooth::active_bluez_a2dp_codec());
+            return open_shared(
+                req,
+                SignalPathMode::FallbackShared,
+                cap.exclusive_unavailable_reason,
+            );
+        };
+        if bluetooth::device_id_is_bluetooth_sysfs(dev) {
+            return open_shared(
+                req,
+                SignalPathMode::FallbackShared,
+                Some(bluetooth_unavailable_reason(BluetoothCodec::Unknown)),
+            );
+        }
+        let error = match open_exclusive(dev, req) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => error,
         };
         return open_shared(
             req,

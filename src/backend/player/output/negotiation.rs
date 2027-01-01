@@ -17,6 +17,7 @@ pub(super) fn rank(req: &OutputRequest, format: &PcmFormatDto) -> RankKey {
 }
 
 /// Pre-sourced variant for sorting many candidates without re-allocating channel layouts.
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub(super) fn rank_with_source(
     req: &OutputRequest,
     source: &PcmFormatDto,
@@ -53,29 +54,38 @@ pub(super) fn rank_with_source(
     )
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn is_unchanged_pcm(
-    req: &OutputRequest,
-    source: &PcmFormatDto,
-    format: &PcmFormatDto,
-) -> bool {
-    let exact_capable = req.is_lossless && !req.is_preview && req.bits_per_sample <= 24;
-    exact_capable
-        && format.sample_rate == source.sample_rate
-        && format.channels == source.channels
-        && format.valid_bits >= req.bits_per_sample
-        && format.representation == PcmRepresentation::SignedInteger
+fn format_carries_source_bits(req: &OutputRequest, format: &PcmFormatDto) -> bool {
+    match format.representation {
+        PcmRepresentation::SignedInteger => format.valid_bits >= req.bits_per_sample,
+        // IEEE-754 float32 carries 16-bit and 24-bit signed integers with zero rounding error.
+        PcmRepresentation::Float => format.valid_bits >= 32 && req.bits_per_sample <= 24,
+    }
+}
+
+fn channels_compatible(source: &PcmFormatDto, target: &PcmFormatDto) -> bool {
+    source.channels == target.channels || (source.channels == 1 && target.channels == 2)
 }
 
 fn matching_layout(source: &PcmFormatDto, target: &PcmFormatDto) -> bool {
-    source.channels == target.channels
-        && source.layout_evidence != FormatEvidence::Unknown
-        && target.layout_evidence != FormatEvidence::Unknown
-        && source.channel_layout.is_some()
-        && source.channel_layout == target.channel_layout
+    if source.layout_evidence == FormatEvidence::Unknown
+        || target.layout_evidence == FormatEvidence::Unknown
+        || source.channel_layout.is_none()
+    {
+        return false;
+    }
+    if source.channels == target.channels {
+        return source.channel_layout == target.channel_layout;
+    }
+    // Mono duplicated unchanged (L == R) onto a stereo output stream.
+    source.channels == 1
+        && target.channels == 2
+        && target
+            .channel_layout
+            .as_deref()
+            .is_some_and(|l| l == ["front_left", "front_right"])
 }
 
-pub(super) fn accepted(
+pub(in crate::player) fn accepted(
     path: &mut SignalPathDto,
     req: &OutputRequest,
     device: String,
@@ -88,9 +98,8 @@ pub(super) fn accepted(
     let source = super::source_format(req);
     let unchanged = session.decoder_exact_capable
         && format.sample_rate == source.sample_rate
-        && format.channels == source.channels
-        && format.valid_bits >= req.bits_per_sample
-        && format.representation == PcmRepresentation::SignedInteger;
+        && channels_compatible(&source, &format)
+        && format_carries_source_bits(req, &format);
     let exact = unchanged && matching_layout(&source, &format);
     if session.access == OutputAccess::Exclusive {
         apply_exclusive_outcome(&mut path.mode, session, req, &format, unchanged, exact);
@@ -135,6 +144,7 @@ fn apply_exclusive_outcome(
     }
 }
 
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub(super) fn integer_format(
     rate: u32,
     channels: u16,

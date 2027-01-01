@@ -1,4 +1,5 @@
 use crate::{
+    debug_log::DebugLogVerbosity,
     error::{AppError, Result},
     locations::SavedLocation,
     media::OutputOptions,
@@ -45,8 +46,16 @@ pub struct Settings {
     pub confirm_exit_on_pending: bool,
     #[serde(default)]
     pub prefetch_explore: bool,
+    #[serde(default)]
+    pub debug_logging_enabled: bool,
+    #[serde(default)]
+    pub debug_logging_verbosity: DebugLogVerbosity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_output_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_device_transport: Option<crate::player::dto::AudioTransportKind>,
     pub bit_perfect_mode: bool,
     #[serde(default = "default_player_volume")]
     pub player_volume: f32,
@@ -68,7 +77,11 @@ impl Default for Settings {
             default_home: DefaultHome::Downloads,
             confirm_exit_on_pending: true,
             prefetch_explore: false,
+            debug_logging_enabled: false,
+            debug_logging_verbosity: DebugLogVerbosity::Minimal,
             audio_output_device: None,
+            audio_output_device_name: None,
+            audio_output_device_transport: None,
             bit_perfect_mode: false,
             player_volume: default_player_volume(),
         }
@@ -154,7 +167,11 @@ pub struct SettingsDto {
     default_home: DefaultHome,
     confirm_exit_on_pending: bool,
     prefetch_explore: bool,
+    debug_logging_enabled: bool,
+    debug_logging_verbosity: DebugLogVerbosity,
     audio_output_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_output_device_name: Option<String>,
     bit_perfect_mode: bool,
     player_volume: f32,
 }
@@ -180,7 +197,10 @@ impl Settings {
             default_home: self.default_home,
             confirm_exit_on_pending: self.confirm_exit_on_pending,
             prefetch_explore: self.prefetch_explore,
+            debug_logging_enabled: self.debug_logging_enabled,
+            debug_logging_verbosity: self.debug_logging_verbosity,
             audio_output_device: self.audio_output_device.clone(),
+            audio_output_device_name: self.audio_output_device_name.clone(),
             bit_perfect_mode: self.bit_perfect_mode,
             player_volume: self.player_volume,
         }

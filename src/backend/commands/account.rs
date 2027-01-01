@@ -44,6 +44,14 @@ pub async fn retry_vault_access(
         ));
     }
     app.restore_linux_vault(true).await?;
+    app.debug_log.record(
+        crate::debug_log::LogStatus::Info,
+        crate::debug_log::LogCategory::Login,
+        crate::debug_log::DebugLogVerbosity::Standard,
+        "Retried Linux keyring vault access",
+        None,
+        None,
+    );
     Ok(app.state().account_status())
 }
 
@@ -106,5 +114,14 @@ pub fn cancel_account_validation(app: Managed<'_>, attempt: String) {
 
 #[tauri::command]
 pub fn retry_connection(app: Managed<'_>) -> Result<()> {
-    app.retry_connection()
+    app.retry_connection()?;
+    app.debug_log.record(
+        crate::debug_log::LogStatus::Info,
+        crate::debug_log::LogCategory::Login,
+        crate::debug_log::DebugLogVerbosity::Minimal,
+        "Retried Qobuz connection",
+        None,
+        None,
+    );
+    Ok(())
 }

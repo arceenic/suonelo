@@ -10,6 +10,8 @@ const badges = [
   "artist", "album artist", "track title", "track number", "year", "album name",
   "album id", "target quality", "bit depth", "sampling rate", "genre", "disc number",
 ];
+const badgeSet = new Set(badges);
+const TEMPLATE_TOKEN_PATTERN = /\[[^\[\]]*%[^%]+%[^\[\]]*\]|%[^%]+%/g;
 type FieldName = "folderTemplate" | "filenameTemplate";
 
 function MetadataBadge({ badge, insert }: { badge: string; insert: () => void }) {
@@ -17,7 +19,6 @@ function MetadataBadge({ badge, insert }: { badge: string; insert: () => void })
   return (
     <Button
       ref={setNodeRef}
-      className="relative touch-none"
       data-metadata-badge
       data-dragging={isDragging || undefined}
       style={transform ? { zIndex: 1, transform: `translate(${transform.x}px, ${transform.y}px)` } : undefined}
@@ -104,7 +105,7 @@ export function OutputSettings({ settings, patch, notify }: {
     const input = event.currentTarget;
     const start = input.selectionStart ?? 0;
     const end = input.selectionEnd ?? start;
-    const tokens = [...input.value.matchAll(/\[[^\[\]]*%[^%]+%[^\[\]]*\]|%[^%]+%/g)];
+    const tokens = [...input.value.matchAll(TEMPLATE_TOKEN_PATTERN)];
     const index = tokens.findIndex(token => token.index <= start && token.index + token[0].length >= end);
     if (index < 0) return;
     const nextIndex = index + (event.key === "ArrowLeft" ? -1 : 1);
@@ -164,7 +165,7 @@ export function OutputSettings({ settings, patch, notify }: {
         onDragEnd={({ active, over }) => {
           const field = over?.id;
           if ((field === "folderTemplate" || field === "filenameTemplate") &&
-              typeof active.id === "string" && badges.includes(active.id)) {
+              typeof active.id === "string" && badgeSet.has(active.id)) {
             replaceSelection(field, `%${active.id}%`);
           }
         }}

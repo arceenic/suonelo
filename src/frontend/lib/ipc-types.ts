@@ -6,6 +6,37 @@ export type DataFolderMode = "appdata" | "custom" | "legacy_portable";
 export type DataFolderStatus = "ready" | "needs_setup" | "offline";
 export type ConnectionLimit = "auto" | "unlimited" | 1 | 2 | 4 | 8 | 16 | 32;
 export type Theme = "Suonelo" | "Vercel" | "Spotify" | "Material Design" | "Claymorphism" | "Violet";
+export type DebugLogVerbosity = "minimal" | "standard" | "verbose";
+export type DateRangePreset = "all_time" | "last24_hours" | "last7_days" | "last30_days" | "custom";
+
+export interface DebugLogExportFilter {
+  preset: DateRangePreset;
+  startTsMs: number | null;
+  endTsMs: number | null;
+  includeInfo: boolean;
+  includeWarning: boolean;
+  includeError: boolean;
+}
+
+export interface DebugLogStatusDto {
+  hasEntries: boolean;
+  entryCount: number;
+  masterBytes: number;
+  backupCount: number;
+  lastWriteError: string | null;
+}
+
+export interface DebugLogExportCountDto {
+  matchingCount: number;
+  totalCount: number;
+  skippedCorruptLines: number;
+}
+
+export interface DebugLogExportResultDto {
+  exportedCount: number;
+  bytesWritten: number;
+  path: string;
+}
 
 export interface DataFolderInfo {
   status: DataFolderStatus;
@@ -52,7 +83,10 @@ export interface Settings {
   defaultHome: DefaultHome;
   confirmExitOnPending: boolean;
   prefetchExplore: boolean;
+  debugLoggingEnabled: boolean;
+  debugLoggingVerbosity: DebugLogVerbosity;
   audioOutputDevice: string | null;
+  audioOutputDeviceName?: string | null;
   bitPerfectMode: boolean;
   playerVolume: number;
 }
@@ -447,11 +481,32 @@ export interface SearchSuggestion {
   kind: SuggestionKind;
 }
 
+export type AudioTransportKind =
+  | "unknown"
+  | "wired"
+  | "bluetooth"
+  | "air_play"
+  | "virtual"
+  | "system_mixer";
+
+export type BluetoothCodec =
+  | "unknown"
+  | "sbc"
+  | "aac"
+  | "aptx"
+  | "aptx_hd"
+  | "aptx_lossless"
+  | "ldac"
+  | "lc3";
+
 export interface AudioDeviceDto {
   id: string;
   name: string;
   isDefault: boolean;
   supportsExclusive: boolean;
+  transportKind: AudioTransportKind;
+  bluetoothCodec?: BluetoothCodec | null;
+  exclusiveUnavailableReason: string | null;
 }
 
 export interface LocalTrackEntry {
@@ -480,7 +535,7 @@ export interface OutputSessionDto {
   access: "shared" | "exclusive"; outcome: "exact" | "converted" | "shared" | "unverified";
   acceptedFormat: PcmFormatDto | null; formatEvidence: FormatEvidence; processing: string[];
   formatScope: "client_stream"; sharedEngineFormat: PcmFormatDto | null; physicalFormat: PcmFormatDto | null;
-  decoderExactCapable: boolean; unityGain: boolean;
+  decoderExactCapable: boolean; unityGain: boolean; hardwareVolumeControl?: boolean; fallbackToSystemDefault?: boolean;
 }
 export interface PresentationClockDto {
   quality: "device" | "rendered_minus_queue" | "estimated" | "unknown";
@@ -490,10 +545,6 @@ export interface PresentationClockDto {
 export interface PlayerTrackIdentity { jobId: number; fileId: number }
 export interface PlayerGainAck {
   generation: number; track: PlayerTrackIdentity | null; sessionId: number | null; volume: number; effectiveGain: number;
-}
-export interface PlayerCheckpoint {
-  generation: number; track: PlayerTrackIdentity | null; positionMs: number; clock: PresentationClockDto;
-  device: string | null; bitPerfectRequested: boolean;
 }
 
 export interface SignalPathDto {
@@ -521,6 +572,9 @@ export interface PlayerSnapshot {
   durationMs: number;
   volume: number;
   device: string | null;
+  deviceName?: string | null;
+  pinnedDeviceAbsent?: boolean;
+  pinnedDeviceReconnecting?: boolean;
   bitPerfectRequested: boolean;
   signalPath: SignalPathDto;
   error: string | null;
@@ -534,6 +588,20 @@ export interface PlayerTick {
   positionMs: number;
 }
 
+export type PlayerNoticeKind =
+  | "fallback_shared"
+  | "pinned_disconnected_to_default"
+  | "pinned_reconnected";
+
+export interface PlayerNotice {
+  id: number;
+  kind: PlayerNoticeKind;
+  dedupeKey: string;
+  message: string;
+}
+
 export type PlayerEvent =
   | { kind: "snapshot"; data: PlayerSnapshot }
-  | { kind: "tick"; data: PlayerTick };
+  | { kind: "tick"; data: PlayerTick }
+  | { kind: "devicesChanged"; data: AudioDeviceDto[] }
+  | { kind: "notice"; data: PlayerNotice };

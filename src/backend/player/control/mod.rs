@@ -19,6 +19,7 @@ mod sys {
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
 /// Level-triggered cancellation plus monotonic epoch. Arming is serialized with admission.
@@ -60,6 +61,7 @@ impl ControlSignal {
         self.sys.reset();
     }
 
+    #[cfg(any(windows, test))]
     pub fn wait(&self, duration: Duration) {
         let guard = self.gate.lock().expect("control signal mutex poisoned");
         if !self.cancelled.load(Ordering::Acquire) {
@@ -79,7 +81,7 @@ impl ControlSignal {
     }
 
     /// Nonblocking pipe write: suitable for realtime audio callbacks.
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     pub fn signal_render(&self) {
         self.sys.signal();
     }

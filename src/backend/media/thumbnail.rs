@@ -320,12 +320,18 @@ impl Media {
             if self.thumbnails.is_cooling_down(&host) {
                 return None;
             }
-            let response = client
+            let response = match client
                 .get(url.clone())
                 .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .send()
                 .await
-                .ok()?;
+            {
+                Ok(resp) => resp,
+                Err(_) => {
+                    log_thumbnail_warn(&self.debug_log, &url, "Thumbnail fetch failed");
+                    return None;
+                }
+            };
             if response.status().is_redirection() {
                 let location = response
                     .headers()
@@ -341,6 +347,7 @@ impl Media {
                 continue;
             }
             if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                log_thumbnail_warn(&self.debug_log, &url, "Thumbnail host rate-limited (429)");
                 let explicit_delay =
                     parse_retry_after(crate::recovery::retry_after_header(response.headers()));
                 if !retried_429
@@ -358,12 +365,33 @@ impl Media {
                 return None;
             }
             if response.status() != StatusCode::OK {
+                log_thumbnail_warn(&self.debug_log, &url, "Thumbnail HTTP error");
                 return None;
             }
             return read_bounded_image_body(response, max_bytes).await;
         }
         None
     }
+}
+
+fn log_thumbnail_warn(log: &crate::debug_log::DebugLog, url: &Url, action: &str) {
+    use crate::debug_log::{DebugLogVerbosity, LogCategory, LogStatus, redact};
+    if !log.allows(DebugLogVerbosity::Standard) {
+        return;
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "url".to_owned(),
+        serde_json::Value::String(redact::sanitize_url(url.as_str())),
+    );
+    log.record(
+        LogStatus::Warning,
+        LogCategory::Download,
+        DebugLogVerbosity::Standard,
+        action,
+        None,
+        Some(fields),
+    );
 }
 
 async fn read_bounded_image_body(

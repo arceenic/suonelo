@@ -98,7 +98,8 @@ impl AlsaSink {
             return Ok(false);
         }
         if draining {
-            let timeout = (self.period as u64 * 1000 / u64::from(self.rate.max(1))).max(1) as i32;
+            let timeout =
+                (self.period as u64 * 1000 / u64::from(self.rate.max(1))).clamp(1, 1000) as i32;
             return self.wait_control_ms(cancel, timeout);
         }
         let n = self.poll.len() - 1;

@@ -152,7 +152,7 @@ async fn fetch_network_feed(
         biased;
         _ = admission.cancel.cancelled() => return Err(stale()),
         _ = stop.cancelled() => return Err(stale()),
-        res = fetch_feed_batch(app, request.category, &genres, request.offset, &account) => res?,
+        res = fetch_feed_batch(app, request.category, &genres, request.offset, &account, None) => res?,
     };
     let targets = prefetch::item_artwork_targets(&items);
     let db_record = {

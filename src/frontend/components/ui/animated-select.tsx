@@ -10,11 +10,12 @@ function Options({ children, open }: { children: ReactNode; open: boolean }) {
 }
 
 export function AnimatedSelect<T extends string | number>({
-  label, items, value, change, disabled, portal, wide, compact, modal = false,
+  label, items, value, change, disabled, portal, wide, compact, modal = false, initialFocus = false,
 }: {
   label: string; items: readonly { value: T; label: string }[]; value: T;
   change: (value: T) => void; disabled?: boolean;
   portal?: RefObject<HTMLElement | null>; wide?: boolean; compact?: boolean; modal?: boolean;
+  initialFocus?: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -24,6 +25,7 @@ export function AnimatedSelect<T extends string | number>({
       onValueChange={next => { if (next !== null) change(next); }}>
       {!compact && <Primitive.Label>{label}</Primitive.Label>}
       <Primitive.Trigger aria-label={compact ? label : undefined}
+        data-initial-focus={initialFocus || undefined}
         className={compact ? "search-field dropdown-trigger" : "dropdown-trigger"}>
         <Primitive.Value />
         <Primitive.Icon render={<ChevronDown className="icon" aria-hidden />} />

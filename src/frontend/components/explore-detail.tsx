@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useState, useSyncExternalStore, type RefObject } from "react";
+import { memo, useEffect, useMemo, useState, useSyncExternalStore, type RefObject } from "react";
 import type { ExploreArtwork, Destination, ExploreDetail, ExploreItem, SearchRow } from "@/lib/desktop";
 import { CatalogDetailHeader, CatalogTableHeading, ResultRow } from "./catalog-shared";
 import { CoverArt } from "./explore-cover";
 import { exploreArtworkKey, type LoadExploreArtwork, type SubscribeExploreArtwork } from "@/lib/use-explore-artwork";
 import { Button } from "./ui/primitives";
 
+const WHITESPACE = /\s+/;
+
 function countWords(text: string): number {
-  return text.trim().split(/\s+/).filter(Boolean).length;
+  const trimmed = text.trim();
+  return trimmed ? trimmed.split(WHITESPACE).length : 0;
 }
 
 function ExploreDescription({ text }: { text: string }) {
@@ -46,7 +49,7 @@ function toCatalogRow(item: ExploreItem): SearchRow {
   };
 }
 
-export function ExploreTracks({
+export const ExploreTracks = memo(function ExploreTracks({
   item, detail, loading, error, retry, back, titleRef, getArtwork, subscribeArtwork, loadArtwork, genreLabels,
   previewEligible, previewOnly, submitting, selectedTracks, wholeItem,
   onToggleWhole, onToggleTrack, onToggleAllTracks, onSubmit,
@@ -91,6 +94,8 @@ export function ExploreTracks({
   const displayArtwork = hiresArtworkUrl ?? cardArtworkUrl;
   const label = item.kind === "playlist" ? "Playlist" : "Release";
   const tracks = detail?.tracks ?? [];
+  const catalogRow = useMemo(() => toCatalogRow(item), [item]);
+  const selectedSet = useMemo(() => new Set(selectedTracks), [selectedTracks]);
   const eligibleTrackIds = useMemo(
     () => tracks.filter(track => previewEligible || track.streamable !== false).map(track => track.key.id),
     [tracks, previewEligible],
@@ -106,7 +111,7 @@ export function ExploreTracks({
   return (
     <section className="panel preview-explore-detail" data-motion-surface aria-label={`${label} details`}>
       <CatalogDetailHeader
-        row={toCatalogRow(item)}
+        row={catalogRow}
         generation={0}
         label={label}
         titleRef={titleRef}
@@ -154,7 +159,7 @@ export function ExploreTracks({
                 generation={0}
                 genre={row.genreId == null ? undefined : genreLabels.get(row.genreId)}
                 previewOnly={previewEligible}
-                checked={wholeItem || selectedTracks.includes(row.key.id)}
+                checked={wholeItem || selectedSet.has(row.key.id)}
                 disabled={(!previewEligible && row.streamable === false) || wholeItem || submitting}
                 toggle={on => onToggleTrack(row.key.id, on)}
               />
@@ -166,4 +171,4 @@ export function ExploreTracks({
       )}
     </section>
   );
-}
+});

@@ -1,6 +1,6 @@
 use url::Url;
 
-const ARTWORK_SENSITIVE_QUERY_KEYS: [&str; 10] = [
+pub(crate) const ARTWORK_SENSITIVE_QUERY_KEYS: [&str; 10] = [
     "user_auth_token",
     "auth_token",
     "access_token",

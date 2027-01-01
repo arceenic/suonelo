@@ -1,4 +1,5 @@
-use super::session::{OpenTarget, SourceOrigin};
+use super::session::{OpenNoticePolicy, OpenTarget, SourceOrigin};
+use super::topology::TopologyState;
 use super::{
     Active, advance_generation, clear_active, open_and_set, prime_at, set_error, set_idle,
     track_identity,
@@ -57,6 +58,7 @@ pub(super) fn seek_cmd(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     position_ms: u64,
 ) {
     let (was_playing, epoch, track, index, device, bit_perfect) = {
@@ -86,6 +88,7 @@ pub(super) fn seek_cmd(
             shared,
             owner,
             active,
+            topo,
             OpenTarget {
                 track: &track,
                 index,
@@ -93,7 +96,9 @@ pub(super) fn seek_cmd(
                 bit_perfect,
                 origin: SourceOrigin::Milliseconds(position_ms),
                 playing: true,
+                is_fresh_start: false,
             },
+            OpenNoticePolicy::Standard,
         );
     } else if active.is_some() {
         seek_active(shared, owner, active, position_ms, was_playing, epoch);
@@ -120,6 +125,7 @@ pub(super) fn step_cmd(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     delta: isize,
 ) {
     let (q, cur_idx, dev, bp) = {
@@ -156,7 +162,9 @@ pub(super) fn step_cmd(
             shared,
             owner,
             active,
+            topo,
             OpenTarget::fresh(track, idx, dev, bp),
+            OpenNoticePolicy::Standard,
         );
     } else if delta > 0 {
         clear_active(shared, active);

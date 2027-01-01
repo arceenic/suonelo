@@ -1,5 +1,6 @@
 use super::settings::{Appearance, DefaultHome, MaxConnections, Settings};
 use crate::{
+    debug_log::DebugLogVerbosity,
     error::{AppError, Result},
     locations::SavedLocation,
     media::{self, ArtworkResolution, LyricsMode},
@@ -26,7 +27,11 @@ pub struct SettingsPatch {
     pub(crate) default_home: Option<DefaultHome>,
     pub(crate) confirm_exit_on_pending: Option<bool>,
     pub(crate) prefetch_explore: Option<bool>,
+    pub(crate) debug_logging_enabled: Option<bool>,
+    pub(crate) debug_logging_verbosity: Option<DebugLogVerbosity>,
     pub(crate) audio_output_device: Option<String>,
+    pub(crate) audio_output_device_name: Option<String>,
+    pub(crate) audio_output_device_transport: Option<crate::player::dto::AudioTransportKind>,
     pub(crate) bit_perfect_mode: Option<bool>,
     pub(crate) player_volume: Option<f32>,
     pub(in crate::storage) limited_to_album_releases: Option<bool>,
@@ -49,6 +54,7 @@ impl Settings {
     pub fn apply(&self, root: &Path, patch: SettingsPatch) -> Result<Self> {
         let mut next = self.clone();
         apply_output_flags(&mut next, &patch);
+        apply_general_and_player_patch(&mut next, &patch)?;
         apply_transfer_patch(
             &mut next,
             patch.safe_mode,
@@ -77,15 +83,6 @@ impl Settings {
         if let Some(theme) = patch.theme {
             next.select_theme(validate_theme(theme)?);
         }
-        apply_general_and_player_patch(
-            &mut next,
-            patch.default_home,
-            patch.confirm_exit_on_pending,
-            patch.prefetch_explore,
-            patch.audio_output_device.as_deref(),
-            patch.bit_perfect_mode,
-            patch.player_volume,
-        )?;
         apply_cover_filename(&mut next, patch.cover_filename.as_deref())?;
         next.revision += 1;
         Ok(next)
@@ -171,36 +168,53 @@ fn apply_cover_filename(next: &mut Settings, cover_filename: Option<&str>) -> Re
     Ok(())
 }
 
-fn apply_general_and_player_patch(
-    next: &mut Settings,
-    default_home: Option<DefaultHome>,
-    confirm_exit_on_pending: Option<bool>,
-    prefetch_explore: Option<bool>,
-    audio_output_device: Option<&str>,
-    bit_perfect_mode: Option<bool>,
-    player_volume: Option<f32>,
-) -> Result<()> {
-    if let Some(default_home) = default_home {
+fn apply_general_and_player_patch(next: &mut Settings, patch: &SettingsPatch) -> Result<()> {
+    if let Some(default_home) = patch.default_home {
         next.default_home = default_home;
     }
-    if let Some(confirm) = confirm_exit_on_pending {
+    if let Some(confirm) = patch.confirm_exit_on_pending {
         next.confirm_exit_on_pending = confirm;
     }
-    if let Some(prefetch) = prefetch_explore {
+    if let Some(prefetch) = patch.prefetch_explore {
         next.prefetch_explore = prefetch;
     }
-    if let Some(device) = audio_output_device {
+    if let Some(debug_enabled) = patch.debug_logging_enabled {
+        next.debug_logging_enabled = debug_enabled;
+    }
+    if let Some(debug_verbosity) = patch.debug_logging_verbosity {
+        next.debug_logging_verbosity = debug_verbosity;
+    }
+    if let Some(device) = patch.audio_output_device.as_deref() {
         let trimmed = device.trim();
-        next.audio_output_device = if trimmed.is_empty() {
+        if trimmed.is_empty() {
+            next.audio_output_device = None;
+            next.audio_output_device_name = None;
+            next.audio_output_device_transport = None;
+        } else {
+            if next.audio_output_device.as_deref() != Some(trimmed) {
+                next.audio_output_device_name = None;
+                next.audio_output_device_transport = None;
+            }
+            next.audio_output_device = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(name) = patch.audio_output_device_name.as_deref() {
+        let trimmed = name.trim();
+        next.audio_output_device_name = if trimmed.is_empty() || next.audio_output_device.is_none()
+        {
             None
         } else {
             Some(trimmed.to_owned())
         };
     }
-    if let Some(bit_perfect) = bit_perfect_mode {
+    if let Some(transport) = patch.audio_output_device_transport {
+        next.audio_output_device_transport =
+            next.audio_output_device.is_some().then_some(transport);
+    }
+    if let Some(bit_perfect) = patch.bit_perfect_mode {
         next.bit_perfect_mode = bit_perfect;
     }
-    if let Some(volume) = player_volume {
+    if let Some(volume) = patch.player_volume {
         if !volume.is_finite() {
             return Err(AppError::invalid(
                 "settings",

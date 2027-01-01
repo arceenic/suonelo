@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { desktop, errorMessage, type BookmarkScope, type Destination, type FileItem, type LargePlan, type SubmissionReport } from "./desktop";
 import { matches, type Filter } from "@/components/library";
 import type { LyricsModalTarget } from "@/components/lyrics-modal";
@@ -15,6 +15,9 @@ type Options = Pick<ReturnType<typeof useSettings>, "flush" | "reset"> & Pick<Re
 };
 export function useAppActions({ flush, reset, queue, acceptQueue, notify, setPrompt, setDeciding, setView,
   setFilter, setLyricsTarget, setFolderFlow }: Options) {
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+
   const run = useCallback(async (action: () => Promise<unknown>, success?: string) => {
     try { await action(); if (success) notify(success, "success"); }
     catch (error) { notify(errorMessage(error), "error"); }
@@ -92,15 +95,16 @@ export function useAppActions({ flush, reset, queue, acceptQueue, notify, setPro
   }, [notify]);
 
   const previewLyrics = useCallback((jobId: number, fileId: number) => {
-    const job = queue.jobs.find(item => item.id === jobId);
+    const job = queueRef.current.jobs.find(item => item.id === jobId);
     const file = job?.files.find(item => item.id === fileId);
     setLyricsTarget({ jobId, fileId, title: file?.title, artist: job?.subtitle || undefined });
-  }, [queue.jobs]);
+  }, [setLyricsTarget]);
 
   const openFolderMove = useCallback(() => {
-    const hasActive = queue.protectedCount > 0 || queue.jobs.some(job => job.status === "queued" || job.status === "downloading" || job.status === "retrying");
+    const current = queueRef.current;
+    const hasActive = current.protectedCount > 0 || current.jobs.some(job => job.status === "queued" || job.status === "downloading" || job.status === "retrying");
     setFolderFlow(hasActive ? "blocked" : "move");
-  }, [queue.jobs, queue.protectedCount]);
+  }, [setFolderFlow]);
 
   const { pending, transfers, filterCounts } = useMemo(() => {
     const queuedIds: number[] = [];

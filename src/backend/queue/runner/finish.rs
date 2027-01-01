@@ -52,6 +52,53 @@ fn finish_run_in_queue(app: &App, queue: &mut Queue, task: &RunTask, epoch_match
         return;
     }
     finish_live_run(queue, task);
+    if let Some(job) = queue.jobs.get(&task.id)
+        && job.phase == Phase::Finished
+    {
+        use crate::debug_log::{DebugLogVerbosity, LogCategory, LogStatus};
+        match job.dto.status {
+            Status::Failed => app.debug_log.record(
+                LogStatus::Error,
+                LogCategory::Download,
+                DebugLogVerbosity::Minimal,
+                "Download job failed",
+                job.dto.reason.clone(),
+                None,
+            ),
+            Status::Unavailable => app.debug_log.record(
+                LogStatus::Warning,
+                LogCategory::Download,
+                DebugLogVerbosity::Minimal,
+                "Download job unavailable",
+                job.dto.reason.clone(),
+                None,
+            ),
+            Status::Cancelled => app.debug_log.record(
+                LogStatus::Warning,
+                LogCategory::Download,
+                DebugLogVerbosity::Standard,
+                "Download job cancelled",
+                job.dto.reason.clone(),
+                None,
+            ),
+            Status::Completed => app.debug_log.record(
+                LogStatus::Info,
+                LogCategory::Download,
+                DebugLogVerbosity::Standard,
+                "Download job completed",
+                None,
+                None,
+            ),
+            _ => app.debug_log.record(
+                LogStatus::Warning,
+                LogCategory::Download,
+                DebugLogVerbosity::Minimal,
+                "Download job finished incomplete",
+                job.dto.reason.clone(),
+                None,
+            ),
+        }
+    }
     queue.reset_idle_pause(app.qobuz.recovery());
     queue.changed();
 }

@@ -1,21 +1,29 @@
+use super::topology::{
+    ResolvedTarget, TopologyState, clear_pinned_bluetooth, resolve_target_device,
+    should_reset_pin_on_disconnect,
+};
 use super::{
     Active, PlayerDecoder, advance_generation, block_header, clear_active, install_live_volume,
     req_for_decoder, segment_for, set_output_issue, track_duration_ms, update_checkpoint,
 };
 use crate::player::Shared;
 use crate::player::blocks::create_pipe;
-use crate::player::dto::PlayerPlaybackState;
+use crate::player::dto::{AudioDeviceDto, PlayerPlaybackState};
 use crate::player::ledger::PresentationLedger;
+use crate::player::library::PinnedOutput;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
+pub(super) use super::notices::OpenNoticePolicy;
 pub(super) use super::open_target::{OpenTarget, SourceOrigin};
 
 pub(super) fn open_and_set(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     target: OpenTarget<'_>,
+    policy: OpenNoticePolicy,
 ) {
     let epoch = shared
         .snapshot
@@ -25,11 +33,106 @@ pub(super) fn open_and_set(
     shared
         .desired_playing
         .store(target.playing, Ordering::Release);
-    if let Err(error) = open_and_prime(shared, owner, active, target, epoch) {
+    if let Err(error) = open_and_prime(shared, owner, active, topo, target, policy, epoch) {
         clear_active(shared, active);
         if shared.command_sequence.load(Ordering::Acquire) == epoch {
+            super::log::log_output_event(
+                &shared.debug_log,
+                crate::debug_log::LogStatus::Error,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "Audio output open failed",
+                Some(error.clone()),
+            );
             set_output_issue(shared, error);
         }
+    }
+}
+
+struct ResolvedOpenTarget {
+    device_id: Option<String>,
+    pinned_absent: Option<bool>,
+    pinned_id: Option<String>,
+    reset_bluetooth_pin: Option<(String, Option<String>)>,
+    devices: Vec<AudioDeviceDto>,
+}
+
+fn resolve_open_target(
+    shared: &Shared,
+    topo: &mut TopologyState,
+    device: Option<String>,
+) -> Result<ResolvedOpenTarget, String> {
+    if !shared.backend.reports_device_topology() {
+        return Ok(ResolvedOpenTarget {
+            device_id: device,
+            pinned_absent: None,
+            pinned_id: None,
+            reset_bluetooth_pin: None,
+            devices: Vec::new(),
+        });
+    }
+    let devices = shared.backend.list_devices()?;
+    match resolve_target_device(device.as_deref(), &devices) {
+        ResolvedTarget::Direct(dev) => {
+            topo.record_observed(dev.id.clone(), dev.supports_exclusive);
+            let id = dev.id.clone();
+            if device.is_some() {
+                let changed = {
+                    let mut g = shared
+                        .snapshot
+                        .lock()
+                        .expect("player snapshot mutex poisoned");
+                    let changed = g.device_name.as_deref() != Some(dev.name.as_str())
+                        || g.pinned_device_transport != Some(dev.transport_kind);
+                    g.device_name = Some(dev.name.clone());
+                    g.pinned_device_transport = Some(dev.transport_kind);
+                    changed
+                };
+                if changed {
+                    crate::player::notify_pin_metadata_synced(
+                        shared,
+                        &dev.id,
+                        &dev.name,
+                        dev.transport_kind,
+                    );
+                }
+            }
+            Ok(ResolvedOpenTarget {
+                device_id: Some(id),
+                pinned_absent: Some(false),
+                pinned_id: None,
+                reset_bluetooth_pin: None,
+                devices,
+            })
+        }
+        ResolvedTarget::PinnedFallbackToDefault {
+            pinned_id,
+            default_device,
+        } => {
+            topo.record_observed(default_device.id.clone(), default_device.supports_exclusive);
+            let pinned_transport = shared
+                .snapshot
+                .lock()
+                .expect("player snapshot mutex poisoned")
+                .pinned_device_transport;
+            if should_reset_pin_on_disconnect(pinned_transport) {
+                let prev_name = clear_pinned_bluetooth(shared, pinned_id, false);
+                return Ok(ResolvedOpenTarget {
+                    device_id: Some(default_device.id.clone()),
+                    pinned_absent: Some(false),
+                    pinned_id: None,
+                    reset_bluetooth_pin: Some((pinned_id.to_owned(), prev_name)),
+                    devices,
+                });
+            }
+            Ok(ResolvedOpenTarget {
+                device_id: Some(default_device.id.clone()),
+                pinned_absent: Some(true),
+                pinned_id: Some(pinned_id.to_owned()),
+                reset_bluetooth_pin: None,
+                devices,
+            })
+        }
+        ResolvedTarget::NoneAvailable => Err("No audio output device available.".into()),
     }
 }
 
@@ -37,7 +140,9 @@ fn open_and_prime(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     target: OpenTarget<'_>,
+    policy: OpenNoticePolicy,
     epoch: u64,
 ) -> Result<(), String> {
     let OpenTarget {
@@ -47,10 +152,22 @@ fn open_and_prime(
         bit_perfect,
         origin,
         playing,
+        is_fresh_start,
     } = target;
     let dec = owner.decoder.open(Path::new(&track.path), epoch)?;
-    let request = req_for_decoder(&dec, device, bit_perfect, track.is_preview);
-    let opened = owner.open(&request, epoch)?;
+    let ResolvedOpenTarget {
+        device_id: actual_device,
+        pinned_absent,
+        pinned_id,
+        reset_bluetooth_pin,
+        devices,
+    } = resolve_open_target(shared, topo, device)?;
+    let pinned_fallback = pinned_absent == Some(true);
+    let request = req_for_decoder(&dec, actual_device, bit_perfect, track.is_preview);
+    let mut opened = owner.open(&request, epoch)?;
+    if pinned_fallback && let Some(session) = opened.signal_path.session.as_mut() {
+        session.fallback_to_system_default = true;
+    }
     if shared.command_sequence.load(Ordering::Acquire) != epoch {
         return Err("Transport operation superseded.".into());
     }
@@ -67,39 +184,67 @@ fn open_and_prime(
     let primed =
         super::state::primed_active(dec, opened, actual, index, duration_ms, generation, track);
     let cur = active.insert(primed);
-    start_and_publish(shared, owner, cur, playing)
+    start_playback(owner, cur, playing)?;
+    let effective_policy = match (policy, reset_bluetooth_pin) {
+        (OpenNoticePolicy::Standard, Some((pinned_id, device_name))) => {
+            OpenNoticePolicy::PinnedResetToDefault {
+                pinned_id,
+                device_name,
+            }
+        }
+        (OpenNoticePolicy::Standard, None)
+            if pinned_fallback
+                && pinned_id
+                    .as_deref()
+                    .is_none_or(|id| topo.notices.should_notify_pinned_fallback(id)) =>
+        {
+            OpenNoticePolicy::PinnedFallback
+        }
+        (other, _) => other,
+    };
+    topo.notices.emit_open_notices(
+        shared,
+        &cur.opened.signal_path,
+        &devices,
+        playing,
+        effective_policy,
+    );
+    let state = if playing {
+        PlayerPlaybackState::Playing
+    } else {
+        PlayerPlaybackState::Paused
+    };
+    let snapshot = super::state::commit_opened(shared, cur, state, pinned_absent);
+    if is_fresh_start {
+        super::log::log_track_started(
+            &shared.debug_log,
+            track,
+            &cur.opened.signal_path,
+            snapshot.device_name.as_deref(),
+            false,
+        );
+    }
+    if cur.opened.signal_path.mode == crate::player::dto::SignalPathMode::FallbackShared {
+        super::log::log_fallback_shared(
+            &shared.debug_log,
+            &cur.opened.signal_path,
+            snapshot.device_name.as_deref(),
+        );
+    }
+    crate::player::emit_event(
+        shared,
+        crate::player::dto::PlayerEvent::Snapshot(Box::new(snapshot)),
+    );
+    Ok(())
 }
 
-fn start_and_publish(
-    shared: &Shared,
-    owner: &super::Owners,
-    cur: &Active,
-    playing: bool,
-) -> Result<(), String> {
+fn start_playback(owner: &super::Owners, cur: &Active, playing: bool) -> Result<(), String> {
     if playing {
         cur.opened.sink.resume()?;
     } else {
         cur.opened.sink.pause()?;
     }
     owner.decoder.run(playing);
-    let segment = cur.ledger.latest();
-    let snapshot = super::state::commit_opened(
-        shared,
-        segment.index,
-        segment.origin,
-        cur.dec.rate,
-        cur.duration_ms,
-        cur.opened.signal_path.clone(),
-        if playing {
-            PlayerPlaybackState::Playing
-        } else {
-            PlayerPlaybackState::Paused
-        },
-    );
-    crate::player::emit_event(
-        shared,
-        crate::player::dto::PlayerEvent::Snapshot(Box::new(snapshot)),
-    );
     Ok(())
 }
 
@@ -160,9 +305,15 @@ pub(super) fn set_output_cmd(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
-    device: Option<String>,
-    bit_perfect: bool,
+    topo: &mut TopologyState,
+    output: PinnedOutput,
 ) {
+    let PinnedOutput {
+        device,
+        device_name,
+        device_transport,
+        bit_perfect,
+    } = output;
     if active.is_none() && !shared.desired_playing.load(Ordering::Acquire) {
         let snapshot = {
             let mut snapshot = shared
@@ -170,6 +321,10 @@ pub(super) fn set_output_cmd(
                 .lock()
                 .expect("player snapshot mutex poisoned");
             snapshot.device = device;
+            snapshot.device_name = device_name;
+            snapshot.pinned_device_transport = device_transport;
+            snapshot.pinned_device_absent = false;
+            snapshot.pinned_device_reconnecting = false;
             snapshot.bit_perfect_requested = bit_perfect;
             snapshot.publish()
         };
@@ -191,6 +346,10 @@ pub(super) fn set_output_cmd(
         let checkpoint = snapshot.checkpoint();
         snapshot.generation = advance_generation(shared);
         snapshot.device = device.clone();
+        snapshot.device_name = device_name;
+        snapshot.pinned_device_transport = device_transport;
+        snapshot.pinned_device_absent = false;
+        snapshot.pinned_device_reconnecting = false;
         snapshot.bit_perfect_requested = bit_perfect;
         (
             shared.desired_playing.load(Ordering::Acquire),
@@ -207,6 +366,7 @@ pub(super) fn set_output_cmd(
         shared,
         owner,
         active,
+        topo,
         OpenTarget {
             track: &track,
             index,
@@ -214,7 +374,9 @@ pub(super) fn set_output_cmd(
             bit_perfect,
             origin: SourceOrigin::checkpoint(&checkpoint),
             playing: was_playing,
+            is_fresh_start: false,
         },
+        OpenNoticePolicy::Standard,
     );
 }
 

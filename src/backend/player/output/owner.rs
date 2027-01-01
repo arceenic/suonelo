@@ -1,7 +1,7 @@
 mod measurements;
 mod render;
 mod worker;
-use super::{OpenedOutput, OutputRequest, SinkMeasurement, VolumeControl};
+use super::{ExternalVolumePoller, OpenedOutput, OutputRequest, SinkMeasurement, VolumeControl};
 use crate::player::SinkOpener;
 use crate::player::blocks::{OutputPipe, PcmBlock, TransportToken};
 use crate::player::control::ControlSignal;
@@ -56,6 +56,8 @@ enum Operation {
 pub(in crate::player) struct AcceptedOutput {
     pub signal_path: SignalPathDto,
     pub volume_control: Option<VolumeControl>,
+    pub initial_volume: Option<f32>,
+    pub external_volume: Option<ExternalVolumePoller>,
     pub sink: OutputHandle,
 }
 
@@ -182,7 +184,6 @@ impl OutputHandle {
         self.measurements.read()
     }
 
-    #[allow(dead_code)]
     pub fn error(&self) -> Option<String> {
         self.measurements
             .error

@@ -199,3 +199,66 @@ fn session_gain_policy_and_callback_switch_atomically_and_saved_gain_survives() 
     assert!(ack_json.to_string().len() < 200);
     assert!(player.set_transient_volume(f32::NAN).is_err());
 }
+
+#[test]
+fn exclusive_hardware_volume_adjusts_dac_without_overwriting_shared_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hwvol.flac");
+    write_test_flac(&file, 5);
+    let hw_writes = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let rig = Arc::new(MockRig::default());
+    let opener: SinkOpener = Arc::new({
+        let hw_writes = hw_writes.clone();
+        move |request| {
+            let mut out = mock_opener(rig.clone())(request)?;
+            if request.bit_perfect {
+                if let Some(session) = out.signal_path.session.as_mut() {
+                    session.hardware_volume_control = true;
+                }
+                let hw_writes = hw_writes.clone();
+                out.initial_volume = Some(0.42);
+                out.volume_control = Some(Arc::new(move |vol| {
+                    hw_writes.lock().unwrap().push(vol);
+                }));
+            }
+            Ok(out)
+        }
+    });
+    let player = Player::with_opener(opener);
+    player.set_volume_with_persist(None, 0.85, true).unwrap();
+    player.play_queue(vec![entry(1, &file)], 0).unwrap();
+
+    // Opening exclusive hardware-volume session reflects initial DAC level without writing 1.0.
+    let exclusive = player.set_output(None, None, true).unwrap();
+    assert!(exclusive.signal_path.session.as_ref().unwrap().unity_gain);
+    assert!(
+        exclusive
+            .signal_path
+            .session
+            .as_ref()
+            .unwrap()
+            .hardware_volume_control
+    );
+    assert!((exclusive.volume - 0.42).abs() < 1e-6);
+    assert!(
+        hw_writes.lock().unwrap().is_empty(),
+        "opening exclusive hardware volume must never spike or overwrite the DAC level"
+    );
+
+    // Adjusting volume during exclusive mode writes directly to the DAC hardware callback.
+    let ack = player.set_transient_volume(0.30).unwrap();
+    assert!((ack.effective_gain - 0.30).abs() < 1e-6);
+    assert_eq!(*hw_writes.lock().unwrap(), vec![0.30]);
+
+    // Switching back to Shared restores the independent Shared software volume (0.85).
+    let shared = player.set_output(None, None, false).unwrap();
+    assert!((shared.volume - 0.85).abs() < 1e-6);
+    assert!(
+        !shared
+            .signal_path
+            .session
+            .as_ref()
+            .unwrap()
+            .hardware_volume_control
+    );
+}

@@ -106,7 +106,7 @@ pub(super) fn new_token() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Start,
@@ -121,12 +121,12 @@ pub enum Action {
 pub struct Query {
     pub(super) sequence: u64,
     pub(super) generation: u64,
-    pub(super) query: String,
-    pub(super) genres: Vec<u32>,
-    pub(super) sort: Sort,
-    pub(super) kind: Kind,
-    pub(super) action: Action,
-    pub(super) cursor: Option<String>,
+    pub(crate) query: String,
+    pub(crate) genres: Vec<u32>,
+    pub(crate) sort: Sort,
+    pub(crate) kind: Kind,
+    pub(crate) action: Action,
+    pub(crate) cursor: Option<String>,
 }
 
 #[derive(Serialize)]

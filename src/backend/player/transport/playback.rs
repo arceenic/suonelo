@@ -1,4 +1,5 @@
-use super::session::OpenTarget;
+use super::session::{OpenNoticePolicy, OpenTarget};
+use super::topology::{TopologyState, handle_sink_fault};
 use super::{
     Active, Prepared, advance_generation, clear_active, format_key, open_and_set, req_for_decoder,
     set_error, set_idle, track_duration_ms, track_identity, update_checkpoint,
@@ -16,20 +17,29 @@ pub(super) fn step_audio(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     last_tick: &mut Instant,
 ) {
     if let Some(error) = owner.decoder.error() {
+        super::log::log_output_event(
+            &shared.debug_log,
+            crate::debug_log::LogStatus::Error,
+            crate::debug_log::DebugLogVerbosity::Minimal,
+            "Audio decoder failed",
+            Some(error.clone()),
+        );
         clear_active(shared, active);
         set_error(shared, error);
         return;
     }
     if let Some(error) = active.as_ref().and_then(|cur| cur.opened.sink.error()) {
-        recover(shared, owner, active, error);
+        handle_sink_fault(shared, owner, active, topo, error);
         return;
     }
     let Some(cur) = active.as_mut() else {
         return;
     };
+    topo.recovery.tick_healthy(shared.recovery_cooldown);
     let decoded = owner
         .decoder
         .progress
@@ -45,11 +55,32 @@ pub(super) fn step_audio(
         prepare_next(shared, owner, cur);
     }
     if owner.decoder.progress.eof.load(Ordering::Acquire) {
-        finish_or_advance(shared, owner, active);
+        finish_or_advance(shared, owner, active, topo);
         return;
     }
     if last_tick.elapsed() >= Duration::from_millis(60) {
         update_checkpoint(shared, Some(cur));
+        let synced_snapshot = cur
+            .opened
+            .external_volume
+            .as_ref()
+            .and_then(|poll| poll())
+            .and_then(|hw_vol| {
+                let mut snapshot = shared
+                    .snapshot
+                    .lock()
+                    .expect("player snapshot mutex poisoned");
+                let clamped = hw_vol.clamp(0.0, 1.0);
+                if (snapshot.volume - clamped).abs() >= 0.005 {
+                    snapshot.volume = clamped;
+                    Some(snapshot.publish())
+                } else {
+                    None
+                }
+            });
+        if let Some(snapshot) = synced_snapshot {
+            emit_event(shared, PlayerEvent::Snapshot(Box::new(snapshot)));
+        }
         let tick = {
             let snapshot = shared
                 .snapshot
@@ -108,6 +139,7 @@ fn advance_to_prepared(
     shared: &Shared,
     owner: &super::Owners,
     active: &mut Option<Active>,
+    topo: &mut TopologyState,
     prepared: Prepared,
 ) {
     let Some(cur) = active.as_mut() else {
@@ -151,11 +183,18 @@ fn advance_to_prepared(
         shared,
         owner,
         active,
+        topo,
         OpenTarget::fresh(&track, prepared.index, device, bit_perfect),
+        OpenNoticePolicy::Standard,
     );
 }
 
-fn finish_or_advance(shared: &Shared, owner: &super::Owners, active: &mut Option<Active>) {
+fn finish_or_advance(
+    shared: &Shared,
+    owner: &super::Owners,
+    active: &mut Option<Active>,
+    topo: &mut TopologyState,
+) {
     let Some(cur) = active.as_mut() else {
         return;
     };
@@ -168,41 +207,40 @@ fn finish_or_advance(shared: &Shared, owner: &super::Owners, active: &mut Option
         return;
     }
     if let Some(prepared) = cur.prepared.take() {
-        advance_to_prepared(shared, owner, active, prepared);
+        advance_to_prepared(shared, owner, active, topo, prepared);
         return;
     }
     let result = cur.opened.sink.drain();
     if shared.control.cancelled.load(Ordering::Acquire) {
         return;
     }
-    clear_active(shared, active);
-    match result {
-        Ok(()) => set_idle(shared),
-        Err(error) => set_error(shared, error),
-    }
-}
-
-fn recover(shared: &Shared, owner: &super::Owners, active: &mut Option<Active>, error: String) {
-    update_checkpoint(shared, active.as_mut());
-    let Some(cur) = active.as_mut() else {
-        return;
-    };
-    if cur.recovery_attempted {
-        clear_active(shared, active);
-        super::set_output_issue(shared, error);
-        return;
-    }
-    cur.recovery_attempted = true;
-    let (device, bit_perfect) = {
-        let snapshot = shared
+    let current_track = {
+        let g = shared
             .snapshot
             .lock()
             .expect("player snapshot mutex poisoned");
-        (snapshot.device.clone(), snapshot.bit_perfect_requested)
+        g.track.and_then(|_| g.queue.get(g.index).cloned())
     };
-    super::set_output_cmd(shared, owner, active, device, bit_perfect);
-    if let Some(cur) = active.as_mut() {
-        cur.recovery_attempted = true;
+    clear_active(shared, active);
+    match result {
+        Ok(()) => {
+            super::log::log_track_ended(
+                &shared.debug_log,
+                current_track.as_ref(),
+                "Playback queue finished",
+            );
+            set_idle(shared);
+        }
+        Err(error) => {
+            super::log::log_output_event(
+                &shared.debug_log,
+                crate::debug_log::LogStatus::Error,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "Audio output drain failed",
+                Some(error.clone()),
+            );
+            set_error(shared, error);
+        }
     }
 }
 

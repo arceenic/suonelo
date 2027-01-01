@@ -103,9 +103,23 @@ impl Media {
             total: None,
         });
         let (response, permit, response_host) =
-            self.open_response(url, stage, transfer, cancel).await?;
-        self.consume_response(response, permit, &response_host, stage, limit, context)
+            match self.open_response(url, stage, transfer, cancel).await {
+                Ok(opened) => opened,
+                Err(err) => {
+                    log_transfer_error(&self.debug_log, url, &err);
+                    return Err(err);
+                }
+            };
+        match self
+            .consume_response(response, permit, &response_host, stage, limit, context)
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                log_transfer_error(&self.debug_log, url, &err);
+                Err(err)
+            }
+        }
     }
 
     async fn consume_response(
@@ -203,6 +217,35 @@ impl Media {
         check_response_status(response.status(), throttled)?;
         Ok((response, permit, response_host))
     }
+}
+
+fn log_transfer_error(log: &crate::debug_log::DebugLog, url: &Url, err: &MediaError) {
+    use crate::debug_log::{DebugLogVerbosity, LogCategory, LogStatus, redact};
+    if !log.allows(DebugLogVerbosity::Minimal) || err.code == "cancelled" {
+        return;
+    }
+    let status = if matches!(err.code, "media_paused" | "media_pause_expired") {
+        LogStatus::Warning
+    } else {
+        LogStatus::Error
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "url".to_owned(),
+        serde_json::Value::String(redact::redact_url_host_only(url.as_str())),
+    );
+    fields.insert(
+        "errorCode".to_owned(),
+        serde_json::Value::String(err.code.to_owned()),
+    );
+    log.record(
+        status,
+        LogCategory::Download,
+        DebugLogVerbosity::Minimal,
+        "Media CDN transfer error",
+        Some(err.message.clone()),
+        Some(fields),
+    );
 }
 
 async fn stream_response_chunks(

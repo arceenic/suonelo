@@ -1,14 +1,17 @@
+pub(crate) mod backend;
+pub(crate) mod classify;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod measurement;
 pub(super) mod owner;
+pub(crate) mod watcher;
 #[cfg(windows)]
 mod windows;
 pub(crate) use measurement::SinkMeasurement;
 mod conversion;
-mod negotiation;
+pub(super) mod negotiation;
 mod processing;
 
 use crate::player::dto::{
@@ -20,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const EXCLUSIVE_FALLBACK_REASON: &str =
     "This device couldn\u{2019}t open in bit-perfect mode. Playing in shared mode.";
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const LOSSY_SHARED_REASON: &str = "MP3 playback uses shared mode.";
 
 #[derive(Clone, Copy)]
@@ -47,6 +51,7 @@ impl<'a> AudioFrames<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(clippy::enum_variant_names)]
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub enum PcmTarget {
     S16Le,
     S24PackedLe,
@@ -59,6 +64,7 @@ pub enum PcmTarget {
     F32Le,
 }
 
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 impl PcmTarget {
     pub const fn bytes_per_sample(self) -> usize {
         match self {
@@ -90,16 +96,19 @@ impl PcmTarget {
 
 /// Processing is selected by the active session, never by integer/float storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub enum GainPolicy {
     Preserve,
     Shared,
 }
 
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub struct PcmGain<'a> {
     pub policy: GainPolicy,
     pub target: &'a AtomicU32,
 }
 
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 impl GainPolicy {
     pub fn with_target(self, target: &AtomicU32) -> PcmGain<'_> {
         PcmGain {
@@ -110,6 +119,7 @@ impl GainPolicy {
 }
 
 mod packing;
+#[cfg_attr(all(target_os = "macos", not(test)), allow(unused_imports))]
 pub use packing::write_pcm_bytes;
 
 pub trait AudioSink: Send {
@@ -152,11 +162,14 @@ pub struct OutputRequest {
 }
 
 pub type VolumeControl = Arc<dyn Fn(f32) + Send + Sync>;
+pub type ExternalVolumePoller = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
 
 pub struct OpenedOutput {
     pub sink: Box<dyn AudioSink>,
     pub signal_path: SignalPathDto,
     pub volume_control: Option<VolumeControl>,
+    pub initial_volume: Option<f32>,
+    pub external_volume: Option<ExternalVolumePoller>,
 }
 
 pub fn load_volume(volume_bits: &AtomicU32) -> f32 {
@@ -169,6 +182,7 @@ pub fn load_volume(volume_bits: &AtomicU32) -> f32 {
 }
 
 #[inline]
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub fn int_sample_to_f32(sample: i32, bits_per_sample: u8) -> f32 {
     let shift = bits_per_sample.saturating_sub(1).min(31);
     let inv_scale = 1.0_f32 / (1_u64 << shift) as f32;
@@ -236,6 +250,8 @@ fn build_session(req: &OutputRequest, exclusive: bool) -> OutputSessionDto {
         processing,
         decoder_exact_capable: exact_capable,
         unity_gain: exclusive,
+        hardware_volume_control: false,
+        fallback_to_system_default: false,
     }
 }
 

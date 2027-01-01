@@ -1,4 +1,5 @@
 mod api;
+mod api_log;
 pub(crate) mod auth;
 pub mod explore;
 pub(crate) mod hosted;
@@ -11,6 +12,7 @@ mod stream;
 mod text;
 
 pub(in crate::qobuz) use response::{bounded_body, network_failure};
+pub(crate) use text::is_stripped_metadata_key;
 pub(in crate::qobuz) use text::safe_reason;
 
 #[cfg(target_os = "macos")]
@@ -92,6 +94,7 @@ struct LazyClients {
 pub struct QobuzClient {
     clients: Arc<LazyClients>,
     recovery: Arc<Recovery>,
+    pub(super) debug_log: Arc<crate::debug_log::DebugLog>,
     #[cfg(target_os = "macos")]
     media_signer: Arc<tokio::sync::Mutex<Option<stream::MediaSigner>>>,
     #[cfg(all(target_os = "macos", test))]
@@ -187,6 +190,7 @@ impl QobuzClient {
         Ok(Self {
             clients: Arc::new(LazyClients::default()),
             recovery: Arc::new(Recovery::default()),
+            debug_log: crate::debug_log::DebugLog::inert(),
             #[cfg(target_os = "macos")]
             media_signer: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(all(target_os = "macos", test))]
@@ -196,6 +200,11 @@ impl QobuzClient {
             #[cfg(test)]
             bypass_recovery: false,
         })
+    }
+
+    pub(crate) fn with_debug_log(mut self, debug_log: Arc<crate::debug_log::DebugLog>) -> Self {
+        self.debug_log = debug_log;
+        self
     }
 
     pub(super) fn api_client(&self) -> Result<&Client, QobuzError> {
@@ -229,6 +238,7 @@ impl QobuzClient {
                 public: OnceLock::new(),
             }),
             recovery: Arc::new(Recovery::default()),
+            debug_log: crate::debug_log::DebugLog::inert(),
             #[cfg(target_os = "macos")]
             media_signer: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(all(target_os = "macos", test))]

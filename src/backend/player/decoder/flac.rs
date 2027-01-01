@@ -19,11 +19,15 @@ pub struct FlacTrack {
     read_pos: usize,
     read_len: usize,
     eof: bool,
+    has_seeked: bool,
 }
 
 impl FlacTrack {
     pub(super) fn open(mut file: File, file_len: u64) -> Result<Self, String> {
         let meta = read_flac_metadata(&mut file, file_len)?;
+        if file_len <= meta.audio_start {
+            return Err("FLAC file contains no audio frames (corrupt or truncated).".into());
+        }
         let decoder = FlacStreamDecoder::frames_with_stream_info(meta.info);
         Ok(Self {
             file,
@@ -38,6 +42,7 @@ impl FlacTrack {
             read_pos: 0,
             read_len: 0,
             eof: false,
+            has_seeked: false,
         })
     }
 
@@ -53,6 +58,7 @@ impl FlacTrack {
             self.discard_frames = 0;
             self.current_sample = 0;
             self.eof = false;
+            self.has_seeked = true;
             return Ok(());
         }
         let (pos, start_sample) =
@@ -65,6 +71,7 @@ impl FlacTrack {
         self.discard_frames = target.saturating_sub(start_sample) as usize;
         self.current_sample = target;
         self.eof = false;
+        self.has_seeked = true;
         Ok(())
     }
 
@@ -135,6 +142,21 @@ impl FlacTrack {
                 continue;
             };
             if got == 0 {
+                if !self.has_seeked {
+                    if self.current_sample == 0 {
+                        return Err(
+                            "FLAC file decoded 0 audio frames (corrupt or truncated).".into()
+                        );
+                    }
+                    if let Some(expected) = self.meta.info.total_samples.filter(|&n| n > 0)
+                        && self.current_sample != expected
+                    {
+                        return Err(format!(
+                            "FLAC file appears truncated: decoded {} frames, expected {expected}.",
+                            self.current_sample
+                        ));
+                    }
+                }
                 return Ok(None);
             }
             let skip = self.discard_frames.min(got);

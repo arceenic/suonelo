@@ -33,7 +33,8 @@ function storeEmbeddedArtwork(key: string, url: string | null) {
 
 interface FullPlayerProps {
   track: LocalTrackEntry; durationMs: number; playing: boolean; index: number; queueLength: number;
-  signalPath: SignalPathDto; volume: number; device: string | null; bitPerfectRequested: boolean;
+  signalPath: SignalPathDto; volume: number; device: string | null; deviceName?: string | null;
+  pinnedDeviceAbsent?: boolean; pinnedDeviceReconnecting?: boolean; bitPerfectRequested: boolean;
   devices: AudioDeviceDto[]; reading: boolean; setReading: (value: boolean) => void;
   onTogglePause: () => void; onSeek: (ms: number) => void; onNext: () => void; onPrevious: () => void;
   onSetVolume: (vol: number, persist?: boolean) => void; onToggleMute: () => void;
@@ -42,7 +43,8 @@ interface FullPlayerProps {
 }
 
 export function FullPlayer({
-  track, durationMs, playing, index, queueLength, signalPath, volume, device, bitPerfectRequested,
+  track, durationMs, playing, index, queueLength, signalPath, volume, device, deviceName,
+  pinnedDeviceAbsent, pinnedDeviceReconnecting, bitPerfectRequested,
   devices, reading, setReading, onTogglePause, onSeek, onNext, onPrevious,
   onSetVolume, onToggleMute, onSetOutput, refreshDevices, close, returnFocus,
 }: FullPlayerProps) {
@@ -140,7 +142,10 @@ export function FullPlayer({
               onPrevious={onPrevious} onTogglePause={onTogglePause} onNext={onNext} />
             <div className="preview-player-tools">
               <PlayerTools host={host} devices={devices} refreshDevices={refreshDevices}
-                device={device} bitPerfectRequested={bitPerfectRequested} signalPath={signalPath}
+                device={device} deviceName={deviceName}
+                pinnedDeviceAbsent={pinnedDeviceAbsent}
+                pinnedDeviceReconnecting={pinnedDeviceReconnecting}
+                bitPerfectRequested={bitPerfectRequested} signalPath={signalPath}
                 volume={volume} setVolume={onSetVolume} toggleMute={onToggleMute} setOutput={onSetOutput} />
               <Button className="ghost preview-icon" aria-label="Lyrics"
                 title={reading ? "Hide lyrics" : "Show lyrics"} aria-pressed={reading}

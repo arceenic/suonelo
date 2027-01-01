@@ -1,11 +1,13 @@
 import { Tooltip } from "@base-ui/react/tooltip";
 import { readText } from "@tauri-apps/plugin-clipboard-manager";
-import { Clipboard } from "lucide-react";
+import { Clipboard, Eye, EyeOff } from "lucide-react";
 import { useId, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import { automaticSetupFailure, desktop, type Account, type AuthPhase, type Credentials } from "@/lib/desktop";
 import { automaticSetupRetry, isMac } from "@/lib/platform";
-import { SecretField } from "./dialogs";
+import { Modal } from "./ui/modal";
 import { Button, ValidationButton } from "./ui/primitives";
+
+const TOKEN_PATTERN = /["'](?:user_auth_token|token)["']\s*:\s*["']([^"']+)["']|[?&]user_auth_token=([^&#\s"']+)|x-user-auth-token:\s*([^\s"';]+)/i;
 
 export interface AccountDraft {
   token: string;
@@ -21,13 +23,46 @@ export const emptyAccountDraft: AccountDraft = {
 
 function extractToken(text: string): { value: string; extracted: boolean } {
   const trimmed = text.trim();
-  const found = trimmed.match(
-    /["'](?:user_auth_token|token)["']\s*:\s*["']([^"']+)["']|[?&]user_auth_token=([^&#\s"']+)|x-user-auth-token:\s*([^\s"';]+)/i,
-  );
+  const found = TOKEN_PATTERN.exec(trimmed);
   const token = found && (found[1] ?? found[2] ?? found[3]);
   if (!token) return { value: trimmed, extracted: false };
   try { return { value: decodeURIComponent(token), extracted: true }; }
   catch { return { value: token, extracted: true }; }
+}
+
+function SecretField({ label, value, change, disabled, initialFocus, placeholder, paste }: {
+  label: string; value: string; change: (value: string) => void; disabled: boolean;
+  initialFocus?: boolean; placeholder?: string; paste?: boolean | ((text: string) => void);
+}) {
+  const id = useId();
+  const [visible, setVisible] = useState(false);
+  const Icon = visible ? EyeOff : Eye;
+  const applyPaste = typeof paste === "function" ? paste : change;
+  return (
+    <div className={`field setup-password${paste ? " preview-paste-field" : ""}`}>
+      <label htmlFor={id}>{label}</label>
+      <input id={id} data-initial-focus={initialFocus} type={visible ? "text" : "password"}
+        autoComplete="off" spellCheck={false} disabled={disabled} value={value} placeholder={placeholder}
+        onChange={event => change(event.target.value)}
+        onPaste={event => {
+          if (!paste) return;
+          event.preventDefault();
+          applyPaste(event.clipboardData.getData("text"));
+        }} />
+      {paste && (
+        <Button className="ghost setup-password-eye preview-paste-icon" disabled={disabled}
+          aria-label={`Paste ${label} from clipboard`} title="Paste from clipboard"
+          onClick={() => void readText().then(applyPaste).catch(() => document.getElementById(id)?.focus())}>
+          <Clipboard className="icon" aria-hidden />
+        </Button>
+      )}
+      <Button type="button" className="ghost setup-password-eye" disabled={disabled}
+        aria-label={`${visible ? "Hide" : "Show"} ${label}`}
+        onClick={() => setVisible(current => !current)}>
+        <Icon className="icon" aria-hidden />
+      </Button>
+    </div>
+  );
 }
 
 export interface AccountConnectFormProps {
@@ -163,5 +198,26 @@ export function AccountConnectForm({
         )}
       </div>
     </form>
+  );
+}
+
+export function AccountSetupDialog({ close, ...props }: Omit<AccountConnectFormProps, "initialFocus"> & {
+  close: () => void;
+}) {
+  return (
+    <Modal
+      className="setup-frame account-setup-dialog"
+      title="Connect to Qobuz"
+      description="Connect your Qobuz account to browse the catalog and add music to Downloads."
+      cancel={props.busy ? props.cancel : close}
+      heading={id => (
+        <div className="preview-dialog-head">
+          <h2 id={id}>Connect to Qobuz</h2>
+          {!props.busy && <Button className="ghost" onClick={close}>Skip</Button>}
+        </div>
+      )}
+    >
+      <AccountConnectForm {...props} initialFocus />
+    </Modal>
   );
 }

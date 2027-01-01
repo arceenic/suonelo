@@ -60,6 +60,17 @@ pub(super) fn save_settings_patch(
 ) -> Result<SettingsDto> {
     state.ensure_open()?;
     if state.settings.revision != expected_revision {
+        app.debug_log.record(
+            crate::debug_log::LogStatus::Warning,
+            crate::debug_log::LogCategory::Settings,
+            crate::debug_log::DebugLogVerbosity::Minimal,
+            "Settings conflict detected",
+            Some(format!(
+                "Expected revision {expected_revision}, actual {}.",
+                state.settings.revision
+            )),
+            None,
+        );
         return Err(AppError::new(
             "settings_conflict",
             "settings",
@@ -68,8 +79,29 @@ pub(super) fn save_settings_patch(
         ));
     }
     let prev_prefetch = state.settings.prefetch_explore;
+    let should_diff = app.debug_log.is_mounted()
+        && (state.settings.debug_logging_enabled || patch.debug_logging_enabled == Some(true));
+    let before = should_diff.then(|| state.settings.clone());
     let next = state.settings.apply(&app.root, patch)?;
     app.storage.save_settings(&next)?;
+    let next_cfg = crate::debug_log::DebugLogConfig {
+        enabled: next.debug_logging_enabled,
+        verbosity: next.debug_logging_verbosity,
+    };
+    if let Some(prev) = &before {
+        if !prev.debug_logging_enabled && next.debug_logging_enabled {
+            app.debug_log.set_config(next_cfg);
+            super::settings_log::record_settings_diff(&app.debug_log, prev, &next);
+        } else if prev.debug_logging_enabled && !next.debug_logging_enabled {
+            super::settings_log::record_settings_diff(&app.debug_log, prev, &next);
+            app.debug_log.set_config(next_cfg);
+        } else {
+            if prev.debug_logging_verbosity != next.debug_logging_verbosity {
+                app.debug_log.set_config(next_cfg);
+            }
+            super::settings_log::record_settings_diff(&app.debug_log, prev, &next);
+        }
+    }
     state.settings = next;
     state
         .queue
@@ -97,6 +129,14 @@ pub async fn migrate_theme(
             .migrated_theme(expected_revision, legacy_dark)?
         {
             app.storage.save_settings(&next)?;
+            app.debug_log.record(
+                crate::debug_log::LogStatus::Info,
+                crate::debug_log::LogCategory::Settings,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "Theme setting migrated",
+                next.theme.clone(),
+                None,
+            );
             state.settings = next;
         }
         Ok(state.settings.dto(&app.root))
@@ -119,11 +159,26 @@ pub async fn reset_settings(app: Managed<'_>, expected_revision: u64) -> Result<
             ));
         }
         let prev_prefetch = state.settings.prefetch_explore;
+        let was_logging_enabled = state.settings.debug_logging_enabled;
         let next = Settings {
             revision: expected_revision + 1,
             ..Default::default()
         };
         app.storage.save_settings(&next)?;
+        if was_logging_enabled {
+            app.debug_log.record_forced(
+                crate::debug_log::LogStatus::Info,
+                crate::debug_log::LogCategory::Settings,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "Settings reset to defaults",
+                None,
+                None,
+            );
+        }
+        app.debug_log.set_config(crate::debug_log::DebugLogConfig {
+            enabled: false,
+            verbosity: crate::debug_log::DebugLogVerbosity::Minimal,
+        });
         state
             .queue
             .settings_saved(&next, false, app.qobuz.recovery());

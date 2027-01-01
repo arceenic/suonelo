@@ -1,14 +1,14 @@
 import { Grid2X2, List, Search, X } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { type Account, type Destination, type SearchSort, type SearchSubmissionReport } from "@/lib/desktop";
-import { dialogExitMs, prepareDialogExit } from "@/lib/motion";
+import { useDialogExit } from "@/lib/motion";
 import { searchKey, useCatalogSearch } from "@/lib/use-catalog-search";
 import { CatalogDetailHeader, CatalogSelectionFooter, CatalogTableHeading, LoadingRows, ResultRow } from "./catalog-shared";
-import { Modal } from "./dialogs";
 import { RecentBadges } from "./recent-searches";
 import { Suggestions } from "./search-suggestions";
 import { AnimatedSelect } from "./ui/animated-select";
 import { GenreFilter } from "./ui/genre-filter";
+import { Modal } from "./ui/modal";
 import { MovingChoices } from "./ui/moving-choices";
 import { Button } from "./ui/primitives";
 
@@ -25,15 +25,14 @@ export const CatalogSearch = memo(function CatalogSearch({
   onSubmit: (report: SearchSubmissionReport, destination: Destination) => void; initialQuery?: string;
 }) {
   const search = useCatalogSearch(open, account, beforeQueue, onSubmit);
-  const [leaving, setLeaving] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const genreTrigger = useRef<HTMLButtonElement>(null);
   const anchor = useRef<{ key: string; top: number }>(undefined);
-  const mounted = useRef(true);
   const ranInitial = useRef(false);
+  const { leaving, dismiss: closeAnimated } = useDialogExit(dialog, close, search.writing);
 
   const group = search.group;
   const detail = search.frame?.value;
@@ -57,11 +56,6 @@ export const CatalogSearch = memo(function CatalogSearch({
   }, [open, genreDisabled]);
 
   useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-
-  useEffect(() => {
     const saved = anchor.current;
     if (!saved || !scroll.current || search.pending) return;
     const row = Array.from(scroll.current.querySelectorAll<HTMLElement>("[data-search-key]")).find(row => row.dataset.searchKey === saved.key);
@@ -82,7 +76,7 @@ export const CatalogSearch = memo(function CatalogSearch({
     search.more();
   }
 
-  async function dismiss(closeFilterFirst = false) {
+  function dismiss(closeFilterFirst = false) {
     if (leaving || search.writing) return;
     if (closeFilterFirst && hasHints) {
       search.hideSuggestions();
@@ -95,16 +89,7 @@ export const CatalogSearch = memo(function CatalogSearch({
       return;
     }
     search.interrupt();
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      close();
-      return;
-    }
-    prepareDialogExit(dialog.current);
-    setLeaving(true);
-    await new Promise(resolve => window.setTimeout(resolve, dialogExitMs));
-    if (!mounted.current) return;
-    close();
-    setLeaving(false);
+    closeAnimated();
   }
 
   if (!open) return null;

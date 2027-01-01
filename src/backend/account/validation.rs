@@ -53,6 +53,24 @@ async fn validate_candidate_awake(
     let credentials = &input.credentials;
 
     let emit = |next: AuthPhase| {
+        if app
+            .debug_log
+            .allows(crate::debug_log::DebugLogVerbosity::Verbose)
+        {
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "phase".to_owned(),
+                serde_json::Value::String(format!("{next:?}")),
+            );
+            app.debug_log.record(
+                crate::debug_log::LogStatus::Info,
+                crate::debug_log::LogCategory::Login,
+                crate::debug_log::DebugLogVerbosity::Verbose,
+                "Account auth phase",
+                None,
+                Some(fields),
+            );
+        }
         if let Some(channel) = phase {
             let _ = channel.send(next);
         }

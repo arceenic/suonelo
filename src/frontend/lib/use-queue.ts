@@ -29,41 +29,43 @@ function toggleSetId(setter: React.Dispatch<React.SetStateAction<Set<number>>>, 
 export function useQueue(notify: Notify) {
   const [queue, setQueue] = useState(emptyQueue);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
-  const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const queueRevision = useRef(-1);
   const gapFetching = useRef<(() => boolean) | undefined>(undefined);
   const speedRef = useRef(0);
-  const speedListeners = useRef(new Set<() => void>());
+  const speedListenersRef = useRef<Set<() => void> | null>(null);
+  const speedListeners = speedListenersRef.current ??= new Set();
 
   const emitSpeed = useCallback((bytesPerSecond: number) => {
     if (speedRef.current === bytesPerSecond) return;
     speedRef.current = bytesPerSecond;
-    for (const listener of speedListeners.current) listener();
-  }, []);
+    for (const listener of speedListeners) listener();
+  }, [speedListeners]);
 
   const subscribeSpeed = useCallback((listener: () => void) => {
-    speedListeners.current.add(listener);
-    return () => { speedListeners.current.delete(listener); };
-  }, []);
+    speedListeners.add(listener);
+    return () => { speedListeners.delete(listener); };
+  }, [speedListeners]);
 
   const getSpeed = useCallback(() => speedRef.current, []);
 
   const applyBookmarks = useCallback((incoming: Bookmark[]) => {
     setBookmarks(incoming);
-    const ids = new Set(incoming.map(bookmark => bookmark.id));
     setSelected(previous => {
-      let changed = false;
+      if (previous.size === 0) return previous;
+      const ids = new Set(incoming.map(bookmark => bookmark.id));
+      let next: Set<number> | undefined;
       for (const id of previous) {
         if (!ids.has(id)) {
-          changed = true;
-          break;
+          next ??= new Set(previous);
+          next.delete(id);
         }
       }
-      return changed ? new Set([...previous].filter(id => ids.has(id))) : previous;
+      return next ?? previous;
     });
   }, []);
 
@@ -89,28 +91,32 @@ export function useQueue(notify: Notify) {
       emitSpeed(incoming.bytesPerSecond);
       return;
     }
-    setQueue(previous => ({
-      ...previous,
-      revision: incoming.revision,
-      jobs: previous.jobs.map(job => job.id === incoming.jobId && job.generation === incoming.generation &&
-        job.files.some(file => file.id === incoming.fileId && incoming.attempt >= file.attempt) ? {
-        ...job,
-        progress: incoming.jobProgress,
-        files: job.files.map(file => file.id === incoming.fileId
-          ? {
-            ...file,
-            status: "downloading",
-            generation: incoming.generation,
-            attempt: incoming.attempt,
-            progress: incoming.progress,
-            phase: incoming.phase,
-            receivedBytes: incoming.receivedBytes,
-            totalBytes: incoming.totalBytes,
-            finalSizeBytes: incoming.finalSizeBytes,
-          }
-          : file),
-      } : job),
-    }));
+    setQueue(previous => {
+      const jobIndex = previous.jobs.findIndex(
+        job => job.id === incoming.jobId && job.generation === incoming.generation,
+      );
+      if (jobIndex < 0) return previous;
+      const job = previous.jobs[jobIndex];
+      const fileIndex = job.files.findIndex(
+        file => file.id === incoming.fileId && incoming.attempt >= file.attempt,
+      );
+      if (fileIndex < 0) return previous;
+      const files = job.files.slice();
+      files[fileIndex] = {
+        ...files[fileIndex],
+        status: "downloading",
+        generation: incoming.generation,
+        attempt: incoming.attempt,
+        progress: incoming.progress,
+        phase: incoming.phase,
+        receivedBytes: incoming.receivedBytes,
+        totalBytes: incoming.totalBytes,
+        finalSizeBytes: incoming.finalSizeBytes,
+      };
+      const jobs = previous.jobs.slice();
+      jobs[jobIndex] = { ...job, progress: incoming.jobProgress, files };
+      return { ...previous, revision: incoming.revision, jobs };
+    });
   }, [emitSpeed]);
 
   const subscribeChannels = useCallback((alive: () => boolean, epoch: number | undefined) => observeQueue({
@@ -119,9 +125,9 @@ export function useQueue(notify: Notify) {
   }), [acceptQueue, applyBookmarks, notify]);
 
   const toggleSelected = useCallback((id: number) => toggleSetId(setSelected, id), []);
-  const deselectBookmarks = useCallback(() => setSelected(new Set()), []);
+  const deselectBookmarks = useCallback(() => setSelected(prev => prev.size ? new Set() : prev), []);
   const toggleExpanded = useCallback((id: number) => toggleSetId(setExpanded, id), []);
-  const clearExpanded = useCallback(() => setExpanded(new Set()), []);
+  const clearExpanded = useCallback(() => setExpanded(prev => prev.size ? new Set() : prev), []);
 
   return {
     queue,

@@ -126,26 +126,79 @@ impl QobuzClient {
         let Some(url) = media_url(&response["lyrics_url"]) else {
             return Ok(None);
         };
-        let response = self
+        let started = std::time::Instant::now();
+        let response = match self
             .public_client()?
-            .get(url)
+            .get(url.clone())
             .timeout(LYRICS_TIMEOUT)
             .send()
             .await
-            .map_err(|_| lyrics_error("Could not download the Qobuz lyrics document."))?;
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                let err = lyrics_error("Could not download the Qobuz lyrics document.");
+                log_lyrics_event(
+                    &self.debug_log,
+                    crate::debug_log::LogStatus::Error,
+                    crate::debug_log::DebugLogVerbosity::Minimal,
+                    "qobuz",
+                    "error",
+                    Some(url.as_str()),
+                    started.elapsed().as_millis() as u64,
+                    Some(&err.message),
+                );
+                return Err(err);
+            }
+        };
         if matches!(
             response.status(),
             StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
         ) {
+            log_lyrics_event(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Warning,
+                crate::debug_log::DebugLogVerbosity::Standard,
+                "qobuz",
+                "miss",
+                Some(url.as_str()),
+                started.elapsed().as_millis() as u64,
+                None,
+            );
             return Ok(None);
         }
         if !response.status().is_success() {
-            return Err(lyrics_error("Qobuz could not supply the lyrics document."));
+            let err = lyrics_error("Qobuz could not supply the lyrics document.");
+            log_lyrics_event(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Error,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "qobuz",
+                "error",
+                Some(url.as_str()),
+                started.elapsed().as_millis() as u64,
+                Some(&err.message),
+            );
+            return Err(err);
         }
         let data = bounded_body(response, LYRICS_LIMIT).await?;
         let document = serde_json::from_slice::<QobuzLyricsDocumentWire>(&data)
             .map_err(|_| lyrics_error("Qobuz returned unreadable lyrics."))?;
-        Ok(qobuz_document(document))
+        let parsed = qobuz_document(document);
+        log_lyrics_event(
+            &self.debug_log,
+            if parsed.is_some() {
+                crate::debug_log::LogStatus::Info
+            } else {
+                crate::debug_log::LogStatus::Warning
+            },
+            crate::debug_log::DebugLogVerbosity::Standard,
+            "qobuz",
+            if parsed.is_some() { "hit" } else { "miss" },
+            Some(url.as_str()),
+            started.elapsed().as_millis() as u64,
+            None,
+        );
+        Ok(parsed)
     }
 
     async fn lrclib_lyrics(&self, track: &ResolvedTrack) -> Result<Option<Lyrics>, QobuzError> {
@@ -193,7 +246,8 @@ impl QobuzClient {
         &self,
         query: Vec<(&str, String)>,
     ) -> Result<Option<Lyrics>, QobuzError> {
-        let response = self
+        let started = std::time::Instant::now();
+        let response = match self
             .public_client()?
             .get(LRCLIB)
             .query(&query)
@@ -201,18 +255,113 @@ impl QobuzClient {
             .timeout(LYRICS_TIMEOUT)
             .send()
             .await
-            .map_err(|_| lyrics_error("Could not connect to LRCLIB."))?;
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                let err = lyrics_error("Could not connect to LRCLIB.");
+                log_lyrics_event(
+                    &self.debug_log,
+                    crate::debug_log::LogStatus::Error,
+                    crate::debug_log::DebugLogVerbosity::Minimal,
+                    "lrclib",
+                    "error",
+                    Some(LRCLIB),
+                    started.elapsed().as_millis() as u64,
+                    Some(&err.message),
+                );
+                return Err(err);
+            }
+        };
         if response.status() == StatusCode::NOT_FOUND {
+            log_lyrics_event(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Warning,
+                crate::debug_log::DebugLogVerbosity::Standard,
+                "lrclib",
+                "miss",
+                None,
+                started.elapsed().as_millis() as u64,
+                None,
+            );
             return Ok(None);
         }
         if !response.status().is_success() {
-            return Err(lyrics_error("LRCLIB could not complete the lyrics lookup."));
+            let err = lyrics_error("LRCLIB could not complete the lyrics lookup.");
+            log_lyrics_event(
+                &self.debug_log,
+                crate::debug_log::LogStatus::Error,
+                crate::debug_log::DebugLogVerbosity::Minimal,
+                "lrclib",
+                "error",
+                Some(LRCLIB),
+                started.elapsed().as_millis() as u64,
+                Some(&err.message),
+            );
+            return Err(err);
         }
         let body = bounded_body(response, LYRICS_LIMIT).await?;
         let data = serde_json::from_slice::<LrclibResponseWire>(&body)
             .map_err(|_| lyrics_error("LRCLIB returned unreadable lyrics."))?;
-        Ok(lyric_fields(data, LyricsSource::Lrclib))
+        let parsed = lyric_fields(data, LyricsSource::Lrclib);
+        log_lyrics_event(
+            &self.debug_log,
+            if parsed.is_some() {
+                crate::debug_log::LogStatus::Info
+            } else {
+                crate::debug_log::LogStatus::Warning
+            },
+            crate::debug_log::DebugLogVerbosity::Standard,
+            "lrclib",
+            if parsed.is_some() { "hit" } else { "miss" },
+            None,
+            started.elapsed().as_millis() as u64,
+            None,
+        );
+        Ok(parsed)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_lyrics_event(
+    log: &crate::debug_log::DebugLog,
+    status: crate::debug_log::LogStatus,
+    verbosity: crate::debug_log::DebugLogVerbosity,
+    provider: &str,
+    outcome: &str,
+    url: Option<&str>,
+    duration_ms: u64,
+    summary: Option<&str>,
+) {
+    if !log.allows(verbosity) {
+        return;
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "provider".to_owned(),
+        serde_json::Value::String(provider.to_owned()),
+    );
+    fields.insert(
+        "outcome".to_owned(),
+        serde_json::Value::String(outcome.to_owned()),
+    );
+    fields.insert(
+        "durationMs".to_owned(),
+        serde_json::Value::from(duration_ms),
+    );
+    if let Some(raw_url) = url {
+        fields.insert(
+            "url".to_owned(),
+            serde_json::Value::String(crate::debug_log::redact::redact_url_host_only(raw_url)),
+        );
+    }
+    log.record(
+        status,
+        crate::debug_log::LogCategory::Lyrics,
+        verbosity,
+        "Lyrics lookup",
+        summary.map(str::to_owned),
+        Some(fields),
+    );
 }
 
 fn lyrics_error(message: &str) -> QobuzError {

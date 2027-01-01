@@ -98,6 +98,7 @@ pub(crate) fn byte_ring(frames: usize, stride: usize) -> (ByteRingProducer, Byte
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 impl ByteRingProducer {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn stride(&self) -> usize {
         self.stride
     }

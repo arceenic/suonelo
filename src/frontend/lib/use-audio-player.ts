@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { Notify } from "@/components/toast";
-import { desktop, errorCode, errorMessage, type AudioDeviceDto, type PlayerEvent, type PlayerSnapshot, type PlayerTrackIdentity } from "./desktop";
+import { desktop, errorCode, errorMessage, type AudioDeviceDto, type PlayerEvent, type PlayerNotice, type PlayerSnapshot, type PlayerTrackIdentity } from "./desktop";
 import { observeActivity } from "./application-activity";
 
 const unknownClock = { quality: "unknown" as const, sourceFrame: null, sourceSampleRate: null,
@@ -12,16 +12,39 @@ const initialSnapshot: PlayerSnapshot = {
 };
 
 let currentSnapshot: PlayerSnapshot = initialSnapshot;
+let currentDevices: AudioDeviceDto[] = [];
 let currentPositionMs = 0, currentOpen = false, lastNonZeroVolume = 0.7, latestSeekSeq = 0, seekPending = false, subscribed = false;
 let latestActionSeq = 0, actionPending = false;
 let volumeInFlight = false, pendingVolume: { value: number; persist: boolean } | null = null;
 let currentLaunchFocus: HTMLElement | null = null, activeNotify: Notify | undefined, lastReportedError: string | null = null;
+let lastNoticeId = 0, lastNoticeKey: string | null = null, pendingBackgroundNotice: PlayerNotice | null = null;
 let playerUiActive = false;
-const snapshotListeners = new Set<() => void>(), positionListeners = new Set<() => void>();
+const snapshotListeners = new Set<() => void>(), positionListeners = new Set<() => void>(), devicesListeners = new Set<() => void>();
 const noopSubscribe = () => () => {}, zeroPosition = () => 0, alwaysFalse = () => false;
 const emit = (set: Set<() => void>) => { for (const fn of set) fn(); };
 const subscribeTo = (set: Set<() => void>) => (fn: () => void) => { set.add(fn); return () => { set.delete(fn); }; };
-const subscribeSnapshot = subscribeTo(snapshotListeners), subscribePosition = subscribeTo(positionListeners);
+const subscribeSnapshot = subscribeTo(snapshotListeners), subscribePosition = subscribeTo(positionListeners), subscribeDevices = subscribeTo(devicesListeners);
+
+function setDevicesList(next: AudioDeviceDto[]) {
+  currentDevices = next;
+  emit(devicesListeners);
+}
+
+function deliverNotice(notice: PlayerNotice, snap: PlayerSnapshot) {
+  if (notice.id === lastNoticeId) return;
+  if (notice.kind === "fallback_shared" && snap.signalPath.session?.access === "exclusive") return;
+  if (notice.dedupeKey === lastNoticeKey) return;
+  lastNoticeId = notice.id;
+  lastNoticeKey = notice.dedupeKey;
+  activeNotify?.(notice.message, "info");
+}
+
+function flushPendingNotice() {
+  if (!pendingBackgroundNotice || !playerUiActive) return;
+  const next = pendingBackgroundNotice;
+  pendingBackgroundNotice = null;
+  deliverNotice(next, currentSnapshot);
+}
 
 function sameTrack(a: PlayerTrackIdentity | null, b: PlayerTrackIdentity | null) {
   return a?.jobId === b?.jobId && a?.fileId === b?.fileId;
@@ -33,6 +56,11 @@ function applySnapshot(next: PlayerSnapshot | null | undefined, syncPosition = t
   if (!sameTrack(next.track, currentSnapshot.track)) {
     latestSeekSeq += 1;
     seekPending = false;
+  }
+  const prevDeviceId = currentSnapshot.signalPath.session?.deviceId ?? null;
+  const nextDeviceId = next.signalPath.session?.deviceId ?? null;
+  if (next.signalPath.session?.access === "exclusive" || (nextDeviceId !== null && nextDeviceId !== prevDeviceId)) {
+    lastNoticeKey = null;
   }
   const preserveVolume = volumeInFlight || pendingVolume !== null;
   currentSnapshot = preserveVolume ? { ...next, volume: currentSnapshot.volume } : next;
@@ -50,6 +78,16 @@ function applySnapshot(next: PlayerSnapshot | null | undefined, syncPosition = t
 }
 
 function handleEvent(event: PlayerEvent) {
+  if (event.kind === "devicesChanged") {
+    setDevicesList(event.data);
+    return;
+  }
+  if (event.kind === "notice") {
+    if (playerUiActive) deliverNotice(event.data, currentSnapshot);
+    else pendingBackgroundNotice = event.data;
+    return;
+  }
+  if (!playerUiActive) return;
   if (event.kind === "tick") {
     if (seekPending || actionPending || event.data.generation !== currentSnapshot.generation
       || event.data.commandId !== currentSnapshot.commandId || !sameTrack(event.data.track, currentSnapshot.track)) return;
@@ -57,7 +95,9 @@ function handleEvent(event: PlayerEvent) {
     if (currentPositionMs !== position) { currentPositionMs = position; emit(positionListeners); }
     return;
   }
-  applySnapshot(event.data, true);
+  if (event.kind === "snapshot") {
+    applySnapshot(event.data, true);
+  }
 }
 
 async function flushVolumeQueue(): Promise<PlayerSnapshot | null> {
@@ -84,7 +124,7 @@ async function flushVolumeQueue(): Promise<PlayerSnapshot | null> {
   return lastSnap;
 }
 
-const getSnapshot = () => currentSnapshot, getOpen = () => currentOpen;
+const getSnapshot = () => currentSnapshot, getOpen = () => currentOpen, getDevices = () => currentDevices;
 const getPositionMs = () => currentPositionMs, getRestartThreshold = () => currentPositionMs >= 3000;
 
 export function usePositionMs(enabled = true): number {
@@ -111,7 +151,7 @@ export function formatTimeMs(ms: number): string {
 export function useAudioPlayer(notify?: Notify) {
   const snapshot = useSyncExternalStore(subscribeSnapshot, getSnapshot, getSnapshot);
   const open = useSyncExternalStore(subscribeSnapshot, getOpen, getOpen);
-  const [devices, setDevices] = useState<AudioDeviceDto[]>([]);
+  const devices = useSyncExternalStore(subscribeDevices, getDevices, getDevices);
 
   useEffect(() => {
     activeNotify = notify;
@@ -121,7 +161,7 @@ export function useAudioPlayer(notify?: Notify) {
   const refreshDevices = useCallback(async () => {
     try {
       const list = await desktop.playerListDevices();
-      if (Array.isArray(list)) { setDevices(list); return list; }
+      if (Array.isArray(list)) { setDevicesList(list); return list; }
       return [];
     } catch { return []; }
   }, []);
@@ -137,14 +177,14 @@ export function useAudioPlayer(notify?: Notify) {
         return;
       }
       const accept = () => alive && playerUiActive && revision === ticket;
-      void desktop.playerListDevices().then(list => { if (accept() && Array.isArray(list)) setDevices(list); }).catch(() => {});
+      void desktop.playerListDevices().then(list => { if (accept() && Array.isArray(list)) setDevicesList(list); }).catch(() => {});
       if (!subscribed) {
         subscribed = true;
         // This generic subscription remains renderer-owned across visibility changes.
-        void desktop.subscribePlayer(event => { if (playerUiActive) handleEvent(event); })
-          .then(value => { if (accept()) applySnapshot(value, true); }).catch(() => { subscribed = false; });
+        void desktop.subscribePlayer(event => handleEvent(event))
+          .then(value => { if (accept()) { applySnapshot(value, true); flushPendingNotice(); } }).catch(() => { subscribed = false; });
       } else {
-        void desktop.playerSnapshot().then(value => { if (accept()) applySnapshot(value, true); }).catch(() => {});
+        void desktop.playerSnapshot().then(value => { if (accept()) { applySnapshot(value, true); flushPendingNotice(); } }).catch(() => {});
       }
     });
     return () => {
