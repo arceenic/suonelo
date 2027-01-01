@@ -40,6 +40,7 @@ jobs:
             /Cargo.toml
             /Cargo.lock
             /scripts/build-mac.sh
+            /scripts/tests/make-audio-fixtures.py
             /scripts/tests/scan-macos-release-privacy.py
             /src/backend/
             /src/capabilities/

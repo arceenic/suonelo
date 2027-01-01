@@ -3,6 +3,7 @@
 /tests/*
 !/tests/check-linux-package.py
 !/tests/check-windows-ci-artifact.py
+!/tests/make-audio-fixtures.py
 !/tests/scan-macos-release-privacy.py
 !/tests/test-linux-keyring.sh
 /__pycache__/
